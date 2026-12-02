@@ -1,0 +1,940 @@
+vtest "hogan: concurrent hits while bodies are dropped and read back"
+
+# Four clients walk 24 objects of 256 KiB in different orders against
+# 4 MiB of RAM, so bodies are dropped and reloaded while other clients are
+# delivering them. A body freed under a reader shows up as a pattern
+# mismatch or a short body; a lost object as a backend fetch the server
+# does not expect. The orders are fixed (seeded shuffle) so a failure can
+# be replayed.
+
+shell {exec 2>/dev/null; yes 01234567 | tr -d '\n' | head -c 262144 > ${tmpdir}/body.bin}
+
+server s1 {
+	rxreq
+	expect req.url == "/o0"
+	txresp -hdr "X-Obj: 0" -bodyfrom ${tmpdir}/body.bin
+	rxreq
+	expect req.url == "/o1"
+	txresp -hdr "X-Obj: 1" -bodyfrom ${tmpdir}/body.bin
+	rxreq
+	expect req.url == "/o2"
+	txresp -hdr "X-Obj: 2" -bodyfrom ${tmpdir}/body.bin
+	rxreq
+	expect req.url == "/o3"
+	txresp -hdr "X-Obj: 3" -bodyfrom ${tmpdir}/body.bin
+	rxreq
+	expect req.url == "/o4"
+	txresp -hdr "X-Obj: 4" -bodyfrom ${tmpdir}/body.bin
+	rxreq
+	expect req.url == "/o5"
+	txresp -hdr "X-Obj: 5" -bodyfrom ${tmpdir}/body.bin
+	rxreq
+	expect req.url == "/o6"
+	txresp -hdr "X-Obj: 6" -bodyfrom ${tmpdir}/body.bin
+	rxreq
+	expect req.url == "/o7"
+	txresp -hdr "X-Obj: 7" -bodyfrom ${tmpdir}/body.bin
+	rxreq
+	expect req.url == "/o8"
+	txresp -hdr "X-Obj: 8" -bodyfrom ${tmpdir}/body.bin
+	rxreq
+	expect req.url == "/o9"
+	txresp -hdr "X-Obj: 9" -bodyfrom ${tmpdir}/body.bin
+	rxreq
+	expect req.url == "/o10"
+	txresp -hdr "X-Obj: 10" -bodyfrom ${tmpdir}/body.bin
+	rxreq
+	expect req.url == "/o11"
+	txresp -hdr "X-Obj: 11" -bodyfrom ${tmpdir}/body.bin
+	rxreq
+	expect req.url == "/o12"
+	txresp -hdr "X-Obj: 12" -bodyfrom ${tmpdir}/body.bin
+	rxreq
+	expect req.url == "/o13"
+	txresp -hdr "X-Obj: 13" -bodyfrom ${tmpdir}/body.bin
+	rxreq
+	expect req.url == "/o14"
+	txresp -hdr "X-Obj: 14" -bodyfrom ${tmpdir}/body.bin
+	rxreq
+	expect req.url == "/o15"
+	txresp -hdr "X-Obj: 15" -bodyfrom ${tmpdir}/body.bin
+	rxreq
+	expect req.url == "/o16"
+	txresp -hdr "X-Obj: 16" -bodyfrom ${tmpdir}/body.bin
+	rxreq
+	expect req.url == "/o17"
+	txresp -hdr "X-Obj: 17" -bodyfrom ${tmpdir}/body.bin
+	rxreq
+	expect req.url == "/o18"
+	txresp -hdr "X-Obj: 18" -bodyfrom ${tmpdir}/body.bin
+	rxreq
+	expect req.url == "/o19"
+	txresp -hdr "X-Obj: 19" -bodyfrom ${tmpdir}/body.bin
+	rxreq
+	expect req.url == "/o20"
+	txresp -hdr "X-Obj: 20" -bodyfrom ${tmpdir}/body.bin
+	rxreq
+	expect req.url == "/o21"
+	txresp -hdr "X-Obj: 21" -bodyfrom ${tmpdir}/body.bin
+	rxreq
+	expect req.url == "/o22"
+	txresp -hdr "X-Obj: 22" -bodyfrom ${tmpdir}/body.bin
+	rxreq
+	expect req.url == "/o23"
+	txresp -hdr "X-Obj: 23" -bodyfrom ${tmpdir}/body.bin
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,4M" \
+	-vcl+backend {
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+} -start
+
+client c0 {
+	txreq -url "/o0"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "0"
+	expect_pattern
+	txreq -url "/o1"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "1"
+	expect_pattern
+	txreq -url "/o2"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "2"
+	expect_pattern
+	txreq -url "/o3"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "3"
+	expect_pattern
+	txreq -url "/o4"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "4"
+	expect_pattern
+	txreq -url "/o5"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "5"
+	expect_pattern
+	txreq -url "/o6"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "6"
+	expect_pattern
+	txreq -url "/o7"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "7"
+	expect_pattern
+	txreq -url "/o8"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "8"
+	expect_pattern
+	txreq -url "/o9"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "9"
+	expect_pattern
+	txreq -url "/o10"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "10"
+	expect_pattern
+	txreq -url "/o11"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "11"
+	expect_pattern
+	txreq -url "/o12"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "12"
+	expect_pattern
+	txreq -url "/o13"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "13"
+	expect_pattern
+	txreq -url "/o14"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "14"
+	expect_pattern
+	txreq -url "/o15"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "15"
+	expect_pattern
+	txreq -url "/o16"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "16"
+	expect_pattern
+	txreq -url "/o17"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "17"
+	expect_pattern
+	txreq -url "/o18"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "18"
+	expect_pattern
+	txreq -url "/o19"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "19"
+	expect_pattern
+	txreq -url "/o20"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "20"
+	expect_pattern
+	txreq -url "/o21"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "21"
+	expect_pattern
+	txreq -url "/o22"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "22"
+	expect_pattern
+	txreq -url "/o23"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "23"
+	expect_pattern
+} -run
+
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_persist == 24
+
+client c1 {
+	txreq -url "/o0"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "0"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o1"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "1"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o2"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "2"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o3"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "3"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o4"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "4"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o5"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "5"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o6"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "6"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o7"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "7"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o8"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "8"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o9"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "9"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o10"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "10"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o11"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "11"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o12"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "12"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o13"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "13"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o14"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "14"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o15"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "15"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o16"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "16"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o17"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "17"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o18"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "18"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o19"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "19"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o20"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "20"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o21"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "21"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o22"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "22"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o23"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "23"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+} -repeat 3 -start
+client c2 {
+	txreq -url "/o23"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "23"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o22"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "22"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o21"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "21"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o20"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "20"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o19"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "19"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o18"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "18"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o17"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "17"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o16"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "16"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o15"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "15"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o14"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "14"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o13"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "13"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o12"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "12"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o11"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "11"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o10"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "10"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o9"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "9"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o8"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "8"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o7"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "7"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o6"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "6"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o5"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "5"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o4"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "4"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o3"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "3"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o2"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "2"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o1"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "1"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o0"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "0"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+} -repeat 3 -start
+client c3 {
+	txreq -url "/o10"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "10"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o13"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "13"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o3"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "3"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o6"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "6"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o12"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "12"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o11"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "11"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o14"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "14"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o1"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "1"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o21"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "21"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o2"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "2"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o23"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "23"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o15"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "15"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o8"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "8"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o18"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "18"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o22"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "22"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o20"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "20"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o17"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "17"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o7"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "7"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o16"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "16"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o4"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "4"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o0"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "0"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o9"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "9"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o19"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "19"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o5"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "5"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+} -repeat 3 -start
+client c4 {
+	txreq -url "/o4"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "4"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o0"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "0"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o5"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "5"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o16"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "16"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o11"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "11"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o1"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "1"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o20"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "20"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o23"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "23"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o21"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "21"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o6"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "6"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o2"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "2"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o18"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "18"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o19"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "19"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o10"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "10"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o8"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "8"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o12"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "12"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o3"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "3"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o22"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "22"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o9"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "9"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o17"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "17"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o14"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "14"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o7"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "7"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o13"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "13"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+	txreq -url "/o15"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 262144
+	expect resp.http.X-Obj == "15"
+	expect resp.http.X-Vinyl ~ " "
+	expect_pattern
+} -repeat 3 -start
+
+client c1 -wait
+client c2 -wait
+client c3 -wait
+client c4 -wait
+
+vinyl v1 -expect MAIN.backend_req == 24
+vinyl v1 -expect MAIN.n_lru_nuked == 0
+vinyl v1 -expect MAIN.cache_hit == 288
+vinyl v1 -expect HOGAN.hogan.c_reload_fail == 0
+vinyl v1 -expect HOGAN.hogan.c_fail == 0
+vinyl v1 -expect HOGAN.hogan.g_bytes <= 4194304
+vinyl v1 -expect HOGAN.hogan.c_reload > 0
+
+vinyl v1 -vsc HOGAN.*

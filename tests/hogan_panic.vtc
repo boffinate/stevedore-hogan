@@ -1,0 +1,111 @@
+vtest "hogan: objects and bans survive a cache-process panic"
+
+# A panic skips the shutdown path, so nothing gets flushed or exported: the
+# ban below is only on disk as its own "ban+" key, and the purge as a
+# delete written by objfree. Modelled on Vinyl's p00007.
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Gen: 1" -body "a-1"
+	rxreq
+	expect req.url == "/b"
+	txresp -hdr "X-Gen: 1" -body "b-1"
+	rxreq
+	expect req.url == "/c"
+	txresp -hdr "X-Gen: 1" -bodylen 100000
+	rxreq
+	expect req.url == "/d"
+	txresp -hdr "X-Gen: 1" -body "d-1"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-p feature=+no_coredump" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M" \
+	-vcl+backend {
+	sub vcl_recv {
+		if (req.method == "PURGE") {
+			return (purge);
+		}
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+} -start
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	txreq -url "/b"
+	rxresp
+	txreq -url "/c"
+	rxresp
+	expect resp.bodylen == 100000
+	txreq -url "/d"
+	rxresp
+} -run
+
+server s1 -wait
+
+# The fetch thread saves an object when it lets go of it, which can be after
+# the client has its response. A purge before that marks the object dying
+# and it is never saved, so wait.
+vinyl v1 -expect HOGAN.hogan.c_persist == 4
+
+client c1 {
+	txreq -req PURGE -url "/d"
+	rxresp
+	expect resp.status == 200
+} -run
+
+vinyl v1 -expect HOGAN.hogan.c_delete == 1
+vinyl v1 -cliok "ban req.url == /b"
+
+vinyl v1 -clierr 400 "debug.panic.worker"
+delay 0.5
+vinyl v1 -cliok "panic.clear"
+vinyl v1 -cliok "param.set feature -no_coredump"
+delay 0.5
+
+server s1 {
+	rxreq
+	expect req.url == "/b"
+	txresp -hdr "X-Gen: 2" -body "b-2"
+	rxreq
+	expect req.url == "/d"
+	txresp -hdr "X-Gen: 2" -body "d-2"
+} -start
+
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.c_restored == 3
+vinyl v1 -cliok "ban.list"
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.http.X-Gen == "1"
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.body == "a-1"
+	txreq -url "/b"
+	rxresp
+	expect resp.http.X-Gen == "2"
+	expect resp.body == "b-2"
+	txreq -url "/c"
+	rxresp
+	expect resp.http.X-Gen == "1"
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.bodylen == 100000
+	txreq -url "/d"
+	rxresp
+	expect resp.http.X-Gen == "2"
+	expect resp.body == "d-2"
+} -run
+
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 2
+vinyl v1 -expect MAIN.bans_obj_killed == 1
+
+vinyl v1 -vsc HOGAN.*
+
+vinyl v1 -expectexit 0x40

@@ -1,0 +1,74 @@
+vtest "hogan: mass kills while readers and writers run against a full RAM"
+
+# Guards eviction of killed objects. A cachetag purge of a tag every object
+# carries kills the whole cache at once, and the ban lurker with a large
+# batch does the same. Killed objects keep their bodies until the expiry
+# thread frees them; if hogan will not drop those bodies, allocations fail,
+# Vinyl's LRU nuke takes over and clients see responses cut off mid-body.
+# With eviction of killed objects disabled, this test saw c_fail above zero.
+#
+# hogan_load.py reads the prefilled objects in order (like the cachetag
+# benchmark driver), inserts new ones, bans everything five times a second,
+# and checks every response byte for byte. scripts/docker-mixed-load.sh runs
+# the same load at the benchmark's size, with cachetag, outside vtest.
+
+shell {exec 2>/dev/null; yes 01234567 | tr -d '\n' | head -c 4096 > ${tmpdir}/body.bin}
+
+shell {
+	python3 -I ${testdir}/hogan_backend.py ${tmpdir}/origin.port \
+	    ${tmpdir}/body.bin </dev/null >/dev/null 2>&1 &
+	echo $! > ${tmpdir}/origin.pid
+	for i in $(seq 50); do
+		test -f ${tmpdir}/origin.port && break
+		sleep 0.1
+	done
+	cat > ${tmpdir}/mixed.vcl <<-EOV
+	vcl 4.1;
+	backend origin {
+		.host = "127.0.0.1";
+		.port = "$(cat ${tmpdir}/origin.port)";
+	}
+	sub vcl_recv {
+		if (req.method == "BAN") {
+			ban("obj.http.X-Site == site");
+			return (synth(200));
+		}
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+		set beresp.http.X-Site = "site";
+	}
+	EOV
+}
+
+# The origin's port is only known now, so the real VCL is loaded by hand.
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,24M" \
+	-arg "-pthread_pool_max=200" \
+	-arg "-pban_lurker_age=0" \
+	-arg "-pban_lurker_batch=1000000" \
+	-arg "-pban_lurker_sleep=0.001" \
+	-vcl {
+	backend none none;
+} -start
+vinyl v1 -cliok "vcl.load mixed ${tmpdir}/mixed.vcl"
+vinyl v1 -cliok "vcl.use mixed"
+
+# Every request would otherwise be logged by vtest, overflowing its buffer.
+vinyl v1 -cliok "param.set vsl_mask none"
+
+shell -exit 0 -expect " 0 errors" {
+	env HOGAN_LOAD_SEQUENTIAL=1 python3 -I ${testdir}/hogan_load.py \
+	    ${v1_addr} ${v1_port} ${tmpdir}/body.bin 8000 12 2 8 5 all
+}
+
+vinyl v1 -vsc HOGAN.*
+vinyl v1 -vsc MAIN.bans_lurker_obj_killed
+vinyl v1 -expect HOGAN.hogan.c_fail == 0
+vinyl v1 -expect HOGAN.hogan.c_reload_fail == 0
+vinyl v1 -expect MAIN.n_lru_nuked == 0
+vinyl v1 -expect MAIN.fetch_failed == 0
+vinyl v1 -expect MAIN.bans_lurker_obj_killed > 10000
+
+shell {kill $(cat ${tmpdir}/origin.pid)}

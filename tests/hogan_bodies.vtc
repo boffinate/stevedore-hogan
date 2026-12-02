@@ -1,0 +1,215 @@
+vtest "hogan: large, ranged, gzip, ESI and Vary objects, before and after a restart"
+
+# Every object is fetched once. After the restart the server is gone, so a
+# refetch would fail the test, and MAIN.backend_req of the new child must
+# stay at zero.
+#
+# vtest clients cannot receive more than 2 MB, so the multi-megabyte bodies
+# are fetched with curl and compared byte for byte; chunkedlen and cl.bin
+# both produce the 01234567 pattern. curl is given the Host header vtest
+# clients send, so both land on the same cache key.
+
+shell {exec 2>/dev/null; yes 01234567 | tr -d '\n' | head -c 3000000 > ${tmpdir}/cl.bin 2>/dev/null}
+shell {exec 2>/dev/null; yes 01234567 | tr -d '\n' | head -c 4194304 > ${tmpdir}/chunked.bin 2>/dev/null}
+
+server s1 {
+	rxreq
+	expect req.url == "/chunked"
+	txresp -nolen -hdr "Transfer-Encoding: chunked"
+	loop 64 {
+		chunkedlen 65536
+	}
+	chunkedlen 0
+
+	rxreq
+	expect req.url == "/cl"
+	txresp -bodyfrom ${tmpdir}/cl.bin
+
+	rxreq
+	expect req.url == "/gz"
+	txresp -hdr "Content-Encoding: gzip" -gzipbody "gzipped at the origin"
+
+	rxreq
+	expect req.url == "/dogzip"
+	txresp -bodylen 20000
+
+	rxreq
+	expect req.url == "/esi"
+	txresp -body {<a><esi:include src="/inc"/><b>}
+
+	rxreq
+	expect req.url == "/inc"
+	txresp -body "included"
+
+	rxreq
+	expect req.url == "/vary"
+	expect req.http.Accept-Language == "en"
+	txresp -hdr "Vary: Accept-Language" -body "hello"
+
+	rxreq
+	expect req.url == "/vary"
+	expect req.http.Accept-Language == "fr"
+	txresp -hdr "Vary: Accept-Language" -body "bonjour"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,64M" \
+	-vcl+backend {
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+		if (bereq.url == "/esi") {
+			set beresp.do_esi = true;
+		}
+		if (bereq.url == "/dogzip") {
+			set beresp.do_gzip = true;
+		}
+	}
+} -start
+
+# Misses, streamed from the backend through hogan.
+shell -match "^miss chunked$" {
+	curl -sf -H "Host: 127.0.0.1" -D ${tmpdir}/h -o ${tmpdir}/o http://${v1_addr}:${v1_port}/chunked &&
+	cmp ${tmpdir}/o ${tmpdir}/chunked.bin &&
+	grep -qiE '^x-vinyl: [0-9]+\s*$' ${tmpdir}/h && echo miss chunked
+}
+shell -match "^miss cl$" {
+	curl -sf -H "Host: 127.0.0.1" -D ${tmpdir}/h -o ${tmpdir}/o http://${v1_addr}:${v1_port}/cl &&
+	cmp ${tmpdir}/o ${tmpdir}/cl.bin &&
+	grep -qiE '^x-vinyl: [0-9]+\s*$' ${tmpdir}/h && echo miss cl
+}
+
+client c1 {
+	txreq -url "/gz" -hdr "Accept-Encoding: gzip"
+	rxresp
+	expect resp.http.Content-Encoding == "gzip"
+	gunzip
+	expect resp.body == "gzipped at the origin"
+
+	txreq -url "/dogzip"
+	rxresp
+	expect resp.bodylen == 20000
+
+	txreq -url "/esi"
+	rxresp
+	expect resp.body == "<a>included<b>"
+
+	txreq -url "/vary" -hdr "Accept-Language: en"
+	rxresp
+	expect resp.body == "hello"
+
+	txreq -url "/vary" -hdr "Accept-Language: fr"
+	rxresp
+	expect resp.body == "bonjour"
+} -run
+
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_persist == 8
+vinyl v1 -expect HOGAN.hogan.c_persist_fail == 0
+
+shell -match "^hit chunked$" {
+	curl -sf -H "Host: 127.0.0.1" -D ${tmpdir}/h -o ${tmpdir}/o http://${v1_addr}:${v1_port}/chunked &&
+	cmp ${tmpdir}/o ${tmpdir}/chunked.bin &&
+	grep -qiE '^x-vinyl: [0-9]+ [0-9]+' ${tmpdir}/h && echo hit chunked
+}
+
+client c2 {
+	txreq -url "/chunked" -hdr "Range: bytes=8-23"
+	rxresp
+	expect resp.status == 206
+	expect resp.body == "0123456701234567"
+
+	txreq -url "/cl" -hdr "Range: bytes=2999992-"
+	rxresp
+	expect resp.status == 206
+	expect resp.body == "01234567"
+
+	txreq -url "/gz"
+	rxresp
+	expect resp.http.Content-Encoding == <undef>
+	expect resp.body == "gzipped at the origin"
+
+	txreq -url "/dogzip" -hdr "Accept-Encoding: gzip"
+	rxresp
+	expect resp.http.Content-Encoding == "gzip"
+	gunzip
+	expect resp.bodylen == 20000
+
+	txreq -url "/esi"
+	rxresp
+	expect resp.body == "<a>included<b>"
+
+	txreq -url "/vary" -hdr "Accept-Language: fr"
+	rxresp
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.body == "bonjour"
+} -run
+
+vinyl v1 -expect MAIN.cache_miss == 8
+vinyl v1 -expect MAIN.n_object == 8
+
+vinyl v1 -stop
+vinyl v1 -start
+
+# The loader runs in the background; wait for it before any request.
+vinyl v1 -expect HOGAN.hogan.c_restored == 8
+vinyl v1 -expect HOGAN.hogan.c_restore_skip == 0
+vinyl v1 -expect HOGAN.hogan.g_ondisk == 8
+vinyl v1 -expect MAIN.n_object == 8
+
+shell -match "^hit chunked$" {
+	curl -sf -H "Host: 127.0.0.1" -D ${tmpdir}/h -o ${tmpdir}/o http://${v1_addr}:${v1_port}/chunked &&
+	cmp ${tmpdir}/o ${tmpdir}/chunked.bin &&
+	grep -qiE '^x-vinyl: [0-9]+ [0-9]+' ${tmpdir}/h && echo hit chunked
+}
+shell -match "^hit cl$" {
+	curl -sf -H "Host: 127.0.0.1" -D ${tmpdir}/h -o ${tmpdir}/o http://${v1_addr}:${v1_port}/cl &&
+	cmp ${tmpdir}/o ${tmpdir}/cl.bin &&
+	grep -qiE '^x-vinyl: [0-9]+ [0-9]+' ${tmpdir}/h && echo hit cl
+}
+
+client c3 {
+	txreq -url "/chunked" -hdr "Range: bytes=4194296-"
+	rxresp
+	expect resp.status == 206
+	expect resp.body == "01234567"
+
+	txreq -url "/gz" -hdr "Accept-Encoding: gzip"
+	rxresp
+	expect resp.http.Content-Encoding == "gzip"
+	gunzip
+	expect resp.body == "gzipped at the origin"
+
+	txreq -url "/gz"
+	rxresp
+	expect resp.body == "gzipped at the origin"
+
+	txreq -url "/dogzip"
+	rxresp
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.bodylen == 20000
+
+	txreq -url "/esi"
+	rxresp
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.body == "<a>included<b>"
+
+	txreq -url "/vary" -hdr "Accept-Language: en"
+	rxresp
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.body == "hello"
+
+	txreq -url "/vary" -hdr "Accept-Language: fr"
+	rxresp
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.body == "bonjour"
+} -run
+
+vinyl v1 -expect MAIN.backend_req == 0
+vinyl v1 -expect MAIN.cache_miss == 0
+vinyl v1 -expect HOGAN.hogan.c_reload == 8
+vinyl v1 -expect HOGAN.hogan.c_reload_fail == 0
+vinyl v1 -expect HOGAN.hogan.g_ondisk == 0
+vinyl v1 -expect HOGAN.hogan.g_resident == 8
+
+vinyl v1 -vsc HOGAN.*

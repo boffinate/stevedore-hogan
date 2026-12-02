@@ -1,0 +1,85 @@
+# Builds libhogan.so, a Vinyl extension loaded with `vinyld -E`.
+#
+#   make -C <hogan-src> VINYLSRC=<vinyl source tree> \
+#       VINYLBUILD=<vinyl out-of-tree build dir> [CFLAGS=...] [O=<outdir>]
+#
+# VINYLBUILD may equal VINYLSRC for an in-tree Vinyl build. The library is
+# written to $(O)/libhogan.so; O defaults to this directory. Objects and the
+# generated VSC_hogan.[ch] go to $(O)/.build/.
+#
+# Vinyl does not install the storage headers and does not check an
+# extension's version at load time, so build against the exact Vinyl tree
+# whose vinyld will load the library.
+
+VINYLSRC	?= $(error set VINYLSRC to the Vinyl source tree)
+VINYLBUILD	?= $(VINYLSRC)
+O		?= $(CURDIR)
+
+CC		?= cc
+PYTHON		?= python3
+CFLAGS		?= -O2 -g -fno-omit-frame-pointer
+
+HOGAN_SRCDIR	:= $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
+BUILDDIR	:= $(O)/.build
+LIB		:= $(O)/libhogan.so
+VSCTOOL		:= $(VINYLSRC)/lib/libvsc/vsctool.py
+
+# The warning set mirrors what Vinyl's --enable-developer-warnings picks
+# with GCC, so hogan holds itself to the same bar as the code it links into.
+WFLAGS		:= -Wall -Werror -Wextra -Wcast-align -Wchar-subscripts \
+		   -Wempty-body -Wformat -Wformat-y2k -Wformat-zero-length \
+		   -Wmissing-field-initializers -Wmissing-prototypes \
+		   -Wnested-externs -Wpointer-arith -Wpointer-sign \
+		   -Wreturn-type -Wshadow -Wstrict-aliasing \
+		   -Wstrict-prototypes -Wswitch -Wunused-parameter \
+		   -Wunused-result -Wunused-but-set-variable -Wwrite-strings \
+		   -Wno-sign-compare
+
+INCLUDES	:= -I$(BUILDDIR) \
+		   -I$(VINYLBUILD) \
+		   -I$(VINYLBUILD)/include \
+		   -I$(VINYLBUILD)/bin/vinyld \
+		   -I$(VINYLBUILD)/lib/libvsc \
+		   -I$(VINYLSRC)/include \
+		   -I$(VINYLSRC)/bin/vinyld \
+		   -I$(VINYLSRC)/lib/libvsc
+
+# NOT_IN_A_VMOD: hogan links into vinyld like a built-in stevedore and
+# needs the same view of the private headers (VSC_main.h for worker stats).
+ALL_CFLAGS	:= $(CFLAGS) -std=gnu11 -fPIC -pthread -DNOT_IN_A_VMOD \
+		   $(WFLAGS) $(INCLUDES)
+LDLIBS		:= -lrocksdb
+
+OBJS		:= $(BUILDDIR)/hogan_storage.o $(BUILDDIR)/VSC_hogan.o
+
+# Rebuild when the compiler, flags or Vinyl tree change. A library built
+# against another Vinyl tree would load and then misbehave, because Vinyl
+# does not check an extension's version.
+FLAGS_STAMP	:= $(BUILDDIR)/flags
+FLAGS_NOW	:= $(CC) $(ALL_CFLAGS) $(LDFLAGS) $(LDLIBS)
+$(shell mkdir -p $(BUILDDIR))
+ifneq ($(file <$(FLAGS_STAMP)),$(FLAGS_NOW))
+$(file >$(FLAGS_STAMP),$(FLAGS_NOW))
+endif
+
+all: $(LIB)
+
+$(LIB): $(OBJS)
+	$(CC) -shared $(CFLAGS) -pthread -o $@ $(OBJS) $(LDFLAGS) $(LDLIBS)
+
+$(BUILDDIR)/VSC_hogan.c $(BUILDDIR)/VSC_hogan.h: \
+    $(HOGAN_SRCDIR)src/VSC_hogan.vsc $(VSCTOOL) $(FLAGS_STAMP)
+	cd $(BUILDDIR) && $(PYTHON) $(VSCTOOL) -ch $(HOGAN_SRCDIR)src/VSC_hogan.vsc
+
+$(BUILDDIR)/hogan_storage.o: $(HOGAN_SRCDIR)src/hogan_storage.c \
+    $(BUILDDIR)/VSC_hogan.h $(FLAGS_STAMP)
+	$(CC) $(ALL_CFLAGS) -c -o $@ $<
+
+$(BUILDDIR)/VSC_hogan.o: $(BUILDDIR)/VSC_hogan.c $(BUILDDIR)/VSC_hogan.h \
+    $(FLAGS_STAMP)
+	$(CC) $(ALL_CFLAGS) -c -o $@ $<
+
+clean:
+	rm -rf $(BUILDDIR) $(LIB)
+
+.PHONY: all clean

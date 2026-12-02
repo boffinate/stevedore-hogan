@@ -1,0 +1,112 @@
+..
+	SPDX-License-Identifier: BSD-2-Clause
+
+.. vinyl_vsc_begin::	hogan
+	:oneliner:	Hogan Stevedore Counters
+	:order:		45
+
+.. vinyl_vsc:: c_req
+	:type:	counter
+	:level:	info
+	:oneliner:	Allocator requests
+
+.. vinyl_vsc:: c_fail
+	:type:	counter
+	:level:	info
+	:oneliner:	Allocator failures
+
+	Allocations refused because RAM was full and no body could be dropped.
+
+.. vinyl_vsc:: g_bytes
+	:type:	gauge
+	:level:	info
+	:format: bytes
+	:oneliner:	RAM bytes outstanding
+
+.. vinyl_vsc:: g_space
+	:type:	gauge
+	:level:	info
+	:format: bytes
+	:oneliner:	RAM bytes available
+
+.. vinyl_vsc:: g_resident
+	:type:	gauge
+	:level:	info
+	:oneliner:	Saved objects with their body in RAM
+
+.. vinyl_vsc:: g_ondisk
+	:type:	gauge
+	:level:	info
+	:oneliner:	Saved objects with their body only on disk
+
+.. vinyl_vsc:: c_persist
+	:type:	counter
+	:level:	info
+	:oneliner:	Objects saved to RocksDB
+
+.. vinyl_vsc:: c_persist_bytes
+	:type:	counter
+	:level:	info
+	:format: bytes
+	:oneliner:	Body bytes saved to RocksDB
+
+.. vinyl_vsc:: c_persist_fail
+	:type:	counter
+	:level:	info
+	:oneliner:	Failed RocksDB writes
+
+.. vinyl_vsc:: c_meta_update
+	:type:	counter
+	:level:	info
+	:oneliner:	Metadata rewrites after TTL or ban changes
+
+.. vinyl_vsc:: c_meta_skip
+	:type:	counter
+	:level:	info
+	:oneliner:	TTL or ban events that left the saved metadata unchanged
+
+.. vinyl_vsc:: c_delete
+	:type:	counter
+	:level:	info
+	:oneliner:	Objects deleted from RocksDB
+
+.. vinyl_vsc:: c_evict
+	:type:	counter
+	:level:	info
+	:oneliner:	Bodies dropped from RAM
+
+.. vinyl_vsc:: c_evict_bytes
+	:type:	counter
+	:level:	info
+	:format: bytes
+	:oneliner:	Body bytes dropped from RAM
+
+.. vinyl_vsc:: c_reload
+	:type:	counter
+	:level:	info
+	:oneliner:	Bodies read back from RocksDB
+
+.. vinyl_vsc:: c_reload_bytes
+	:type:	counter
+	:level:	info
+	:format: bytes
+	:oneliner:	Body bytes read back from RocksDB
+
+.. vinyl_vsc:: c_reload_fail
+	:type:	counter
+	:level:	info
+	:oneliner:	Body reads that failed or found no body
+
+.. vinyl_vsc:: c_restored
+	:type:	counter
+	:level:	info
+	:oneliner:	Objects recreated from RocksDB at startup
+
+.. vinyl_vsc:: c_restore_skip
+	:type:	counter
+	:level:	info
+	:oneliner:	Saved objects dropped at startup
+
+	Expired, unreadable, or tied to a ban that no longer exists.
+
+.. vinyl_vsc_end::	hogan

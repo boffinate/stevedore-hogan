@@ -1,0 +1,76 @@
+vtest "hogan: miss then hit, body and headers intact, counters move"
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Origin: a" -hdr "Cache-Control: max-age=300" \
+	    -body "hello hogan"
+
+	rxreq
+	expect req.url == "/b"
+	txresp -hdr "X-Origin: b" -bodylen 70000
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M" \
+	-vcl+backend { } -start
+
+vinyl v1 -cliok "storage.list"
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Origin == "a"
+	expect resp.body == "hello hogan"
+	expect resp.http.X-Vinyl == "1001"
+
+	txreq -url "/a"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Origin == "a"
+	expect resp.body == "hello hogan"
+	expect resp.http.X-Vinyl == "1003 1002"
+
+	txreq -url "/b"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 70000
+
+	txreq -url "/b"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 70000
+	expect resp.http.X-Origin == "b"
+} -run
+
+server s1 -wait
+
+vinyl v1 -expect HOGAN.hogan.c_persist == 2
+vinyl v1 -expect HOGAN.hogan.c_persist_bytes == 70011
+vinyl v1 -expect HOGAN.hogan.c_persist_fail == 0
+vinyl v1 -expect HOGAN.hogan.g_resident == 2
+vinyl v1 -expect HOGAN.hogan.g_ondisk == 0
+vinyl v1 -expect MAIN.cache_hit == 2
+vinyl v1 -expect MAIN.cache_miss == 2
+
+# A ban kills /a on its next lookup; objfree deletes it from RocksDB.
+vinyl v1 -cliok "ban req.url == /a"
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -body "second"
+} -start
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "second"
+} -run
+
+vinyl v1 -expect HOGAN.hogan.c_persist == 3
+vinyl v1 -expect HOGAN.hogan.c_delete == 1
+
+vinyl v1 -vsc HOGAN.*
