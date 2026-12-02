@@ -22,6 +22,9 @@
  * about 72M more than the RAM size, plus Vinyl's own memory.
  *   min_blob=<bytes>	smallest body stored as a blob (default 0)
  *   sync=0|1		fsync the WAL on every write (default 0)
+ *   direct_reads=0|1	open SST and blob files for reading with O_DIRECT,
+ *			bypassing the page cache (default 0). Flush and
+ *			compaction writes stay buffered.
  */
 
 #include "config.h"
@@ -89,6 +92,7 @@ struct hogan_sc {
 	size_t			blockcache;
 	uint64_t		min_blob;
 	int			sync;
+	int			direct_reads;
 
 	const struct stevedore	*stv;
 	struct VSC_hogan	*stats;
@@ -1173,6 +1177,10 @@ hogan_db_open(struct hogan_sc *sc)
 	rocksdb_options_set_enable_pipelined_write(sc->dbopt, 1);
 	rocksdb_options_set_max_total_wal_size(sc->dbopt, 4 * sc->memtable);
 	rocksdb_options_set_block_based_table_factory(sc->dbopt, sc->bbto);
+	/* DB-wide: rocksdb_open_column_families() takes it from dbopt. Set
+	 * before meta and body are copied so their options agree. */
+	rocksdb_options_set_use_direct_reads(sc->dbopt,
+	    (unsigned char)sc->direct_reads);
 
 	sc->metaopt = rocksdb_options_create_copy(sc->dbopt);
 	rocksdb_options_set_write_buffer_size(sc->metaopt, sc->memtable / 4);
@@ -1277,6 +1285,12 @@ hogan_init(struct stevedore *parent, int ac, char * const *av)
 			e = NULL;
 		} else if (!strcmp(arg, "sync=0")) {
 			sc->sync = 0;
+			e = NULL;
+		} else if (!strcmp(arg, "direct_reads=1")) {
+			sc->direct_reads = 1;
+			e = NULL;
+		} else if (!strcmp(arg, "direct_reads=0")) {
+			sc->direct_reads = 0;
 			e = NULL;
 		} else
 			ARGV_ERR("(-s%s) unknown option \"%s\"\n",
