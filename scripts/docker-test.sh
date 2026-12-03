@@ -15,6 +15,9 @@
 #                       checks (default: 1)
 #   HOGAN_ASAN          set to 1 to build Vinyl and hogan with
 #                       AddressSanitizer and run the tests under it
+#   HOGAN_EVICT_ATTRS   evict_attrs= value the VTCs pass to hogan through
+#                       ${evict_attrs} (default: 0). Tests written for one
+#                       setting set it themselves.
 #   HOGAN_REBUILD_VINYL set to 1 to discard the cached Vinyl build
 #   HOGAN_IMAGE         image tag (default: hogan-build:latest)
 #   HOGAN_SHELL         set to 1 to get a shell in the container instead
@@ -31,29 +34,17 @@
 # goes to .work/hogan-asan, so the tree's libhogan.so is left alone. ASan
 # writes its reports to .work/asan-logs/<run>/, and the run fails if any
 # appear, even when every test passed.
-#
-# hogan_format_v1.vtc needs a hogan that writes on-disk format 1. The source
-# of HOGAN_V1_COMMIT, the last commit with that format, is taken from git
-# once into .work/hogan-v1-src-<commit>, and built for each run next to the
-# current hogan, into .work/hogan-v1 (or .work/hogan-v1-asan).
 
 set -eu
 
 HOGAN_DIR=$(cd "$(dirname "$0")/.." && pwd)
 IMAGE=${HOGAN_IMAGE:-hogan-build:latest}
 VINYL_COMMIT=8b4fcbe36
-HOGAN_V1_COMMIT=5239651
-
-V1_SRC=$HOGAN_DIR/.work/hogan-v1-src-$HOGAN_V1_COMMIT
-if [ ! -d "$V1_SRC" ]; then
-	# Into a fresh directory first, so that a run started at the same
-	# time never builds from a half-written tree.
-	mkdir -p "$HOGAN_DIR/.work"
-	V1_TMP=$(mktemp -d "$HOGAN_DIR/.work/hogan-v1-src.XXXXXX")
-	git -C "$HOGAN_DIR" archive "$HOGAN_V1_COMMIT" Makefile src |
-	    tar -x -C "$V1_TMP"
-	mv "$V1_TMP" "$V1_SRC" 2>/dev/null || rm -rf "$V1_TMP"
-fi
+EVICT_ATTRS=${HOGAN_EVICT_ATTRS:-0}
+case "$EVICT_ATTRS" in
+0|1) ;;
+*) echo "HOGAN_EVICT_ATTRS must be 0 or 1" >&2; exit 2 ;;
+esac
 
 if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
 	docker build -f "$HOGAN_DIR/docker/build.Dockerfile" \
@@ -70,7 +61,7 @@ exec docker run --rm \
     -v "$HOGAN_DIR:/hogan" \
     -w /hogan \
     -e VINYL_COMMIT="$VINYL_COMMIT" \
-    -e HOGAN_V1_COMMIT="$HOGAN_V1_COMMIT" \
+    -e EVICT_ATTRS="$EVICT_ATTRS" \
     -e HOGAN_TESTS="${HOGAN_TESTS:-}" \
     -e HOGAN_VTC_ARGS="${HOGAN_VTC_ARGS:-}" \
     -e HOGAN_VTC_JOBS="${HOGAN_VTC_JOBS:-4}" \
@@ -84,14 +75,12 @@ if [ "$HOGAN_ASAN" = 1 ]; then
 	SFX=-asan
 	VINYL_CONF="--enable-asan --without-jemalloc"
 	OUT=$W/hogan-asan
-	V1OUT=$W/hogan-v1-asan
 	: "${HOGAN_CFLAGS:=-O1 -g -fno-omit-frame-pointer -fsanitize=address}"
 	VTC_TIMEOUT=900
 else
 	SFX=
 	VINYL_CONF=
 	OUT=/hogan
-	V1OUT=$W/hogan-v1
 	VTC_TIMEOUT=300
 fi
 SRC=$W/vinyl-src$SFX
@@ -124,18 +113,13 @@ echo "=== building hogan$SFX"
 # -B: through the bind mount, a source saved on the host a moment earlier
 # can still show its old mtime, and make then kept a stale libhogan.so.
 # The full build takes a few seconds.
-build_hogan() {
-	if [ -n "$HOGAN_CFLAGS" ]; then
-		make -B -C "$1" VINYLSRC="$SRC" VINYLBUILD="$BLD" O="$2" \
-		    HOGAN_DEBUG="$HOGAN_DEBUG" CFLAGS="$HOGAN_CFLAGS"
-	else
-		make -B -C "$1" VINYLSRC="$SRC" VINYLBUILD="$BLD" O="$2" \
-		    HOGAN_DEBUG="$HOGAN_DEBUG"
-	fi
-}
-build_hogan /hogan "$OUT"
-echo "=== building hogan $HOGAN_V1_COMMIT$SFX, on-disk format 1"
-build_hogan "$W/hogan-v1-src-$HOGAN_V1_COMMIT" "$V1OUT"
+if [ -n "$HOGAN_CFLAGS" ]; then
+	make -B -C /hogan VINYLSRC="$SRC" VINYLBUILD="$BLD" O="$OUT" \
+	    HOGAN_DEBUG="$HOGAN_DEBUG" CFLAGS="$HOGAN_CFLAGS"
+else
+	make -B -C /hogan VINYLSRC="$SRC" VINYLBUILD="$BLD" O="$OUT" \
+	    HOGAN_DEBUG="$HOGAN_DEBUG"
+fi
 
 if [ "$HOGAN_ASAN" = 1 ]; then
 	ASAN_LOG=$W/asan-logs/$(date +%Y%m%d-%H%M%S)-$$
@@ -153,14 +137,27 @@ if [ -n "$HOGAN_TESTS" ]; then
 else
 	TESTS=$(ls hogan_*.vtc)
 fi
-echo "=== running: $(echo $TESTS)"
+if [ "$HOGAN_DEBUG" = 0 ]; then
+	# test_read_fail= exists only in HOGAN_DEBUG builds, so vinyld would
+	# refuse the argument.
+	KEEP=
+	for t in $TESTS; do
+		if grep -q test_read_fail= "$t"; then
+			echo "=== skipping $t: test_read_fail needs HOGAN_DEBUG=1"
+		else
+			KEEP="$KEEP $t"
+		fi
+	done
+	TESTS=$KEEP
+fi
+echo "=== running with evict_attrs=$EVICT_ATTRS: $(echo $TESTS)"
 export PATH="$PFX/sbin:$PFX/bin:$PATH"
 # -k keeps going after a failure so one run reports every test. -b: the
 # default 1 MB log buffer overflows on the multi-megabyte body dumps.
 rc=0
 vinyltest -k -b 128M -j"$HOGAN_VTC_JOBS" -t "$VTC_TIMEOUT" \
     ${HOGAN_VTC_ARGS:--q} -Dlibhogan="$OUT/libhogan.so" \
-    -Dlibhogan_v1="$V1OUT/libhogan.so" $TESTS || rc=$?
+    -Devict_attrs="$EVICT_ATTRS" $TESTS || rc=$?
 
 if [ "$HOGAN_ASAN" = 1 ]; then
 	if [ -n "$(ls -A "$ASAN_LOG")" ]; then

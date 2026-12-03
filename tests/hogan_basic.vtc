@@ -13,7 +13,7 @@ server s1 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,evict_attrs=${evict_attrs}" \
 	-vcl+backend { } -start
 
 vinyl v1 -cliok "storage.list"

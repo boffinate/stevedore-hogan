@@ -1,0 +1,269 @@
+vtest "hogan evict_attrs=1: headers, VXID, HEAD, 304s and obj.http after whole-object eviction"
+
+# Six objects with their own X-Obj, ETag, Last-Modified and Cache-Control
+# headers, against 1 MiB of RAM. Two 600 KiB objects from s2 then push
+# everything else out whole: struct object, headers and body are freed and
+# only hogan's stub is left (g_stub). Every hit must come back with the
+# right headers and body. The VXID in X-Vinyl is served from the stub; it
+# must equal the fetch's bereq.xid, which the object stored in a header.
+#
+# After a second push: a HEAD request, client If-None-Match and
+# If-Modified-Since (with Last-Modified removed from the response, Vinyl
+# compares OA_LASTMODIFIED, which came back from disk) and a read of
+# obj.http in vcl_hit, which reloads the attributes before cnt_deliver()
+# and leaves the body to the delivery.
+#
+# The request lists were written out by a script; keep the counters
+# checked below in step with them.
+
+server s1 {
+	rxreq
+	expect req.url == "/o1"
+	txresp -hdr "X-Obj: 1" -hdr {ETag: "e1"} \
+	    -hdr "Last-Modified: Wed, 01 Jan 2025 01:00:00 GMT" \
+	    -hdr "Cache-Control: max-age=3601" -bodylen 1001
+	rxreq
+	expect req.url == "/o2"
+	txresp -hdr "X-Obj: 2" -hdr {ETag: "e2"} \
+	    -hdr "Last-Modified: Wed, 01 Jan 2025 02:00:00 GMT" \
+	    -hdr "Cache-Control: max-age=3602" -bodylen 1002
+	rxreq
+	expect req.url == "/o3"
+	txresp -hdr "X-Obj: 3" -hdr {ETag: "e3"} \
+	    -hdr "Last-Modified: Wed, 01 Jan 2025 03:00:00 GMT" \
+	    -hdr "Cache-Control: max-age=3603" -bodylen 1003
+	rxreq
+	expect req.url == "/o4"
+	txresp -hdr "X-Obj: 4" -hdr {ETag: "e4"} \
+	    -hdr "Last-Modified: Wed, 01 Jan 2025 04:00:00 GMT" \
+	    -hdr "Cache-Control: max-age=3604" -bodylen 1004
+	rxreq
+	expect req.url == "/o5"
+	txresp -hdr "X-Obj: 5" -hdr {ETag: "e5"} \
+	    -hdr "Last-Modified: Wed, 01 Jan 2025 05:00:00 GMT" \
+	    -hdr "Cache-Control: max-age=3605" -bodylen 1005
+	rxreq
+	expect req.url == "/o6"
+	txresp -hdr "X-Obj: 6" -hdr {ETag: "e6"} \
+	    -hdr "Last-Modified: Wed, 01 Jan 2025 06:00:00 GMT" \
+	    -hdr "Cache-Control: max-age=3606" -bodylen 1006
+} -start
+
+server s2 -repeat 4 {
+	rxreq
+	txresp -bodylen 614400
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M,evict_attrs=1" \
+	-vcl+backend {
+	sub vcl_recv {
+		if (req.url ~ "^/push") {
+			set req.backend_hint = s2;
+		}
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+		set beresp.http.X-Fetch-Vxid = bereq.xid;
+	}
+	sub vcl_hit {
+		if (req.http.X-Read-Obj) {
+			set req.http.X-Hit-Obj = obj.http.X-Obj;
+		}
+	}
+	sub vcl_deliver {
+		set resp.http.X-Obj-Vxid =
+		    regsub(resp.http.X-Vinyl, "^[0-9]+ ", "");
+		if (req.http.X-Hit-Obj) {
+			set resp.http.X-Hit-Obj = req.http.X-Hit-Obj;
+		}
+		/* Then the 304 decision reads OA_LASTMODIFIED. */
+		if (req.http.X-No-LM) {
+			unset resp.http.Last-Modified;
+		}
+	}
+} -start
+
+client c1 {
+	txreq -url "/o1"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 1001
+	txreq -url "/o2"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 1002
+	txreq -url "/o3"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 1003
+	txreq -url "/o4"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 1004
+	txreq -url "/o5"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 1005
+	txreq -url "/o6"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 1006
+} -run
+
+vinyl v1 -expect HOGAN.hogan.c_persist == 6
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+client cp1 {
+	txreq -url "/push1"
+	rxresp
+	expect resp.bodylen == 614400
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 7
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+client cp2 {
+	txreq -url "/push2"
+	rxresp
+	expect resp.bodylen == 614400
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 8
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+# The six and /push1. /push2 only fits once /push1 is gone, and /push1 is
+# behind the six in the eviction order.
+vinyl v1 -expect HOGAN.hogan.g_stub == 7
+vinyl v1 -expect HOGAN.hogan.c_attr_evict == 7
+vinyl v1 -expect HOGAN.hogan.g_bytes <= 1048576
+
+client c2 {
+	txreq -url "/o1"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.X-Obj == "1"
+	expect resp.http.ETag == {"e1"}
+	expect resp.http.Last-Modified == "Wed, 01 Jan 2025 01:00:00 GMT"
+	expect resp.http.Cache-Control == "max-age=3601"
+	expect resp.http.Age ~ "^[0-9]+$"
+	expect resp.http.X-Obj-Vxid == resp.http.X-Fetch-Vxid
+	expect resp.bodylen == 1001
+	txreq -url "/o2"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.X-Obj == "2"
+	expect resp.http.ETag == {"e2"}
+	expect resp.http.Last-Modified == "Wed, 01 Jan 2025 02:00:00 GMT"
+	expect resp.http.Cache-Control == "max-age=3602"
+	expect resp.http.Age ~ "^[0-9]+$"
+	expect resp.http.X-Obj-Vxid == resp.http.X-Fetch-Vxid
+	expect resp.bodylen == 1002
+	txreq -url "/o3"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.X-Obj == "3"
+	expect resp.http.ETag == {"e3"}
+	expect resp.http.Last-Modified == "Wed, 01 Jan 2025 03:00:00 GMT"
+	expect resp.http.Cache-Control == "max-age=3603"
+	expect resp.http.Age ~ "^[0-9]+$"
+	expect resp.http.X-Obj-Vxid == resp.http.X-Fetch-Vxid
+	expect resp.bodylen == 1003
+	txreq -url "/o4"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.X-Obj == "4"
+	expect resp.http.ETag == {"e4"}
+	expect resp.http.Last-Modified == "Wed, 01 Jan 2025 04:00:00 GMT"
+	expect resp.http.Cache-Control == "max-age=3604"
+	expect resp.http.Age ~ "^[0-9]+$"
+	expect resp.http.X-Obj-Vxid == resp.http.X-Fetch-Vxid
+	expect resp.bodylen == 1004
+	txreq -url "/o5"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.X-Obj == "5"
+	expect resp.http.ETag == {"e5"}
+	expect resp.http.Last-Modified == "Wed, 01 Jan 2025 05:00:00 GMT"
+	expect resp.http.Cache-Control == "max-age=3605"
+	expect resp.http.Age ~ "^[0-9]+$"
+	expect resp.http.X-Obj-Vxid == resp.http.X-Fetch-Vxid
+	expect resp.bodylen == 1005
+	txreq -url "/o6"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.X-Obj == "6"
+	expect resp.http.ETag == {"e6"}
+	expect resp.http.Last-Modified == "Wed, 01 Jan 2025 06:00:00 GMT"
+	expect resp.http.Cache-Control == "max-age=3606"
+	expect resp.http.Age ~ "^[0-9]+$"
+	expect resp.http.X-Obj-Vxid == resp.http.X-Fetch-Vxid
+	expect resp.bodylen == 1006
+} -run
+
+# Each hit reloaded attributes and body in one read, in ObjTouch().
+vinyl v1 -expect HOGAN.hogan.c_attr_reload == 6
+vinyl v1 -expect HOGAN.hogan.c_attr_reload_body == 6
+vinyl v1 -expect HOGAN.hogan.g_stub == 1
+
+client cp3 {
+	txreq -url "/push3"
+	rxresp
+	expect resp.bodylen == 614400
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 9
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+client cp4 {
+	txreq -url "/push4"
+	rxresp
+	expect resp.bodylen == 614400
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 10
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+vinyl v1 -expect HOGAN.hogan.g_stub == 9
+
+client c3 {
+	txreq -req HEAD -url "/o1"
+	rxresphdrs
+	expect resp.status == 200
+	expect resp.http.X-Obj == "1"
+	expect resp.http.X-Vinyl ~ " "
+
+	txreq -url "/o2" -hdr {If-None-Match: "e2"}
+	rxresp
+	expect resp.status == 304
+	expect resp.http.ETag == {"e2"}
+
+	txreq -url "/o3" -hdr "X-No-LM: 1" \
+	    -hdr "If-Modified-Since: Wed, 01 Jan 2025 03:00:00 GMT"
+	rxresp
+	expect resp.status == 304
+	txreq -url "/o3" -hdr "X-No-LM: 1" \
+	    -hdr "If-Modified-Since: Wed, 01 Jan 2025 02:00:00 GMT"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 1003
+
+	txreq -url "/o4" -hdr "X-Read-Obj: 1"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Hit-Obj == "4"
+	expect resp.http.X-Obj == "4"
+	expect resp.bodylen == 1004
+} -run
+
+vinyl v1 -vsc HOGAN.*
+# /o1, /o2 and the first /o3 reloaded in ObjTouch(). /o4 reloaded its
+# attributes only, in vcl_hit; its body came back separately (c_reload).
+vinyl v1 -expect HOGAN.hogan.c_attr_reload == 10
+vinyl v1 -expect HOGAN.hogan.c_attr_reload_body == 9
+vinyl v1 -expect MAIN.backend_req == 10
+vinyl v1 -expect MAIN.n_lru_nuked == 0
+vinyl v1 -expect HOGAN.hogan.c_reload_fail == 0
+vinyl v1 -expect HOGAN.hogan.c_placeholder == 0
+vinyl v1 -expect HOGAN.hogan.c_fail == 0

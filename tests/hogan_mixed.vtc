@@ -44,7 +44,7 @@ shell {
 # The origin's port is only known now, so the real VCL is loaded by hand.
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,24M" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,24M,evict_attrs=${evict_attrs}" \
 	-arg "-pthread_pool_max=200" \
 	-arg "-pban_lurker_age=0" \
 	-arg "-pban_lurker_batch=1000000" \

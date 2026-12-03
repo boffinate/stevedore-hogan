@@ -1,0 +1,120 @@
+vtest "hogan evict_attrs=1: a conditional fetch revalidates an evicted stale object"
+
+# Two objects with ETag and Last-Modified, TTL 1 s and keep 1 h, one of them
+# gzipped. Both are pushed out whole and go stale. The next request for
+# each is a miss with the stub as the stale object: Vinyl builds
+# If-None-Match and If-Modified-Since from its headers, which are read
+# back from disk, and OF_IMSCAND and the length come from the stub. The
+# backend answers 304, so the new object's body is copied from the stale
+# one, read back from disk too, along with OA_FLAGS and OA_GZIPBITS.
+
+server s1 {
+	rxreq
+	expect req.url == "/ims"
+	txresp -hdr {ETag: "e1"} -hdr "Last-Modified: Wed, 01 Jan 2025 00:00:00 GMT" \
+	    -body "the original body of /ims"
+	rxreq
+	expect req.url == "/imsgz"
+	txresp -hdr {ETag: "e2"} -hdr "Last-Modified: Wed, 01 Jan 2025 00:00:00 GMT" \
+	    -body "the original body of /imsgz, which is gzipped in the cache"
+
+	rxreq
+	expect req.url == "/ims"
+	expect req.http.If-None-Match == {"e1"}
+	expect req.http.If-Modified-Since == "Wed, 01 Jan 2025 00:00:00 GMT"
+	txresp -status 304 -hdr {ETag: "e1"} -hdr "X-Revalidated: 1" -nolen
+	rxreq
+	expect req.url == "/imsgz"
+	expect req.http.If-None-Match ~ "e2"
+	expect req.http.If-Modified-Since == "Wed, 01 Jan 2025 00:00:00 GMT"
+	txresp -status 304 -hdr {ETag: "e2"} -hdr "X-Revalidated: 1" -nolen
+} -start
+
+server s2 -repeat 2 {
+	rxreq
+	txresp -bodylen 614400
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M,evict_attrs=1" \
+	-vcl+backend {
+	sub vcl_recv {
+		if (req.url ~ "^/push") {
+			set req.backend_hint = s2;
+		}
+	}
+	sub vcl_backend_response {
+		if (bereq.url ~ "^/push") {
+			set beresp.ttl = 1h;
+		} else {
+			set beresp.ttl = 1s;
+			set beresp.grace = 0s;
+			set beresp.keep = 1h;
+		}
+		if (bereq.url == "/imsgz") {
+			set beresp.do_gzip = true;
+		}
+	}
+} -start
+
+client c1 {
+	txreq -url "/ims"
+	rxresp
+	expect resp.body == "the original body of /ims"
+	txreq -url "/imsgz" -hdr "Accept-Encoding: gzip"
+	rxresp
+	gunzip
+	expect resp.body == "the original body of /imsgz, which is gzipped in the cache"
+} -run
+
+vinyl v1 -expect HOGAN.hogan.c_persist == 2
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+client cp1 {
+	txreq -url "/push1"
+	rxresp
+	expect resp.bodylen == 614400
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 3
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+client cp2 {
+	txreq -url "/push2"
+	rxresp
+	expect resp.bodylen == 614400
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 4
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.g_stub == 3
+
+delay 1.5
+
+client c2 {
+	txreq -url "/ims"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Revalidated == "1"
+	expect resp.body == "the original body of /ims"
+	txreq -url "/imsgz" -hdr "Accept-Encoding: gzip"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Revalidated == "1"
+	expect resp.http.Content-Encoding == "gzip"
+	gunzip
+	expect resp.body == "the original body of /imsgz, which is gzipped in the cache"
+	txreq -url "/imsgz"
+	rxresp
+	expect resp.http.Content-Encoding == <undef>
+	expect resp.body == "the original body of /imsgz, which is gzipped in the cache"
+} -run
+
+server s1 -wait
+vinyl v1 -vsc HOGAN.*
+vinyl v1 -expect MAIN.fetch_304 == 2
+# Each stale stub: its headers for the conditional request, then its body
+# for the copy.
+vinyl v1 -expect HOGAN.hogan.c_attr_reload == 2
+vinyl v1 -expect HOGAN.hogan.c_attr_reload_body == 0
+vinyl v1 -expect HOGAN.hogan.c_reload >= 2
+vinyl v1 -expect HOGAN.hogan.c_reload_fail == 0
+vinyl v1 -expect HOGAN.hogan.c_fail == 0

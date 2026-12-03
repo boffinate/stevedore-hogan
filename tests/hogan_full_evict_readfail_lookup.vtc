@@ -1,0 +1,129 @@
+vtest "hogan evict_attrs=1: a failed read under oh->mtx, while a lookup checks a ban against one of several variants"
+
+# /v has three variants (Vary: X-Variant), all pushed out whole. A ban that
+# the lurker cannot evaluate (it uses req.url) makes every lookup read the
+# matching variant's headers back under oh->mtx. test_read_fail=1 makes the
+# first of those reads, for variant b, fail. The Vary match itself reads
+# nothing, so a and c are untouched. Variant b becomes a placeholder: the
+# ban (which needs its X-Tag) does not match it, so the lookup hits it and
+# the client gets a 503 with Content-Length: 0, never the body or headers
+# of a or c. The next request for b is a miss. a and c are still hits with
+# their own bodies, and c, whose X-Tag the ban matches, is a miss.
+
+server s1 {
+	rxreq
+	expect req.http.X-Variant == "a"
+	txresp -hdr "Vary: X-Variant" -hdr "X-Tag: keep" -body "variant a"
+	rxreq
+	expect req.http.X-Variant == "b"
+	txresp -hdr "Vary: X-Variant" -hdr "X-Tag: keep" -body "variant b"
+	rxreq
+	expect req.http.X-Variant == "c"
+	txresp -hdr "Vary: X-Variant" -hdr "X-Tag: drop" -body "variant c"
+
+	rxreq
+	expect req.http.X-Variant == "b"
+	txresp -hdr "Vary: X-Variant" -hdr "X-Tag: keep" -body "variant b again"
+	rxreq
+	expect req.http.X-Variant == "c"
+	txresp -hdr "Vary: X-Variant" -hdr "X-Tag: keep" -body "variant c again"
+} -start
+
+server s2 -repeat 2 {
+	rxreq
+	txresp -bodylen 614400
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M,evict_attrs=1,test_read_fail=1" \
+	-vcl+backend {
+	sub vcl_recv {
+		if (req.url ~ "^/push") {
+			set req.backend_hint = s2;
+		}
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+} -start
+
+client c1 {
+	txreq -url "/v" -hdr "X-Variant: a"
+	rxresp
+	expect resp.body == "variant a"
+	txreq -url "/v" -hdr "X-Variant: b"
+	rxresp
+	expect resp.body == "variant b"
+	txreq -url "/v" -hdr "X-Variant: c"
+	rxresp
+	expect resp.body == "variant c"
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 3
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+client cp1 {
+	txreq -url "/push1"
+	rxresp
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 4
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+client cp2 {
+	txreq -url "/push2"
+	rxresp
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 5
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.g_stub == 4
+
+vinyl v1 -cliok "ban req.url == /v && obj.http.X-Tag == drop"
+
+client c2 {
+	txreq -url "/v" -hdr "X-Variant: b"
+	rxresp
+	expect resp.status == 503
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.X-Tag == <undef>
+	expect resp.http.Content-Length == "0"
+	expect resp.bodylen == 0
+} -run
+
+vinyl v1 -expect HOGAN.hogan.c_reload_fail == 1
+vinyl v1 -expect HOGAN.hogan.c_placeholder == 1
+vinyl v1 -expect HOGAN.hogan.c_attr_reload == 0
+
+client c3 {
+	txreq -url "/v" -hdr "X-Variant: a"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.X-Tag == "keep"
+	expect resp.body == "variant a"
+
+	txreq -url "/v" -hdr "X-Variant: b"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Vinyl !~ " "
+	expect resp.body == "variant b again"
+
+	txreq -url "/v" -hdr "X-Variant: c"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Vinyl !~ " "
+	expect resp.body == "variant c again"
+
+	txreq -url "/v" -hdr "X-Variant: a"
+	rxresp
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.body == "variant a"
+} -run
+
+server s1 -wait
+vinyl v1 -vsc HOGAN.*
+# a and c had their headers read for the ban check; a then its body too.
+vinyl v1 -expect HOGAN.hogan.c_attr_reload == 2
+vinyl v1 -expect HOGAN.hogan.c_attr_reload_body == 0
+vinyl v1 -expect HOGAN.hogan.c_reload == 1
+vinyl v1 -expect MAIN.bans_obj_killed == 1
+vinyl v1 -expect HOGAN.hogan.c_reload_fail == 1
+vinyl v1 -expect HOGAN.hogan.c_fail == 0

@@ -1,0 +1,91 @@
+vtest "hogan evict_attrs=1: a panic on a stub prints the stub, and the object survives the restart"
+
+# /a is pushed out whole. Its vcl_hit panics before anything has read its
+# headers, so the object is still a stub: the panic shows hogan's line
+# with state=stub, the VXID and length from the stub, and SML's
+# "Simple = (nil)". After a restart of the child the loader restores /a,
+# and it is a hit with no backend request.
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "Vary: X-Variant" -body "a"
+} -start
+
+server s2 -repeat 2 {
+	rxreq
+	txresp -bodylen 614400
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-p feature=+no_coredump" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M,evict_attrs=1" \
+	-vcl+backend {
+	import vtc;
+
+	sub vcl_recv {
+		if (req.url ~ "^/push") {
+			set req.backend_hint = s2;
+		}
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+	sub vcl_hit {
+		if (req.http.X-Panic) {
+			vtc.panic("hogan full eviction panic test");
+		}
+	}
+} -start
+
+client c1 {
+	txreq -url "/a" -hdr "X-Variant: x"
+	rxresp
+	expect resp.body == "a"
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+client cp1 {
+	txreq -url "/push1"
+	rxresp
+	expect resp.bodylen == 614400
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 2
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+client cp2 {
+	txreq -url "/push2"
+	rxresp
+	expect resp.bodylen == 614400
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 3
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.g_stub == 2
+
+client c1 {
+	txreq -url "/a" -hdr "X-Variant: x" -hdr "X-Panic: 1"
+	expect_close
+} -run
+
+delay 0.5
+# flags 0x3b: PERSISTED, EVICTED, SAVED_VALID, FA_FINAL and STUB.
+vinyl v1 -cliexpect "Hogan = 0x[0-9a-f]+ .id=1, flags=0x3b, qstate=3, vxid=1002, len=1, vary_len=[1-9][0-9]*, res=\\(nil\\), state=stub" "panic.show"
+vinyl v1 -cliexpect "Simple = \\(nil\\)" "panic.show"
+vinyl v1 -cliok "panic.clear"
+
+# vtest turns auto_restart off. The loader brings /a back.
+vinyl v1 -cliok "start"
+vinyl v1 -expect HOGAN.hogan.c_restored == 3
+
+client c2 {
+	txreq -url "/a" -hdr "X-Variant: x"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Vinyl ~ " 1002$"
+	expect resp.body == "a"
+} -run
+
+vinyl v1 -expect MAIN.backend_req == 0
+vinyl v1 -expect HOGAN.hogan.c_reload_fail == 0
+vinyl v1 -expectexit 0x40

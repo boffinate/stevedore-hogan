@@ -1,0 +1,234 @@
+vtest "hogan evict_attrs=1: expiring, banning and purging stubs never reads the disk"
+
+# 200 objects with a 10 s TTL and no grace or keep are pushed out whole
+# and then expire. The expiry thread reads their VXID with no lock (from
+# the stub), sends OEV_EXPIRE (hogan marks them EXPIRING) and frees them:
+# nothing may be read back (c_attr_reload and c_reload stay 0), and every
+# one is deleted from RocksDB. Then 200 more, killed by a ban the lurker
+# evaluates from the objcore alone (obj.ttl), and ten purged by URL.
+#
+# vcl_hash hashes the request's VXID for /e and /k, so every request makes
+# a new object.
+
+server s1 {
+	rxreq
+	expect req.url == "/p1"
+	txresp -body "p1"
+	rxreq
+	expect req.url == "/p2"
+	txresp -body "p2"
+	rxreq
+	expect req.url == "/p3"
+	txresp -body "p3"
+	rxreq
+	expect req.url == "/p4"
+	txresp -body "p4"
+	rxreq
+	expect req.url == "/p5"
+	txresp -body "p5"
+	rxreq
+	expect req.url == "/p6"
+	txresp -body "p6"
+	rxreq
+	expect req.url == "/p7"
+	txresp -body "p7"
+	rxreq
+	expect req.url == "/p8"
+	txresp -body "p8"
+	rxreq
+	expect req.url == "/p9"
+	txresp -body "p9"
+	rxreq
+	expect req.url == "/p10"
+	txresp -body "p10"
+} -start
+
+# One connection per fetch (vcl_backend_fetch closes them): with one
+# keepalive connection, Vinyl sometimes opened a second one while the
+# first was being recycled, and that fetch waited for a server that only
+# listened on the first.
+server s0 {
+	rxreq
+	txresp -body "short"
+} -dispatch
+
+server s3 -repeat 4 {
+	rxreq
+	txresp -bodylen 614400
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M,evict_attrs=1" \
+	-arg "-pshortlived=0" \
+	-arg "-pban_lurker_age=0" \
+	-arg "-pban_lurker_sleep=0.01" \
+	-vcl+backend {
+	sub vcl_recv {
+		if (req.method == "PURGE") {
+			return (purge);
+		}
+		if (req.url ~ "^/push") {
+			set req.backend_hint = s3;
+		} else if (req.url ~ "^/[ek]$") {
+			set req.backend_hint = s0;
+		}
+	}
+	sub vcl_hash {
+		if (req.url ~ "^/[ek]$") {
+			hash_data(req.xid);
+			return (lookup);
+		}
+	}
+	sub vcl_backend_fetch {
+		if (bereq.url ~ "^/[ek]$") {
+			set bereq.http.Connection = "close";
+		}
+	}
+	sub vcl_backend_response {
+		set beresp.grace = 0s;
+		set beresp.keep = 0s;
+		if (bereq.url == "/e") {
+			set beresp.ttl = 10s;
+		} else if (bereq.url == "/k") {
+			set beresp.ttl = 30m;
+		} else {
+			set beresp.ttl = 1h;
+		}
+	}
+} -start
+
+client c1 -repeat 200 {
+	txreq -url "/e"
+	rxresp
+	expect resp.body == "short"
+} -run
+
+vinyl v1 -expect HOGAN.hogan.c_persist == 200
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+client cp1 {
+	txreq -url "/push1"
+	rxresp
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 201
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+client cp2 {
+	txreq -url "/push2"
+	rxresp
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 202
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.g_stub == 201
+
+# Long enough for the slowest fetches above to expire.
+delay 8
+vinyl v1 -expect MAIN.n_expired == 200
+vinyl v1 -expect HOGAN.hogan.c_delete == 200
+vinyl v1 -expect HOGAN.hogan.g_stub == 1
+vinyl v1 -expect HOGAN.hogan.c_attr_reload == 0
+vinyl v1 -expect HOGAN.hogan.c_reload == 0
+
+client c2 -repeat 200 {
+	txreq -url "/k"
+	rxresp
+	expect resp.body == "short"
+} -run
+client c3 {
+	txreq -url "/p1"
+	rxresp
+	expect resp.body == "p1"
+	txreq -url "/p2"
+	rxresp
+	expect resp.body == "p2"
+	txreq -url "/p3"
+	rxresp
+	expect resp.body == "p3"
+	txreq -url "/p4"
+	rxresp
+	expect resp.body == "p4"
+	txreq -url "/p5"
+	rxresp
+	expect resp.body == "p5"
+	txreq -url "/p6"
+	rxresp
+	expect resp.body == "p6"
+	txreq -url "/p7"
+	rxresp
+	expect resp.body == "p7"
+	txreq -url "/p8"
+	rxresp
+	expect resp.body == "p8"
+	txreq -url "/p9"
+	rxresp
+	expect resp.body == "p9"
+	txreq -url "/p10"
+	rxresp
+	expect resp.body == "p10"
+} -run
+
+vinyl v1 -expect HOGAN.hogan.c_persist == 412
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+client cp3 {
+	txreq -url "/push3"
+	rxresp
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 413
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+client cp4 {
+	txreq -url "/push4"
+	rxresp
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 414
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+# The 200 /k, the ten /p, and /push1 to /push3.
+vinyl v1 -expect HOGAN.hogan.g_stub == 213
+
+# Every /k expires within 50 minutes; the push objects and /p do not.
+vinyl v1 -cliok "ban obj.ttl < 50m"
+vinyl v1 -expect MAIN.bans_lurker_obj_killed == 200
+
+client c4 {
+	txreq -req PURGE -url "/p1"
+	rxresp
+	expect resp.status == 200
+	txreq -req PURGE -url "/p2"
+	rxresp
+	expect resp.status == 200
+	txreq -req PURGE -url "/p3"
+	rxresp
+	expect resp.status == 200
+	txreq -req PURGE -url "/p4"
+	rxresp
+	expect resp.status == 200
+	txreq -req PURGE -url "/p5"
+	rxresp
+	expect resp.status == 200
+	txreq -req PURGE -url "/p6"
+	rxresp
+	expect resp.status == 200
+	txreq -req PURGE -url "/p7"
+	rxresp
+	expect resp.status == 200
+	txreq -req PURGE -url "/p8"
+	rxresp
+	expect resp.status == 200
+	txreq -req PURGE -url "/p9"
+	rxresp
+	expect resp.status == 200
+	txreq -req PURGE -url "/p10"
+	rxresp
+	expect resp.status == 200
+} -run
+
+vinyl v1 -expect HOGAN.hogan.c_delete == 410
+vinyl v1 -expect HOGAN.hogan.g_stub == 3
+vinyl v1 -expect MAIN.n_object == 4
+
+server s1 -wait
+vinyl v1 -vsc HOGAN.*
+vinyl v1 -expect HOGAN.hogan.c_attr_reload == 0
+vinyl v1 -expect HOGAN.hogan.c_reload == 0
+vinyl v1 -expect HOGAN.hogan.c_reload_fail == 0
+vinyl v1 -expect HOGAN.hogan.c_fail == 0
+vinyl v1 -expect MAIN.n_lru_nuked == 0

@@ -1,0 +1,124 @@
+vtest "hogan evict_attrs=1: ESI parents and includes rebuilt from stubs"
+
+# Two ESI pages with three includes each, against 1 MiB of RAM: one set
+# gzipped (beresp.do_gzip), one plain. A 600 KiB object then pushes all
+# eight out whole. ESI data, OA_FLAGS and the gzip bits must come back:
+# a gzip client makes ved_gzgz_init() read and assert on every include's
+# gzip bits, and a plain client gets the gzipped set gunzipped. The plain
+# set is compared byte for byte. Each page is assembled once from stubs
+# and once again from what that left in RAM.
+
+server s1 {
+	rxreq
+	expect req.url == "/gz/parent"
+	txresp -body {G1<esi:include src="/gz/i1"/>G2<esi:include src="/gz/i2"/>G3<esi:include src="/gz/i3"/>G4}
+	rxreq
+	expect req.url == "/gz/i1"
+	txresp -body "gz-include-one"
+	rxreq
+	expect req.url == "/gz/i2"
+	txresp -body "gz-include-two"
+	rxreq
+	expect req.url == "/gz/i3"
+	txresp -body "gz-include-three"
+	rxreq
+	expect req.url == "/p/parent"
+	txresp -body {P1<esi:include src="/p/i1"/>P2<esi:include src="/p/i2"/>P3<esi:include src="/p/i3"/>P4}
+	rxreq
+	expect req.url == "/p/i1"
+	txresp -body "p-include-one"
+	rxreq
+	expect req.url == "/p/i2"
+	txresp -body "p-include-two"
+	rxreq
+	expect req.url == "/p/i3"
+	txresp -body "p-include-three"
+} -start
+
+server s2 -repeat 2 {
+	rxreq
+	txresp -bodylen 614400
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M,evict_attrs=1" \
+	-arg "-pfeature=+esi_disable_xml_check" \
+	-vcl+backend {
+	sub vcl_recv {
+		if (req.url ~ "^/push") {
+			set req.backend_hint = s2;
+		}
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+		if (bereq.url ~ "^/gz/") {
+			set beresp.do_gzip = true;
+		}
+		if (bereq.url ~ "/parent$") {
+			set beresp.do_esi = true;
+		}
+	}
+} -start
+
+client cg {
+	txreq -url "/gz/parent" -hdr "Accept-Encoding: gzip"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.Content-Encoding == "gzip"
+	gunzip
+	expect resp.body == "G1gz-include-oneG2gz-include-twoG3gz-include-threeG4"
+} -run
+
+client cp {
+	txreq -url "/p/parent"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.Content-Encoding == <undef>
+	expect resp.body == "P1p-include-oneP2p-include-twoP3p-include-threeP4"
+} -run
+
+client cgp {
+	txreq -url "/gz/parent"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.Content-Encoding == <undef>
+	expect resp.body == "G1gz-include-oneG2gz-include-twoG3gz-include-threeG4"
+} -run
+
+vinyl v1 -expect HOGAN.hogan.c_persist == 8
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+client cpush1 {
+	txreq -url "/push1"
+	rxresp
+	expect resp.bodylen == 614400
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 9
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+client cpush2 {
+	txreq -url "/push2"
+	rxresp
+	expect resp.bodylen == 614400
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 10
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.g_stub == 9
+
+client cg -run
+vinyl v1 -expect HOGAN.hogan.c_attr_reload == 4
+client cp -run
+vinyl v1 -expect HOGAN.hogan.c_attr_reload == 8
+client cgp -run
+client cg -run
+client cp -run
+
+server s1 -wait
+vinyl v1 -vsc HOGAN.*
+vinyl v1 -expect HOGAN.hogan.c_attr_reload == 8
+vinyl v1 -expect HOGAN.hogan.c_attr_reload_body == 8
+vinyl v1 -expect MAIN.esi_errors == 0
+vinyl v1 -expect MAIN.backend_req == 10
+vinyl v1 -expect HOGAN.hogan.c_reload_fail == 0
+vinyl v1 -expect HOGAN.hogan.c_fail == 0
+vinyl v1 -expect MAIN.n_lru_nuked == 0

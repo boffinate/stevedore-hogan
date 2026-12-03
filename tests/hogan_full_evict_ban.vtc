@@ -1,0 +1,455 @@
+vtest "hogan evict_attrs=1: bans against stubs, from the lurker and at lookup"
+
+# Twenty objects against 1 MiB of RAM: odd ones X-Tag a, the others b or c.
+# Each gets an 8 KiB header in VCL, so that reading their attributes
+# back takes real room: the ten that survive the first ban need more
+# than is left. A 1,000,000 byte object then pushes them all out whole
+# and leaves about 47 KiB of the RAM size free.
+#
+# 1. ban obj.http.X-Tag == a, evaluated by the lurker: it reads back the
+#    attributes of all twenty stubs (attributes only, over the RAM size,
+#    without dropping anything) and kills the ten odd ones. No fetch
+#    follows, so the writer thread must win the overshoot back by itself
+#    (c_reclaim). Then the even objects are hits and the odd ones misses.
+# 2. ban req.url ~ ^/x && obj.http.X-Tag == b, which the lurker cannot
+#    evaluate. Lookups evaluate it under oh->mtx against stubs, so each
+#    reads the attributes back there, without evicting. The b objects
+#    miss, the c objects hit.
+# 3. ban obj.status == 200, through the lurker: the :status: path of
+#    HTTP_GetHdrPack() on stubs. Every remaining object is killed.
+#
+# The request lists were written out by a script; keep the counters
+# checked below in step with them.
+
+server s1 {
+	rxreq
+	expect req.url == "/x1"
+	txresp -hdr "X-Tag: a" -hdr "X-Obj: 1" -body "x1"
+	rxreq
+	expect req.url == "/x2"
+	txresp -hdr "X-Tag: b" -hdr "X-Obj: 2" -body "x2"
+	rxreq
+	expect req.url == "/x3"
+	txresp -hdr "X-Tag: a" -hdr "X-Obj: 3" -body "x3"
+	rxreq
+	expect req.url == "/x4"
+	txresp -hdr "X-Tag: c" -hdr "X-Obj: 4" -body "x4"
+	rxreq
+	expect req.url == "/x5"
+	txresp -hdr "X-Tag: a" -hdr "X-Obj: 5" -body "x5"
+	rxreq
+	expect req.url == "/x6"
+	txresp -hdr "X-Tag: b" -hdr "X-Obj: 6" -body "x6"
+	rxreq
+	expect req.url == "/x7"
+	txresp -hdr "X-Tag: a" -hdr "X-Obj: 7" -body "x7"
+	rxreq
+	expect req.url == "/x8"
+	txresp -hdr "X-Tag: c" -hdr "X-Obj: 8" -body "x8"
+	rxreq
+	expect req.url == "/x9"
+	txresp -hdr "X-Tag: a" -hdr "X-Obj: 9" -body "x9"
+	rxreq
+	expect req.url == "/x10"
+	txresp -hdr "X-Tag: b" -hdr "X-Obj: 10" -body "x10"
+	rxreq
+	expect req.url == "/x11"
+	txresp -hdr "X-Tag: a" -hdr "X-Obj: 11" -body "x11"
+	rxreq
+	expect req.url == "/x12"
+	txresp -hdr "X-Tag: c" -hdr "X-Obj: 12" -body "x12"
+	rxreq
+	expect req.url == "/x13"
+	txresp -hdr "X-Tag: a" -hdr "X-Obj: 13" -body "x13"
+	rxreq
+	expect req.url == "/x14"
+	txresp -hdr "X-Tag: b" -hdr "X-Obj: 14" -body "x14"
+	rxreq
+	expect req.url == "/x15"
+	txresp -hdr "X-Tag: a" -hdr "X-Obj: 15" -body "x15"
+	rxreq
+	expect req.url == "/x16"
+	txresp -hdr "X-Tag: c" -hdr "X-Obj: 16" -body "x16"
+	rxreq
+	expect req.url == "/x17"
+	txresp -hdr "X-Tag: a" -hdr "X-Obj: 17" -body "x17"
+	rxreq
+	expect req.url == "/x18"
+	txresp -hdr "X-Tag: b" -hdr "X-Obj: 18" -body "x18"
+	rxreq
+	expect req.url == "/x19"
+	txresp -hdr "X-Tag: a" -hdr "X-Obj: 19" -body "x19"
+	rxreq
+	expect req.url == "/x20"
+	txresp -hdr "X-Tag: c" -hdr "X-Obj: 20" -body "x20"
+	rxreq
+	expect req.url == "/x1"
+	txresp -hdr "X-Tag: a" -hdr "X-Obj: 1" -body "x1 again"
+	rxreq
+	expect req.url == "/x3"
+	txresp -hdr "X-Tag: a" -hdr "X-Obj: 3" -body "x3 again"
+	rxreq
+	expect req.url == "/x5"
+	txresp -hdr "X-Tag: a" -hdr "X-Obj: 5" -body "x5 again"
+	rxreq
+	expect req.url == "/x7"
+	txresp -hdr "X-Tag: a" -hdr "X-Obj: 7" -body "x7 again"
+	rxreq
+	expect req.url == "/x9"
+	txresp -hdr "X-Tag: a" -hdr "X-Obj: 9" -body "x9 again"
+	rxreq
+	expect req.url == "/x11"
+	txresp -hdr "X-Tag: a" -hdr "X-Obj: 11" -body "x11 again"
+	rxreq
+	expect req.url == "/x13"
+	txresp -hdr "X-Tag: a" -hdr "X-Obj: 13" -body "x13 again"
+	rxreq
+	expect req.url == "/x15"
+	txresp -hdr "X-Tag: a" -hdr "X-Obj: 15" -body "x15 again"
+	rxreq
+	expect req.url == "/x17"
+	txresp -hdr "X-Tag: a" -hdr "X-Obj: 17" -body "x17 again"
+	rxreq
+	expect req.url == "/x19"
+	txresp -hdr "X-Tag: a" -hdr "X-Obj: 19" -body "x19 again"
+	rxreq
+	expect req.url == "/x2"
+	txresp -hdr "X-Tag: b" -hdr "X-Obj: 2" -body "x2 again"
+	rxreq
+	expect req.url == "/x6"
+	txresp -hdr "X-Tag: b" -hdr "X-Obj: 6" -body "x6 again"
+	rxreq
+	expect req.url == "/x10"
+	txresp -hdr "X-Tag: b" -hdr "X-Obj: 10" -body "x10 again"
+	rxreq
+	expect req.url == "/x14"
+	txresp -hdr "X-Tag: b" -hdr "X-Obj: 14" -body "x14 again"
+	rxreq
+	expect req.url == "/x18"
+	txresp -hdr "X-Tag: b" -hdr "X-Obj: 18" -body "x18 again"
+	rxreq
+	expect req.url == "/one-more"
+	txresp -body "one more"
+} -start
+
+server s2 -repeat 4 {
+	rxreq
+	txresp -bodylen 1000000
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M,evict_attrs=1" \
+	-arg "-pban_lurker_age=0" \
+	-arg "-pban_lurker_sleep=0.01" \
+	-vcl+backend {
+	sub vcl_recv {
+		if (req.url ~ "^/push") {
+			set req.backend_hint = s2;
+		}
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+		if (bereq.url ~ "^/x") {
+			/* 16 bytes doubled nine times: 8 KiB. */
+			set beresp.http.X-Pad = "0123456789abcdef";
+			set beresp.http.X-Pad = beresp.http.X-Pad + beresp.http.X-Pad;
+			set beresp.http.X-Pad = beresp.http.X-Pad + beresp.http.X-Pad;
+			set beresp.http.X-Pad = beresp.http.X-Pad + beresp.http.X-Pad;
+			set beresp.http.X-Pad = beresp.http.X-Pad + beresp.http.X-Pad;
+			set beresp.http.X-Pad = beresp.http.X-Pad + beresp.http.X-Pad;
+			set beresp.http.X-Pad = beresp.http.X-Pad + beresp.http.X-Pad;
+			set beresp.http.X-Pad = beresp.http.X-Pad + beresp.http.X-Pad;
+			set beresp.http.X-Pad = beresp.http.X-Pad + beresp.http.X-Pad;
+			set beresp.http.X-Pad = beresp.http.X-Pad + beresp.http.X-Pad;
+		}
+	}
+} -start
+
+client c1 {
+	txreq -url "/x1"
+	rxresp
+	expect resp.body == "x1"
+	txreq -url "/x2"
+	rxresp
+	expect resp.body == "x2"
+	txreq -url "/x3"
+	rxresp
+	expect resp.body == "x3"
+	txreq -url "/x4"
+	rxresp
+	expect resp.body == "x4"
+	txreq -url "/x5"
+	rxresp
+	expect resp.body == "x5"
+	txreq -url "/x6"
+	rxresp
+	expect resp.body == "x6"
+	txreq -url "/x7"
+	rxresp
+	expect resp.body == "x7"
+	txreq -url "/x8"
+	rxresp
+	expect resp.body == "x8"
+	txreq -url "/x9"
+	rxresp
+	expect resp.body == "x9"
+	txreq -url "/x10"
+	rxresp
+	expect resp.body == "x10"
+	txreq -url "/x11"
+	rxresp
+	expect resp.body == "x11"
+	txreq -url "/x12"
+	rxresp
+	expect resp.body == "x12"
+	txreq -url "/x13"
+	rxresp
+	expect resp.body == "x13"
+	txreq -url "/x14"
+	rxresp
+	expect resp.body == "x14"
+	txreq -url "/x15"
+	rxresp
+	expect resp.body == "x15"
+	txreq -url "/x16"
+	rxresp
+	expect resp.body == "x16"
+	txreq -url "/x17"
+	rxresp
+	expect resp.body == "x17"
+	txreq -url "/x18"
+	rxresp
+	expect resp.body == "x18"
+	txreq -url "/x19"
+	rxresp
+	expect resp.body == "x19"
+	txreq -url "/x20"
+	rxresp
+	expect resp.body == "x20"
+} -run
+
+vinyl v1 -expect HOGAN.hogan.c_persist == 20
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+client cp1 {
+	txreq -url "/push1"
+	rxresp
+	expect resp.bodylen == 1000000
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 21
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.g_stub == 20
+
+vinyl v1 -cliok "ban obj.http.X-Tag == a"
+vinyl v1 -expect MAIN.bans_lurker_obj_killed == 10
+vinyl v1 -expect HOGAN.hogan.c_attr_reload == 20
+vinyl v1 -expect HOGAN.hogan.c_attr_reload_body == 0
+vinyl v1 -expect HOGAN.hogan.c_overcommit > 0
+vinyl v1 -expect HOGAN.hogan.c_reclaim > 0
+vinyl v1 -expect HOGAN.hogan.g_overcommit_bytes == 0
+vinyl v1 -expect HOGAN.hogan.g_bytes <= 1048576
+
+# Back to stubs, so that every hit below reads attributes and body in one.
+client cp2 {
+	txreq -url "/push2"
+	rxresp
+	expect resp.bodylen == 1000000
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 22
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+client c2 {
+	txreq -url "/x1"
+	rxresp
+	expect resp.http.X-Vinyl !~ " "
+	expect resp.body == "x1 again"
+	txreq -url "/x2"
+	rxresp
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.X-Tag == "b"
+	expect resp.http.X-Obj == "2"
+	expect resp.body == "x2"
+	txreq -url "/x3"
+	rxresp
+	expect resp.http.X-Vinyl !~ " "
+	expect resp.body == "x3 again"
+	txreq -url "/x4"
+	rxresp
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.X-Tag == "c"
+	expect resp.http.X-Obj == "4"
+	expect resp.body == "x4"
+	txreq -url "/x5"
+	rxresp
+	expect resp.http.X-Vinyl !~ " "
+	expect resp.body == "x5 again"
+	txreq -url "/x6"
+	rxresp
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.X-Tag == "b"
+	expect resp.http.X-Obj == "6"
+	expect resp.body == "x6"
+	txreq -url "/x7"
+	rxresp
+	expect resp.http.X-Vinyl !~ " "
+	expect resp.body == "x7 again"
+	txreq -url "/x8"
+	rxresp
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.X-Tag == "c"
+	expect resp.http.X-Obj == "8"
+	expect resp.body == "x8"
+	txreq -url "/x9"
+	rxresp
+	expect resp.http.X-Vinyl !~ " "
+	expect resp.body == "x9 again"
+	txreq -url "/x10"
+	rxresp
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.X-Tag == "b"
+	expect resp.http.X-Obj == "10"
+	expect resp.body == "x10"
+	txreq -url "/x11"
+	rxresp
+	expect resp.http.X-Vinyl !~ " "
+	expect resp.body == "x11 again"
+	txreq -url "/x12"
+	rxresp
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.X-Tag == "c"
+	expect resp.http.X-Obj == "12"
+	expect resp.body == "x12"
+	txreq -url "/x13"
+	rxresp
+	expect resp.http.X-Vinyl !~ " "
+	expect resp.body == "x13 again"
+	txreq -url "/x14"
+	rxresp
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.X-Tag == "b"
+	expect resp.http.X-Obj == "14"
+	expect resp.body == "x14"
+	txreq -url "/x15"
+	rxresp
+	expect resp.http.X-Vinyl !~ " "
+	expect resp.body == "x15 again"
+	txreq -url "/x16"
+	rxresp
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.X-Tag == "c"
+	expect resp.http.X-Obj == "16"
+	expect resp.body == "x16"
+	txreq -url "/x17"
+	rxresp
+	expect resp.http.X-Vinyl !~ " "
+	expect resp.body == "x17 again"
+	txreq -url "/x18"
+	rxresp
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.X-Tag == "b"
+	expect resp.http.X-Obj == "18"
+	expect resp.body == "x18"
+	txreq -url "/x19"
+	rxresp
+	expect resp.http.X-Vinyl !~ " "
+	expect resp.body == "x19 again"
+	txreq -url "/x20"
+	rxresp
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.X-Tag == "c"
+	expect resp.http.X-Obj == "20"
+	expect resp.body == "x20"
+} -run
+vinyl v1 -expect HOGAN.hogan.c_attr_reload == 30
+vinyl v1 -expect HOGAN.hogan.c_attr_reload_body == 10
+
+client cp3 {
+	txreq -url "/push3"
+	rxresp
+	expect resp.bodylen == 1000000
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 33
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.g_stub >= 20
+
+vinyl v1 -cliok "ban req.url ~ ^/x && obj.http.X-Tag == b"
+
+client c3 {
+	txreq -url "/x2"
+	rxresp
+	expect resp.http.X-Vinyl !~ " "
+	expect resp.body == "x2 again"
+	txreq -url "/x4"
+	rxresp
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.X-Tag == "c"
+	expect resp.body == "x4"
+	txreq -url "/x6"
+	rxresp
+	expect resp.http.X-Vinyl !~ " "
+	expect resp.body == "x6 again"
+	txreq -url "/x8"
+	rxresp
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.X-Tag == "c"
+	expect resp.body == "x8"
+	txreq -url "/x10"
+	rxresp
+	expect resp.http.X-Vinyl !~ " "
+	expect resp.body == "x10 again"
+	txreq -url "/x12"
+	rxresp
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.X-Tag == "c"
+	expect resp.body == "x12"
+	txreq -url "/x14"
+	rxresp
+	expect resp.http.X-Vinyl !~ " "
+	expect resp.body == "x14 again"
+	txreq -url "/x16"
+	rxresp
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.X-Tag == "c"
+	expect resp.body == "x16"
+	txreq -url "/x18"
+	rxresp
+	expect resp.http.X-Vinyl !~ " "
+	expect resp.body == "x18 again"
+	txreq -url "/x20"
+	rxresp
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.X-Tag == "c"
+	expect resp.body == "x20"
+} -run
+
+# One attribute read per lookup; the c hits then read only their bodies.
+vinyl v1 -expect HOGAN.hogan.c_attr_reload == 40
+vinyl v1 -expect HOGAN.hogan.c_attr_reload_body == 10
+vinyl v1 -expect MAIN.bans_obj_killed == 5
+
+client c4 {
+	txreq -url "/one-more"
+	rxresp
+	expect resp.body == "one more"
+} -run
+vinyl v1 -expect HOGAN.hogan.g_overcommit_bytes == 0
+
+client cp4 {
+	txreq -url "/push4"
+	rxresp
+	expect resp.bodylen == 1000000
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 40
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -cliok "ban obj.status == 200"
+# The twenty /x objects, four push objects and /one-more.
+vinyl v1 -expect MAIN.bans_lurker_obj_killed == 35
+vinyl v1 -expect MAIN.n_object == 0
+
+server s1 -wait
+vinyl v1 -vsc HOGAN.*
+vinyl v1 -expect HOGAN.hogan.c_reload_fail == 0
+vinyl v1 -expect HOGAN.hogan.c_placeholder == 0
+vinyl v1 -expect HOGAN.hogan.c_fail == 0
+vinyl v1 -expect MAIN.n_lru_nuked == 0

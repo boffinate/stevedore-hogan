@@ -31,7 +31,7 @@ server s1 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M,evict_attrs=${evict_attrs}" \
 	-arg "-pfeature=+esi_disable_xml_check" \
 	-vcl+backend {
 	sub vcl_backend_response {
