@@ -1,0 +1,12 @@
+# Docker build trees and local build outputs
+/.work/
+/.build/
+/libhogan.so
+*.so
+*.o
+
+# Benchmark harness, frozen tarballs and results stay on disk only
+/bench/
+
+# Working documents (plans, logs, reports) are kept outside the repository
+/devdocs/

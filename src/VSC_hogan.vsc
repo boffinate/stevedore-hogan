@@ -71,7 +71,7 @@
 .. vinyl_vsc:: c_persist_fail
 	:type:	counter
 	:level:	info
-	:oneliner:	Failed RocksDB writes
+	:oneliner:	Failed RocksDB writes, and saves dropped for lack of memory
 
 .. vinyl_vsc:: c_meta_update
 	:type:	counter

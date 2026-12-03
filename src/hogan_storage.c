@@ -70,6 +70,7 @@
 #include "storage/storage.h"
 #include "storage/storage_simple.h"
 
+#include "vend.h"
 #include "vnum.h"
 #include "vtim.h"
 
@@ -86,9 +87,11 @@ static const char hogan_bans_key[] = "bans";
 static const char hogan_ban_prefix[] = "ban+";
 
 struct hogan_obj;
+struct hogan_res;
 
-/* One entry in the writer's queue. A save is embedded in its hogan_obj, so
- * queueing it allocates nothing and cancelling it is a list removal. */
+/* One entry in the writer's queue. Every kind is allocated when it is
+ * queued and freed once it has left the queue: by the writer after its
+ * batch, or by hogan_q_detach() when a queued save is cancelled. */
 struct hogan_rec {
 	unsigned		magic;
 #define HOGAN_REC_MAGIC		0x48524543
@@ -104,44 +107,84 @@ struct hogan_rec {
 	VTAILQ_ENTRY(hogan_rec)	list;
 };
 
+/* What every object stored by hogan keeps for its whole life. It is kept
+ * to 48 bytes plus the Vary string, because there is one per cached
+ * object; everything needed only while the body is in RAM lives in struct
+ * hogan_res instead.
+ *
+ * It also holds copies of the attributes Vinyl reads without a reference
+ * or without asking for the body: VXID (the expiry thread, with no lock),
+ * Vary (every lookup, under oh->mtx), LEN and FLAGS. hogan_getattr()
+ * serves those four from here, so they never need struct object.
+ *
+ * It is made by hogan_setattr() when the fetch sets OA_HEADERS, after
+ * OA_VARY and OA_VXID and before HSH_Unbusy() hands the object to the
+ * expiry thread under exphdl->mtx, so that thread always sees it. Private
+ * and hit-for-miss objects get none (priv2 stays 0) and are left to SML
+ * throughout, as are objects whose stub could not be allocated or whose
+ * Vary does not fit in vary_len. */
 struct hogan_obj {
-	unsigned		magic;
-#define HOGAN_OBJ_MAGIC		0x484f424a
-	/* Changed only with atomic or/and, because PERSISTED is set under a
-	 * meta stripe while EVICTED and LISTED change under res_mtx. */
-	unsigned		flags;
+	uint16_t		magic;
+#define HOGAN_OBJ_MAGIC		0x484f
+	/* Changed only with atomic or/and, because the bits change under
+	 * different locks: SAVED_VALID under a meta stripe, PERSISTED,
+	 * EVICTED and LISTED under res_mtx, FA_FINAL in hogan_bocdone()
+	 * under none. */
+	uint16_t		flags;
 #define HO_F_PERSISTED		(1U << 0)
 #define HO_F_EVICTED		(1U << 1)
 #define HO_F_LISTED		(1U << 2)
-	uint64_t		id;
-	struct objcore		*oc;
-	VTAILQ_ENTRY(hogan_obj)	list;
-	uint64_t		body_len;
-	vtim_real		touched;
-	/* What the newest meta record written or queued holds, so an event
-	 * that changes neither (OEV_TTLCHG follows every insert into the
-	 * expiry heap) skips the rewrite. Read and written under the meta
-	 * stripe; saved_valid is clear until the writer has built the first
-	 * record, and events before that are left to the writer, which
-	 * reads the objcore when it copies. */
-	int			saved_valid;
-	vtim_real		saved_t_origin;
-	float			saved_ttl;
-	float			saved_grace;
-	float			saved_keep;
-	vtim_real		saved_ban_t;
-
-	/* Write-behind state, under q_mtx. */
-	unsigned		qstate;
+#define HO_F_SAVED_VALID	(1U << 3)
+#define HO_F_FA_FINAL		(1U << 4)	/* fa_len, fa_flags copied */
+	/* OA_FLAGS, valid with FA_FINAL. */
+	uint8_t			fa_flags;
+	/* Write-behind state, under q_mtx. A byte of its own, never part of
+	 * the atomic flags word, because q_mtx is not the lock those
+	 * flags change under. */
+	uint8_t			qstate;
 #define HQ_NONE			0	/* not saved, nothing queued */
 #define HQ_QUEUED		1	/* save waiting in the queue */
 #define HQ_COPYING		2	/* writer is reading the body */
 #define HQ_SAVED		3	/* in a batch, or already on disk */
-	struct hogan_rec	save;
+	uint16_t		vary_len;
+	uint64_t		id;
+	/* OA_VXID and OA_LEN in their stored form (big-endian). OA_LEN is
+	 * also the body length, and is valid with FA_FINAL: the fetch is
+	 * still writing it until hogan_bocdone() copies it. */
+	uint8_t			fa_vxid[8];
+	uint8_t			fa_len[8];
+	/* A hash of the timers and ban time in the newest meta record written
+	 * or queued, so an event that changes neither (OEV_TTLCHG follows
+	 * every insert into the expiry heap) skips the rewrite. Read and
+	 * written under the meta stripe; SAVED_VALID is clear until the
+	 * writer has built the first record, and events before that are left
+	 * to the writer, which reads the objcore when it copies. 64 bits
+	 * because a collision skips a real change: if that change is a soft
+	 * purge, the object comes back fresh after a restart. */
+	uint64_t		saved_hash;
+	/* Written under res_mtx, or before the object is visible. NULL
+	 * while the body is only on disk. */
+	struct hogan_res	*res;
+	uint8_t			vary[];		/* OA_VARY, vary_len bytes */
+};
+
+/* Only while the body is in RAM: made with the hogan_obj, freed when the
+ * body is dropped, made again by a reload. An object whose body is only on
+ * disk costs just its hogan_obj. */
+struct hogan_res {
+	struct objcore		*oc;
+	VTAILQ_ENTRY(hogan_res)	list;		/* res_list, under res_mtx */
+	vtim_real		touched;
 	/* The batch this object was saved in. Its body may only be dropped
 	 * once that batch is on disk (written_seq). */
 	uint64_t		save_seq;
+	/* The queued save, under q_mtx. Set only while qstate is HQ_QUEUED,
+	 * so that hogan_q_detach() can take it out of the queue. */
+	struct hogan_rec	*save;
 };
+
+_Static_assert(sizeof(struct hogan_obj) == 48, "hogan_obj grew");
+_Static_assert(sizeof(struct hogan_res) == 48, "hogan_res grew");
 
 struct hogan_sc {
 	unsigned		magic;
@@ -161,7 +204,7 @@ struct hogan_sc {
 	VCL_BYTES		mem_alloc;
 
 	pthread_mutex_t		res_mtx;
-	VTAILQ_HEAD(, hogan_obj) res_list;
+	VTAILQ_HEAD(, hogan_res) res_list;
 
 	/* Serialise body reloads of one object. Held across a RocksDB read
 	 * and hogan_alloc_ram(). */
@@ -305,13 +348,32 @@ hogan_flags(const struct hogan_obj *ho)
 static inline void
 hogan_flag_set(struct hogan_obj *ho, unsigned f)
 {
-	(void)__atomic_fetch_or(&ho->flags, f, __ATOMIC_ACQ_REL);
+	(void)__atomic_fetch_or(&ho->flags, (uint16_t)f, __ATOMIC_ACQ_REL);
 }
 
 static inline void
 hogan_flag_clear(struct hogan_obj *ho, unsigned f)
 {
-	(void)__atomic_fetch_and(&ho->flags, ~f, __ATOMIC_ACQ_REL);
+	(void)__atomic_fetch_and(&ho->flags, (uint16_t)~f, __ATOMIC_ACQ_REL);
+}
+
+static inline uint64_t
+hogan_body_len(const struct hogan_obj *ho)
+{
+	return (vbe64dec(ho->fa_len));
+}
+
+static inline struct hogan_res *
+hogan_res_of(const struct hogan_obj *ho)
+{
+	return (__atomic_load_n(&ho->res, __ATOMIC_ACQUIRE));
+}
+
+/* Call with res_mtx held, or before the object is visible. */
+static inline void
+hogan_res_set(struct hogan_obj *ho, struct hogan_res *res)
+{
+	__atomic_store_n(&ho->res, res, __ATOMIC_RELEASE);
 }
 
 #define HSTAT_ADD(sc, f, n) \
@@ -491,6 +553,10 @@ hogan_free_space(const struct stevedore *stv)
  * save is copied into a batch) and a body reload put them there; queued
  * and in-flight saves are not. A body is dropped only once its batch is on
  * disk: the writer lists an object before its rocksdb_write() returns.
+ * Dropping a body also frees the object's hogan_res. Nothing else can be
+ * using it: the reader that would (a delivery, a touch) holds a
+ * reference, and objfree and the writer reach it under res_mtx or never
+ * see a listed object.
  *
  * Lock order is res_mtx then oh->mtx. Vinyl calls into hogan with oh->mtx
  * held (the event callback from BAN_CheckObject), so waiting for oh->mtx
@@ -503,11 +569,12 @@ hogan_evict(struct hogan_sc *sc, size_t want)
 {
 	struct storagehead victims;
 	struct storage *st, *stn;
+	struct hogan_res *res, *dead[HOGAN_EVICT_SCAN];
 	struct hogan_obj *ho;
 	struct objcore *oc;
 	struct objhead *oh;
 	struct object *o;
-	unsigned scanned = 0, n = 0;
+	unsigned scanned = 0, n = 0, i;
 	size_t freed = 0, bytes = 0;
 	uint64_t written;
 
@@ -519,38 +586,40 @@ hogan_evict(struct hogan_sc *sc, size_t want)
 	VTAILQ_INIT(&victims);
 	PTOK(pthread_mutex_lock(&sc->res_mtx));
 	while (freed < want && scanned++ < HOGAN_EVICT_SCAN) {
-		ho = VTAILQ_FIRST(&sc->res_list);
-		if (ho == NULL)
+		res = VTAILQ_FIRST(&sc->res_list);
+		if (res == NULL)
 			break;
-		CHECK_OBJ_NOTNULL(ho, HOGAN_OBJ_MAGIC);
-		VTAILQ_REMOVE(&sc->res_list, ho, list);
-		if (ho->save_seq > written) {
-			VTAILQ_INSERT_TAIL(&sc->res_list, ho, list);
+		VTAILQ_REMOVE(&sc->res_list, res, list);
+		if (res->save_seq > written) {
+			VTAILQ_INSERT_TAIL(&sc->res_list, res, list);
 			continue;
 		}
-		oc = ho->oc;
+		oc = res->oc;
 		CHECK_OBJ_NOTNULL(oc, OBJCORE_MAGIC);
+		ho = hogan_ho(oc);
+		assert(ho->res == res);
 		oh = oc->objhead;
 		if (oh == NULL || Lck_Trylock(&oh->mtx)) {
-			VTAILQ_INSERT_TAIL(&sc->res_list, ho, list);
+			VTAILQ_INSERT_TAIL(&sc->res_list, res, list);
 			continue;
 		}
 		if (oc->refcnt != 1 || oc->boc != NULL ||
 		    !(oc->exp_flags & OC_EF_REFD) ||
 		    (oc->flags & (OC_F_BUSY | OC_F_PRIVATE))) {
 			Lck_Unlock(&oh->mtx);
-			VTAILQ_INSERT_TAIL(&sc->res_list, ho, list);
+			VTAILQ_INSERT_TAIL(&sc->res_list, res, list);
 			continue;
 		}
 		CAST_OBJ_NOTNULL(o, oc->stobj->priv, OBJECT_MAGIC);
 		VTAILQ_FOREACH(st, &o->list, list)
 			freed += st->space;
 		VTAILQ_CONCAT(&victims, &o->list, list);
+		hogan_res_set(ho, NULL);
 		hogan_flag_clear(ho, HO_F_LISTED);
 		hogan_flag_set(ho, HO_F_EVICTED);
 		Lck_Unlock(&oh->mtx);
-		bytes += ho->body_len;
-		n++;
+		bytes += hogan_body_len(ho);
+		dead[n++] = res;
 	}
 	PTOK(pthread_mutex_unlock(&sc->res_mtx));
 
@@ -558,6 +627,8 @@ hogan_evict(struct hogan_sc *sc, size_t want)
 		VTAILQ_REMOVE(&victims, st, list);
 		hogan_free(st);
 	}
+	for (i = 0; i < n; i++)
+		free(dead[i]);
 	if (n > 0) {
 		HSTAT_ADD(sc, c_evict, n);
 		HSTAT_ADD(sc, c_evict_bytes, bytes);
@@ -586,18 +657,47 @@ hogan_ban_t(const struct objcore *oc)
 	return (t);
 }
 
+/* The MurmurHash3 finaliser: a bijection, so chaining it over the inputs
+ * spreads a change in any bit over the whole result. */
+static inline uint64_t
+hogan_mix(uint64_t h)
+{
+
+	h ^= h >> 33;
+	h *= 0xff51afd7ed558ccdULL;
+	h ^= h >> 33;
+	h *= 0xc4ceb9fe1a85ec53ULL;
+	h ^= h >> 33;
+	return (h);
+}
+
+static uint64_t
+hogan_saved_hash(vtim_real t_origin, float ttl, float grace, float keep,
+    vtim_real ban_t)
+{
+	uint64_t h, u;
+	uint32_t a, b;
+
+	memcpy(&u, &t_origin, sizeof u);
+	h = hogan_mix(u);
+	memcpy(&a, &ttl, sizeof a);
+	memcpy(&b, &grace, sizeof b);
+	h = hogan_mix(h ^ (((uint64_t)a << 32) | b));
+	memcpy(&a, &keep, sizeof a);
+	h = hogan_mix(h ^ a);
+	memcpy(&u, &ban_t, sizeof u);
+	return (hogan_mix(h ^ u));
+}
+
 /* Call with the meta stripe held. */
 static void
 hogan_saved_set(struct hogan_obj *ho, const struct objcore *oc,
     vtim_real ban_t)
 {
 
-	ho->saved_t_origin = oc->t_origin;
-	ho->saved_ttl = oc->ttl;
-	ho->saved_grace = oc->grace;
-	ho->saved_keep = oc->keep;
-	ho->saved_ban_t = ban_t;
-	ho->saved_valid = 1;
+	ho->saved_hash = hogan_saved_hash(oc->t_origin, oc->ttl, oc->grace,
+	    oc->keep, ban_t);
+	hogan_flag_set(ho, HO_F_SAVED_VALID);
 }
 
 /* Call with the meta stripe held. */
@@ -606,11 +706,8 @@ hogan_saved_same(const struct hogan_obj *ho, const struct objcore *oc,
     vtim_real ban_t)
 {
 
-	return (ho->saved_t_origin == oc->t_origin &&
-	    ho->saved_ttl == oc->ttl &&
-	    ho->saved_grace == oc->grace &&
-	    ho->saved_keep == oc->keep &&
-	    ho->saved_ban_t == ban_t);
+	return (ho->saved_hash == hogan_saved_hash(oc->t_origin, oc->ttl,
+	    oc->grace, oc->keep, ban_t));
 }
 
 static void *
@@ -713,7 +810,7 @@ hogan_db_delete(struct hogan_sc *sc, uint64_t id)
  *
  * One writer and one FIFO keep, for every id, the order save, metadata
  * updates, delete: an update or delete is only queued once the save has
- * left the queue (the event callback waits for saved_valid, objfree for
+ * left the queue (the event callback waits for SAVED_VALID, objfree for
  * HQ_SAVED), so it lands in a later batch. Ids come from next_id, which only
  * grows (and starts above the newest id on disk), so no record can be
  * confused with an older object's.
@@ -810,7 +907,8 @@ hogan_batch_save(struct hogan_sc *sc, rocksdb_writebatch_t *wb,
 	char key[8];
 	void *meta;
 
-	oc = ho->oc;
+	AN(ho->res);
+	oc = ho->res->oc;
 	CHECK_OBJ_NOTNULL(oc, OBJCORE_MAGIC);
 	CAST_OBJ_NOTNULL(o, oc->stobj->priv, OBJECT_MAGIC);
 
@@ -833,10 +931,10 @@ hogan_batch_save(struct hogan_sc *sc, rocksdb_writebatch_t *wb,
 		lens[i] = st->len;
 		body_len += st->len;
 	}
-	assert(body_len == ho->body_len);
+	assert(body_len == hogan_body_len(ho));
 
 	/* The record reflects the objcore as it is now. An event that came
-	 * while the save was queued found saved_valid clear and left it to
+	 * while the save was queued found SAVED_VALID clear and left it to
 	 * us; one that comes after this sees what we wrote. */
 	mstripe = &sc->meta_stripes[ho->id % HOGAN_STRIPES];
 	PTOK(pthread_mutex_lock(mstripe));
@@ -871,6 +969,7 @@ hogan_writer(void *priv)
 	struct hogan_sc *sc;
 	struct hogan_rec *r, *r2;
 	struct hogan_obj *ho;
+	struct hogan_res *res;
 	VTAILQ_HEAD(, hogan_rec) batch;
 	rocksdb_writebatch_t *wb;
 	char key[8], *err;
@@ -908,8 +1007,11 @@ hogan_writer(void *priv)
 		    (r = VTAILQ_FIRST(&sc->queue)) != NULL) {
 			VTAILQ_REMOVE(&sc->queue, r, list);
 			VTAILQ_INSERT_TAIL(&batch, r, list);
-			if (r->kind == HR_SAVE)
+			if (r->kind == HR_SAVE) {
+				assert(r->ho->res->save == r);
+				r->ho->res->save = NULL;
 				r->ho->qstate = HQ_COPYING;
+			}
 			nrec++;
 		}
 		/* Records left behind keep q_first_t: they have waited at
@@ -926,7 +1028,7 @@ hogan_writer(void *priv)
 			switch (r->kind) {
 			case HR_SAVE:
 				ho = r->ho;
-				queued_bytes += ho->body_len;
+				queued_bytes += hogan_body_len(ho);
 				len = hogan_batch_save(sc, wb, ho);
 				r->copied = len >= 0;
 				if (len < 0) {
@@ -962,16 +1064,17 @@ hogan_writer(void *priv)
 			if (r->kind != HR_SAVE || !r->copied)
 				continue;
 			ho = r->ho;
-			ho->save_seq = seq;
+			res = ho->res;
+			res->save_seq = seq;
 			hogan_flag_set(ho, HO_F_PERSISTED | HO_F_LISTED);
-			VTAILQ_INSERT_TAIL(&sc->res_list, ho, list);
+			VTAILQ_INSERT_TAIL(&sc->res_list, res, list);
 		}
 		PTOK(pthread_mutex_unlock(&sc->res_mtx));
 		HSTAT_ADD(sc, g_resident, nsave);
 
-		/* Release the objects. A save record lives in its hogan_obj,
-		 * which objfree may free as soon as q_mtx is dropped, so the
-		 * batch list is emptied here. */
+		/* Release the objects. objfree may free an object as soon as
+		 * its qstate leaves HQ_COPYING and q_mtx is dropped, so this
+		 * is the writer's last look at them. */
 		PTOK(pthread_mutex_lock(&sc->q_mtx));
 		VTAILQ_FOREACH_SAFE(r, &batch, list, r2) {
 			VTAILQ_REMOVE(&batch, r, list);
@@ -979,10 +1082,9 @@ hogan_writer(void *priv)
 				assert(r->ho->qstate == HQ_COPYING);
 				r->ho->qstate = r->copied ?
 				    HQ_SAVED : HQ_NONE;
-			} else {
-				free(r->meta);
-				FREE_OBJ(r);
 			}
+			free(r->meta);
+			FREE_OBJ(r);
 		}
 		assert(sc->q_bytes >= queued_bytes);
 		sc->q_bytes -= queued_bytes;
@@ -1026,6 +1128,8 @@ hogan_writer(void *priv)
 static int
 hogan_q_detach(struct hogan_sc *sc, struct hogan_obj *ho)
 {
+	struct hogan_rec *r = NULL;
+	uint64_t len;
 	int saved;
 
 	PTOK(pthread_mutex_lock(&sc->q_mtx));
@@ -1034,12 +1138,20 @@ hogan_q_detach(struct hogan_sc *sc, struct hogan_obj *ho)
 	while (ho->qstate == HQ_COPYING)
 		PTOK(pthread_cond_wait(&sc->q_done, &sc->q_mtx));
 	if (ho->qstate == HQ_QUEUED) {
-		VTAILQ_REMOVE(&sc->queue, &ho->save, list);
+		/* A queued object has not been listed yet, so its body and
+		 * its hogan_res are still there. */
+		AN(ho->res);
+		r = ho->res->save;
+		CHECK_OBJ_NOTNULL(r, HOGAN_REC_MAGIC);
+		assert(r->ho == ho);
+		ho->res->save = NULL;
+		VTAILQ_REMOVE(&sc->queue, r, list);
 		sc->q_len--;
 		sc->q_items--;
 		sc->stats->g_queue_items = sc->q_items;
-		assert(sc->q_bytes >= ho->body_len);
-		sc->q_bytes -= ho->body_len;
+		len = hogan_body_len(ho);
+		assert(sc->q_bytes >= len);
+		sc->q_bytes -= len;
 		sc->stats->g_queue_bytes = sc->q_bytes;
 		ho->qstate = HQ_NONE;
 		sc->stats->c_cancel++;
@@ -1047,6 +1159,8 @@ hogan_q_detach(struct hogan_sc *sc, struct hogan_obj *ho)
 	}
 	saved = ho->qstate == HQ_SAVED;
 	PTOK(pthread_mutex_unlock(&sc->q_mtx));
+	if (r != NULL)
+		FREE_OBJ(r);
 	return (saved);
 }
 
@@ -1062,6 +1176,7 @@ hogan_ensure_body(struct worker *wrk, struct objcore *oc)
 {
 	struct hogan_sc *sc;
 	struct hogan_obj *ho;
+	struct hogan_res *res = NULL;
 	struct object *o;
 	struct storage *st = NULL;
 	rocksdb_pinnableslice_t *ps;
@@ -1071,6 +1186,8 @@ hogan_ensure_body(struct worker *wrk, struct objcore *oc)
 	char key[8], *err = NULL;
 	int r = -1;
 
+	if (oc->stobj->priv2 == 0)
+		return (0);
 	ho = hogan_ho(oc);
 	if (!(hogan_flags(ho) & HO_F_EVICTED))
 		return (0);
@@ -1084,6 +1201,14 @@ hogan_ensure_body(struct worker *wrk, struct objcore *oc)
 		return (0);
 	}
 
+	/* Before the read, so that a failed malloc costs no I/O. */
+	res = calloc(1, sizeof *res);
+	if (res == NULL) {
+		VSLb(wrk->vsl, SLT_Error, "hogan: malloc failed for reload");
+		goto fail;
+	}
+	res->oc = oc;
+
 	hogan_key(ho->id, key);
 	ps = rocksdb_get_pinned_cf(sc->db, sc->ropt, sc->cf_body, key,
 	    sizeof key, &err);
@@ -1096,9 +1221,9 @@ hogan_ensure_body(struct worker *wrk, struct objcore *oc)
 		goto fail;
 	}
 	val = rocksdb_pinnableslice_value(ps, &vlen);
-	if (vlen != ho->body_len) {
+	if (vlen != hogan_body_len(ho)) {
 		VSLb(wrk->vsl, SLT_Error, "hogan: body length %zu != %ju",
-		    vlen, (uintmax_t)ho->body_len);
+		    vlen, (uintmax_t)hogan_body_len(ho));
 		rocksdb_pinnableslice_destroy(ps);
 		goto fail;
 	}
@@ -1114,10 +1239,13 @@ hogan_ensure_body(struct worker *wrk, struct objcore *oc)
 	}
 	rocksdb_pinnableslice_destroy(ps);
 
+	/* save_seq stays 0: the save this body came from is on disk. */
 	PTOK(pthread_mutex_lock(&sc->res_mtx));
+	AZ(ho->res);
 	if (st != NULL)
 		VTAILQ_INSERT_HEAD(&o->list, st, list);
-	VTAILQ_INSERT_TAIL(&sc->res_list, ho, list);
+	hogan_res_set(ho, res);
+	VTAILQ_INSERT_TAIL(&sc->res_list, res, list);
 	hogan_flag_set(ho, HO_F_LISTED);
 	hogan_flag_clear(ho, HO_F_EVICTED);
 	PTOK(pthread_mutex_unlock(&sc->res_mtx));
@@ -1129,6 +1257,7 @@ hogan_ensure_body(struct worker *wrk, struct objcore *oc)
 	goto out;
 
   fail:
+	free(res);
 	HSTAT_ADD(sc, c_reload_fail, 1);
   out:
 	PTOK(pthread_mutex_unlock(stripe));
@@ -1139,25 +1268,151 @@ hogan_ensure_body(struct worker *wrk, struct objcore *oc)
  * Object methods: SML's, with these overrides
  */
 
-static int v_matchproto_(storage_allocobj_f)
-hogan_allocobj(struct worker *wrk, const struct stevedore *stv,
-    struct objcore *oc, unsigned wsl)
+/* Make the stub once the fetch has set OA_HEADERS. Without it (private,
+ * hit-for-miss, a Vary too long for vary_len, no memory) priv2 stays 0:
+ * SML serves the object and it is never saved. */
+static void
+hogan_stub_new(struct objcore *oc)
 {
 	struct hogan_sc *sc;
 	struct hogan_obj *ho;
+	struct hogan_res *res;
+	struct object *o;
 
-	CAST_OBJ_NOTNULL(sc, stv->priv, HOGAN_SC_MAGIC);
-	ALLOC_OBJ(ho, HOGAN_OBJ_MAGIC);
-	if (ho == NULL)
-		return (0);
-	if (!SML_allocobj(wrk, stv, oc, wsl)) {
-		FREE_OBJ(ho);
-		return (0);
+	if (oc->flags & (OC_F_PRIVATE | OC_F_HFM))
+		return;
+	/* The stub's VXID is a copy, so it must already be set. Vinyl sets
+	 * OA_VARY and OA_VXID before OA_HEADERS in vbf_beresp2obj(). */
+	AN(oc->oa_present & (1 << OA_VXID));
+	sc = hogan_sc_of(oc);
+	CAST_OBJ_NOTNULL(o, oc->stobj->priv, OBJECT_MAGIC);
+	if (o->va_vary_len > UINT16_MAX)
+		return;
+	ho = calloc(1, sizeof *ho + o->va_vary_len);
+	res = calloc(1, sizeof *res);
+	if (ho == NULL || res == NULL) {
+		free(ho);
+		free(res);
+		return;
 	}
+	ho->magic = HOGAN_OBJ_MAGIC;
 	ho->id = __atomic_fetch_add(&sc->next_id, 1, __ATOMIC_RELAXED);
-	ho->oc = oc;
+	memcpy(ho->fa_vxid, o->fa_vxid, sizeof ho->fa_vxid);
+	if (o->va_vary_len > 0) {
+		AN(o->va_vary);
+		memcpy(ho->vary, o->va_vary, o->va_vary_len);
+		ho->vary_len = (uint16_t)o->va_vary_len;
+	}
+	res->oc = oc;
+	hogan_res_set(ho, res);
 	oc->stobj->priv2 = (uintptr_t)ho;
-	return (1);
+}
+
+/* Only called during the fetch: ObjSetAttr() asserts a boc. */
+static void * v_matchproto_(objsetattr_f)
+hogan_setattr(struct worker *wrk, struct objcore *oc, enum obj_attr attr,
+    ssize_t len, const void *ptr)
+{
+	void *r;
+
+	r = SML_methods.objsetattr(wrk, oc, attr, len, ptr);
+	if (oc->stobj->priv2 != 0) {
+		/* The stub's copies would go stale. */
+		assert(attr != OA_VXID && attr != OA_VARY);
+		return (r);
+	}
+	if (attr == OA_HEADERS && r != NULL)
+		hogan_stub_new(oc);
+	return (r);
+}
+
+#ifdef HOGAN_DEBUG
+/* Test builds: what the stub serves must be what SML would have. */
+static void
+hogan_check_attr(struct worker *wrk, struct objcore *oc,
+    enum obj_attr attr, const void *p, ssize_t l)
+{
+	const void *q;
+	ssize_t ql = -1;
+
+	q = SML_methods.objgetattr(wrk, oc, attr, &ql);
+	if (p == NULL) {
+		AZ(q);
+		return;
+	}
+	AN(q);
+	assert(ql == l);
+	AZ(memcmp(p, q, (size_t)l));
+}
+#endif
+
+static const void * v_matchproto_(objgetattr_f)
+hogan_getattr(struct worker *wrk, struct objcore *oc, enum obj_attr attr,
+    ssize_t *len)
+{
+	struct hogan_obj *ho;
+	const void *p;
+	ssize_t dummy, l;
+
+	if (oc->stobj->priv2 == 0)
+		return (SML_methods.objgetattr(wrk, oc, attr, len));
+	ho = hogan_ho(oc);
+	if (len == NULL)
+		len = &dummy;
+	switch (attr) {
+	case OA_VXID:
+		p = ho->fa_vxid;
+		l = sizeof ho->fa_vxid;
+		break;
+	case OA_VARY:
+		/* As SML: no Vary is NULL, and *len is left alone. */
+		p = ho->vary_len > 0 ? ho->vary : NULL;
+		l = ho->vary_len;
+		break;
+	case OA_LEN:
+	case OA_FLAGS:
+		if (!(hogan_flags(ho) & HO_F_FA_FINAL))
+			return (SML_methods.objgetattr(wrk, oc, attr, len));
+		if (attr == OA_LEN) {
+			p = ho->fa_len;
+			l = sizeof ho->fa_len;
+		} else {
+			p = &ho->fa_flags;
+			l = sizeof ho->fa_flags;
+		}
+		break;
+	default:
+		return (SML_methods.objgetattr(wrk, oc, attr, len));
+	}
+#ifdef HOGAN_DEBUG
+	hogan_check_attr(wrk, oc, attr, p, l);
+#endif
+	if (p != NULL)
+		*len = l;
+	return (p);
+}
+
+/* No asserting casts: this runs inside a panic. */
+static void v_matchproto_(storage_panic_f)
+hogan_panic(struct vsb *vsb, const struct objcore *oc)
+{
+	const struct hogan_obj *ho;
+
+	ho = (const void *)oc->stobj->priv2;
+	if (ho == NULL)
+		VSB_cat(vsb, "Hogan = (nil),\n");
+	else if (ho->magic != HOGAN_OBJ_MAGIC)
+		VSB_printf(vsb, "Hogan = %p {magic=0x%04x, bad},\n", ho,
+		    ho->magic);
+	else
+		VSB_printf(vsb, "Hogan = %p {id=%ju, flags=0x%x, qstate=%u, "
+		    "vxid=%ju, len=%ju, vary_len=%u, res=%p},\n", ho,
+		    (uintmax_t)ho->id,
+		    __atomic_load_n(&ho->flags, __ATOMIC_RELAXED),
+		    ho->qstate, (uintmax_t)vbe64dec(ho->fa_vxid),
+		    (uintmax_t)vbe64dec(ho->fa_len), ho->vary_len,
+		    __atomic_load_n(&ho->res, __ATOMIC_RELAXED));
+	SML_panic(vsb, oc);
 }
 
 /* Queue the save; the writer does the I/O. No objcore reference is taken:
@@ -1169,6 +1424,7 @@ hogan_bocdone(struct worker *wrk, struct objcore *oc, struct boc *boc)
 {
 	struct hogan_obj *ho;
 	struct hogan_sc *sc;
+	struct hogan_rec *r;
 	struct object *o;
 	struct storage *st;
 	uint64_t len = 0;
@@ -1176,7 +1432,19 @@ hogan_bocdone(struct worker *wrk, struct objcore *oc, struct boc *boc)
 
 	SML_methods.objbocdone(wrk, oc, boc);
 
+	if (oc->stobj->priv2 == 0)
+		return;
 	ho = hogan_ho(oc);
+	/* Every attribute is final now: ObjSetAttr() needs the boc, which
+	 * is going. Their readers hold a reference or oh->mtx; until the
+	 * flag is set they read struct object instead. Restored objects
+	 * already have it. */
+	if (!(hogan_flags(ho) & HO_F_FA_FINAL)) {
+		CAST_OBJ_NOTNULL(o, oc->stobj->priv, OBJECT_MAGIC);
+		memcpy(ho->fa_len, o->fa_len, sizeof ho->fa_len);
+		ho->fa_flags = o->fa_flags[0];
+		hogan_flag_set(ho, HO_F_FA_FINAL);
+	}
 	if (boc->state != BOS_FINISHED)
 		return;
 	if (oc->flags & (OC_F_PRIVATE | OC_F_FAILED | OC_F_HFM | OC_F_HFP |
@@ -1191,12 +1459,27 @@ hogan_bocdone(struct worker *wrk, struct objcore *oc, struct boc *boc)
 	VTAILQ_FOREACH(st, &o->list, list)
 		len += st->len;
 
+	/* Allocated here rather than under q_mtx. Without it the object is
+	 * not saved, as if the queue had stopped. */
+	ALLOC_OBJ(r, HOGAN_REC_MAGIC);
+	if (r == NULL) {
+		HSTAT_ADD(sc, c_persist_fail, 1);
+		return;
+	}
+	r->kind = HR_SAVE;
+	r->id = ho->id;
+	r->ho = ho;
+
 	PTOK(pthread_mutex_lock(&sc->q_mtx));
 	/* Restored objects arrive here from the loader as HQ_SAVED. */
 	if (ho->qstate != HQ_NONE || !sc->q_running) {
 		PTOK(pthread_mutex_unlock(&sc->q_mtx));
+		FREE_OBJ(r);
 		return;
 	}
+	/* The writer stores the body and the reload checks it against
+	 * OA_LEN, so the two must agree. */
+	assert(len == hogan_body_len(ho));
 	/* Wait rather than drop the save: a dropped save would quietly turn
 	 * into an object that does not survive a restart. One body larger
 	 * than the cap goes in alone. */
@@ -1212,17 +1495,16 @@ hogan_bocdone(struct worker *wrk, struct objcore *oc, struct boc *boc)
 	}
 	if (!sc->q_running || ho->qstate != HQ_NONE) {
 		PTOK(pthread_mutex_unlock(&sc->q_mtx));
+		FREE_OBJ(r);
 		return;
 	}
-	ho->body_len = len;
-	INIT_OBJ(&ho->save, HOGAN_REC_MAGIC);
-	ho->save.kind = HR_SAVE;
-	ho->save.id = ho->id;
-	ho->save.ho = ho;
+	AN(ho->res);
+	AZ(ho->res->save);
+	ho->res->save = r;
 	ho->qstate = HQ_QUEUED;
 	sc->q_bytes += len;
 	sc->stats->g_queue_bytes = sc->q_bytes;
-	hogan_enqueue_locked(sc, &ho->save);
+	hogan_enqueue_locked(sc, r);
 	PTOK(pthread_mutex_unlock(&sc->q_mtx));
 }
 
@@ -1231,11 +1513,15 @@ hogan_objfree(struct worker *wrk, struct objcore *oc)
 {
 	struct hogan_sc *sc;
 	struct hogan_obj *ho;
-	unsigned flags;
-
+	struct hogan_res *res;
 	struct hogan_rec *r;
+	unsigned flags;
 	int saved;
 
+	if (oc->stobj->priv2 == 0) {
+		SML_methods.objfree(wrk, oc);
+		return;
+	}
 	sc = hogan_sc_of(oc);
 	ho = hogan_ho(oc);
 
@@ -1245,10 +1531,15 @@ hogan_objfree(struct worker *wrk, struct objcore *oc)
 
 	PTOK(pthread_mutex_lock(&sc->res_mtx));
 	flags = hogan_flags(ho);
-	if (flags & HO_F_LISTED)
-		VTAILQ_REMOVE(&sc->res_list, ho, list);
+	res = ho->res;
+	if (flags & HO_F_LISTED) {
+		AN(res);
+		VTAILQ_REMOVE(&sc->res_list, res, list);
+	}
 	hogan_flag_clear(ho, HO_F_LISTED);
+	hogan_res_set(ho, NULL);
 	PTOK(pthread_mutex_unlock(&sc->res_mtx));
+	free(res);
 
 	if (flags & HO_F_PERSISTED) {
 		if (flags & HO_F_EVICTED)
@@ -1316,21 +1607,26 @@ hogan_touch(struct worker *wrk, struct objcore *oc, vtim_real now)
 {
 	struct hogan_sc *sc;
 	struct hogan_obj *ho;
+	struct hogan_res *res;
 
 	LRU_Touch(wrk, oc, now);
 	if (oc->stobj->priv2 == 0)
 		return;
 	ho = hogan_ho(oc);
-	if (now - ho->touched < cache_param->lru_interval)
+	/* Our reference keeps eviction, and so the free of res, away until
+	 * we return; only a concurrent reload can change the pointer, from
+	 * NULL to a new one. A body on disk is listed by its reload. */
+	res = hogan_res_of(ho);
+	if (res == NULL || now - res->touched < cache_param->lru_interval)
 		return;
 	sc = hogan_sc_of(oc);
 	if (pthread_mutex_trylock(&sc->res_mtx))
 		return;
-	if (ho->flags & HO_F_LISTED) {
-		VTAILQ_REMOVE(&sc->res_list, ho, list);
-		VTAILQ_INSERT_TAIL(&sc->res_list, ho, list);
+	if (hogan_flags(ho) & HO_F_LISTED) {
+		VTAILQ_REMOVE(&sc->res_list, res, list);
+		VTAILQ_INSERT_TAIL(&sc->res_list, res, list);
 	}
-	ho->touched = now;
+	res->touched = now;
 	PTOK(pthread_mutex_unlock(&sc->res_mtx));
 }
 
@@ -1365,7 +1661,7 @@ hogan_oc_event(struct worker *wrk, void *priv, struct objcore *oc,
 	PTOK(pthread_mutex_lock(mstripe));
 	/* Not saved, or saved but not yet copied: the writer reads the
 	 * objcore when it copies, so there is nothing to add. */
-	if (!ho->saved_valid) {
+	if (!(hogan_flags(ho) & HO_F_SAVED_VALID)) {
 		PTOK(pthread_mutex_unlock(mstripe));
 		return;
 	}
@@ -1376,7 +1672,7 @@ hogan_oc_event(struct worker *wrk, void *priv, struct objcore *oc,
 		return;
 	}
 	CAST_OBJ_NOTNULL(o, oc->stobj->priv, OBJECT_MAGIC);
-	meta = hogan_meta_build(oc, o, ho->body_len, ban_t, &metalen);
+	meta = hogan_meta_build(oc, o, hogan_body_len(ho), ban_t, &metalen);
 	if (meta == NULL) {
 		PTOK(pthread_mutex_unlock(mstripe));
 		HSTAT_ADD(sc, c_persist_fail, 1);
@@ -1573,6 +1869,7 @@ hogan_loader(struct worker *wrk, void *priv)
 	const uint8_t *payload;
 	rocksdb_iterator_t *it;
 	struct objcore *oc;
+	struct object *o;
 	struct ban *ban;
 	const char *k, *v;
 	size_t kl, vl;
@@ -1593,6 +1890,9 @@ hogan_loader(struct worker *wrk, void *priv)
 		if (kl != 8)
 			continue;
 		payload = hogan_meta_check(v, vl, &mbuf);
+		/* Such a Vary never gets a stub, so it was never saved. */
+		if (payload != NULL && mbuf.vary_len > UINT16_MAX)
+			payload = NULL;
 		m = payload != NULL ? &mbuf : NULL;
 		ban = NULL;
 		if (m != NULL && EXP_WHEN(m) >= t_now)
@@ -1602,10 +1902,12 @@ hogan_loader(struct worker *wrk, void *priv)
 			skipped++;
 			continue;
 		}
-		ALLOC_OBJ(ho, HOGAN_OBJ_MAGIC);
+		ho = calloc(1, sizeof *ho + m->vary_len);
 		AN(ho);
+		ho->magic = HOGAN_OBJ_MAGIC;
 		oc = ObjNew(wrk);
-		if (hogan_restore_object(sc, oc, m, payload) == NULL) {
+		o = hogan_restore_object(sc, oc, m, payload);
+		if (o == NULL) {
 			/* RAM is full of headers. The rest stay on disk
 			 * and are tried again at the next start. */
 			FREE_OBJ(ho);
@@ -1614,19 +1916,24 @@ hogan_loader(struct worker *wrk, void *priv)
 			break;
 		}
 		ho->id = hogan_key_id(k);
-		ho->oc = oc;
-		ho->body_len = m->body_len;
-		ho->flags = HO_F_PERSISTED | HO_F_EVICTED;
+		/* The stored length rather than OA_LEN, because it is what
+		 * the reload checks the body against. They are equal for
+		 * every record hogan writes. */
+		vbe64enc(ho->fa_len, m->body_len);
+		memcpy(ho->fa_vxid, o->fa_vxid, sizeof ho->fa_vxid);
+		ho->fa_flags = o->fa_flags[0];
+		if (m->vary_len > 0) {
+			memcpy(ho->vary, o->va_vary, m->vary_len);
+			ho->vary_len = (uint16_t)m->vary_len;
+		}
+		ho->flags = HO_F_PERSISTED | HO_F_EVICTED | HO_F_SAVED_VALID |
+		    HO_F_FA_FINAL;
 		ho->qstate = HQ_SAVED;
 		oc->stobj->priv2 = (uintptr_t)ho;
 		EXP_COPY(oc, m);
 		/* Not yet visible to events, so no meta stripe needed. */
-		ho->saved_t_origin = m->t_origin;
-		ho->saved_ttl = m->ttl;
-		ho->saved_grace = m->grace;
-		ho->saved_keep = m->keep;
-		ho->saved_ban_t = m->ban_t;
-		ho->saved_valid = 1;
+		ho->saved_hash = hogan_saved_hash(m->t_origin, m->ttl,
+		    m->grace, m->keep, m->ban_t);
 		oc->oa_present = m->oa_present;
 		oc->refcnt++;
 		HSH_Insert(wrk, m->digest, oc, ban);
@@ -1916,10 +2223,10 @@ const struct stevedore hogan_stevedore = {
 	.init		=	hogan_init,
 	.open		=	hogan_open,
 	.close		=	hogan_close,
-	.allocobj	=	hogan_allocobj,
+	.allocobj	=	SML_allocobj,
 	.baninfo	=	hogan_baninfo,
 	.banexport	=	hogan_banexport,
-	.panic		=	SML_panic,
+	.panic		=	hogan_panic,
 	.allocbuf	=	SML_AllocBuf,
 	.freebuf	=	SML_FreeBuf,
 	.sml_alloc	=	hogan_alloc,
@@ -1938,6 +2245,8 @@ hogan_register(void)
 	hogan_methods.objslim = hogan_slim;
 	hogan_methods.objiterator = hogan_iterator;
 	hogan_methods.objbocdone = hogan_bocdone;
+	hogan_methods.objgetattr = hogan_getattr;
+	hogan_methods.objsetattr = hogan_setattr;
 	hogan_methods.objtouch = hogan_touch;
 	hogan_methods.vai_init = hogan_vai_init;
 	STV_Register(&hogan_stevedore, NULL);

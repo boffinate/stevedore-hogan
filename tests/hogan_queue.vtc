@@ -36,6 +36,9 @@ vinyl v1 -jail "-jnone" \
 vinyl v1 -cliok "vcl.load queue ${tmpdir}/queue.vcl"
 vinyl v1 -cliok "vcl.use queue"
 vinyl v1 -cliok "param.set vsl_mask none"
+# Workers add their counters to MAIN in batches, so n_object can lag the
+# objects actually inserted once the load stops; flush after every task.
+vinyl v1 -cliok "param.set thread_stats_rate 1"
 
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_load.py ${v1_addr} ${v1_port} \

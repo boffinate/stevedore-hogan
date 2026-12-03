@@ -1,0 +1,94 @@
+vtest "hogan: ESI and gzip flags are served from hogan's copy, also after the body is reloaded"
+
+# A gzipped ESI parent with two gzipped includes. OA_FLAGS (ESIPROC,
+# GZIPED) comes from hogan's copy, OA_GZIPBITS and OA_ESIDATA from struct
+# object. Gzip clients make ved_gzgz_init() read the gzip bits of every
+# include; other clients get the assembled page gunzipped. Then two large
+# objects push the bodies out against 1 MiB of RAM, and every hit after
+# that reads them back from disk.
+
+shell {exec 2>/dev/null; yes 01234567 | tr -d '\n' | head -c 614400 > ${tmpdir}/big.bin}
+
+server s1 {
+	rxreq
+	expect req.url == "/parent"
+	txresp -body {P1<esi:include src="/i1"/>P2<esi:include src="/i2"/>P3}
+	rxreq
+	expect req.url == "/i1"
+	txresp -body "include-one"
+	rxreq
+	expect req.url == "/i2"
+	txresp -body "include-two"
+	rxreq
+	expect req.url == "/big1"
+	txresp -bodyfrom ${tmpdir}/big.bin
+	rxreq
+	expect req.url == "/big2"
+	txresp -bodyfrom ${tmpdir}/big.bin
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M" \
+	-arg "-pfeature=+esi_disable_xml_check" \
+	-vcl+backend {
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+		/* Gzipped, the repetitive large bodies would be tiny. */
+		if (bereq.url !~ "^/big") {
+			set beresp.do_gzip = true;
+		}
+		if (bereq.url == "/parent") {
+			set beresp.do_esi = true;
+		}
+	}
+} -start
+
+client c1 {
+	txreq -url "/parent"
+	rxresp
+	expect resp.status == 200
+	expect resp.body == "P1include-oneP2include-twoP3"
+	txreq -url "/parent"
+	rxresp
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.body == "P1include-oneP2include-twoP3"
+} -run
+
+client c2 {
+	txreq -url "/parent" -hdr "Accept-Encoding: gzip"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.Content-Encoding == "gzip"
+	gunzip
+	expect resp.body == "P1include-oneP2include-twoP3"
+} -run
+
+vinyl v1 -expect HOGAN.hogan.c_persist == 3
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+client c3 {
+	txreq -url "/big1"
+	rxresp
+	expect resp.bodylen == 614400
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 4
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+client c3 {
+	txreq -url "/big2"
+	rxresp
+	expect resp.bodylen == 614400
+} -run
+
+vinyl v1 -expect HOGAN.hogan.c_evict >= 3
+
+client c2 -run
+client c1 -run
+
+server s1 -wait
+vinyl v1 -vsc HOGAN.*
+vinyl v1 -expect HOGAN.hogan.c_reload >= 3
+vinyl v1 -expect HOGAN.hogan.c_reload_fail == 0
+vinyl v1 -expect HOGAN.hogan.c_fail == 0
+vinyl v1 -expect MAIN.n_lru_nuked == 0
+vinyl v1 -expect MAIN.esi_errors == 0

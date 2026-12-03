@@ -1,7 +1,8 @@
 # Builds libhogan.so, a Vinyl extension loaded with `vinyld -E`.
 #
 #   make -C <hogan-src> VINYLSRC=<vinyl source tree> \
-#       VINYLBUILD=<vinyl out-of-tree build dir> [CFLAGS=...] [O=<outdir>]
+#       VINYLBUILD=<vinyl out-of-tree build dir> [CFLAGS=...] [O=<outdir>] \
+#       [HOGAN_DEBUG=1]
 #
 # VINYLBUILD may equal VINYLSRC for an in-tree Vinyl build. The library is
 # written to $(O)/libhogan.so; O defaults to this directory. Objects and the
@@ -44,10 +45,17 @@ INCLUDES	:= -I$(BUILDDIR) \
 		   -I$(VINYLSRC)/bin/vinyld \
 		   -I$(VINYLSRC)/lib/libvsc
 
+# HOGAN_DEBUG=1 adds checks meant for test builds: every attribute hogan
+# serves from its own copy is compared with Vinyl's. Kept apart from CFLAGS
+# so that setting CFLAGS on the command line does not drop it.
+ifeq ($(HOGAN_DEBUG),1)
+DEBUG_DEFS	:= -DHOGAN_DEBUG
+endif
+
 # NOT_IN_A_VMOD: hogan links into vinyld like a built-in stevedore and
 # needs the same view of the private headers (VSC_main.h for worker stats).
-ALL_CFLAGS	:= $(CFLAGS) -std=gnu11 -fPIC -pthread -DNOT_IN_A_VMOD \
-		   $(WFLAGS) $(INCLUDES)
+ALL_CFLAGS	:= $(CFLAGS) $(DEBUG_DEFS) -std=gnu11 -fPIC -pthread \
+		   -DNOT_IN_A_VMOD $(WFLAGS) $(INCLUDES)
 LDLIBS		:= -lrocksdb
 
 OBJS		:= $(BUILDDIR)/hogan_storage.o $(BUILDDIR)/VSC_hogan.o

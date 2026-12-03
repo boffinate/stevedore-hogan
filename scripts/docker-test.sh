@@ -9,15 +9,28 @@
 #   HOGAN_VTC_ARGS      vinyltest output arguments (default: -q, which
 #                       prints only failing tests; "-v" logs every test)
 #   HOGAN_VTC_JOBS      parallel vinyltest jobs (default: 4)
-#   HOGAN_CFLAGS        CFLAGS for hogan (default: Makefile default)
+#   HOGAN_CFLAGS        CFLAGS for hogan (default: Makefile default, or the
+#                       ASan flags below with HOGAN_ASAN=1)
+#   HOGAN_DEBUG         set to 0 to build hogan without its test-only
+#                       checks (default: 1)
+#   HOGAN_ASAN          set to 1 to build Vinyl and hogan with
+#                       AddressSanitizer and run the tests under it
 #   HOGAN_REBUILD_VINYL set to 1 to discard the cached Vinyl build
 #   HOGAN_IMAGE         image tag (default: hogan-build:latest)
 #   HOGAN_SHELL         set to 1 to get a shell in the container instead
 #
 # The Vinyl build is cached under .work/ (bind-mounted at the same path in
 # every run, because configure records absolute paths). Remove
-# .work/vinyl-src, .work/vinyl-build and .work/vinyl-prefix, or set
-# HOGAN_REBUILD_VINYL=1, to start over.
+# .work/vinyl-src, .work/vinyl-build and .work/vinyl-prefix (with a -asan
+# suffix for the ASan build), or set HOGAN_REBUILD_VINYL=1, to start over.
+#
+# With HOGAN_ASAN=1, Vinyl itself is instrumented, not only hogan: the
+# accesses that matter most are Vinyl's own reads of object attributes
+# (sml_getattr(), ObjGetXID()) racing hogan's eviction. Vinyl is built
+# without jemalloc so that ASan's allocator sees every allocation. hogan
+# goes to .work/hogan-asan, so the tree's libhogan.so is left alone. ASan
+# writes its reports to .work/asan-logs/<run>/, and the run fails if any
+# appear, even when every test passed.
 
 set -eu
 
@@ -31,7 +44,8 @@ if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
 fi
 
 if [ "${HOGAN_SHELL:-0}" = 1 ]; then
-	exec docker run --rm -it -v "$HOGAN_DIR:/hogan" -w /hogan "$IMAGE" bash
+	exec docker run --rm -it --label ai.ephemeral=true \
+	    -v "$HOGAN_DIR:/hogan" -w /hogan "$IMAGE" bash
 fi
 
 exec docker run --rm \
@@ -43,12 +57,26 @@ exec docker run --rm \
     -e HOGAN_VTC_ARGS="${HOGAN_VTC_ARGS:-}" \
     -e HOGAN_VTC_JOBS="${HOGAN_VTC_JOBS:-4}" \
     -e HOGAN_CFLAGS="${HOGAN_CFLAGS:-}" \
+    -e HOGAN_ASAN="${HOGAN_ASAN:-0}" \
+    -e HOGAN_DEBUG="${HOGAN_DEBUG:-1}" \
     -e HOGAN_REBUILD_VINYL="${HOGAN_REBUILD_VINYL:-0}" \
     "$IMAGE" sh -eu -c '
 W=/hogan/.work
-SRC=$W/vinyl-src
-BLD=$W/vinyl-build
-PFX=$W/vinyl-prefix
+if [ "$HOGAN_ASAN" = 1 ]; then
+	SFX=-asan
+	VINYL_CONF="--enable-asan --without-jemalloc"
+	OUT=$W/hogan-asan
+	: "${HOGAN_CFLAGS:=-O1 -g -fno-omit-frame-pointer -fsanitize=address}"
+	VTC_TIMEOUT=900
+else
+	SFX=
+	VINYL_CONF=
+	OUT=/hogan
+	VTC_TIMEOUT=300
+fi
+SRC=$W/vinyl-src$SFX
+BLD=$W/vinyl-build$SFX
+PFX=$W/vinyl-prefix$SFX
 STAMP=$BLD/.hogan-installed-$VINYL_COMMIT
 
 if [ "$HOGAN_REBUILD_VINYL" = 1 ]; then
@@ -56,7 +84,7 @@ if [ "$HOGAN_REBUILD_VINYL" = 1 ]; then
 fi
 
 if [ ! -f "$STAMP" ]; then
-	echo "=== building Vinyl $VINYL_COMMIT (cached in $BLD)"
+	echo "=== building Vinyl $VINYL_COMMIT$SFX (cached in $BLD)"
 	rm -rf "$SRC" "$BLD" "$PFX"
 	cp -a "$W/vinyl-$VINYL_COMMIT" "$SRC"
 	(cd "$SRC" && ./autogen.sh >/dev/null)
@@ -66,20 +94,32 @@ if [ ! -f "$STAMP" ]; then
 	(cd "$BLD" && CFLAGS="-O2 -g -fno-omit-frame-pointer" \
 	    "$SRC/configure" --prefix="$PFX" --with-unwind \
 	    --enable-developer-warnings --disable-stack-protector \
-	    --with-persistent-storage >/dev/null)
+	    --with-persistent-storage $VINYL_CONF >/dev/null)
 	make -C "$BLD" -j"$(nproc)" >/dev/null
 	make -C "$BLD" install >/dev/null
 	touch "$STAMP"
 fi
 
-echo "=== building hogan"
+echo "=== building hogan$SFX"
 # -B: through the bind mount, a source saved on the host a moment earlier
 # can still show its old mtime, and make then kept a stale libhogan.so.
 # The full build takes a few seconds.
 if [ -n "$HOGAN_CFLAGS" ]; then
-	make -B -C /hogan VINYLSRC="$SRC" VINYLBUILD="$BLD" CFLAGS="$HOGAN_CFLAGS"
+	make -B -C /hogan VINYLSRC="$SRC" VINYLBUILD="$BLD" O="$OUT" \
+	    HOGAN_DEBUG="$HOGAN_DEBUG" CFLAGS="$HOGAN_CFLAGS"
 else
-	make -B -C /hogan VINYLSRC="$SRC" VINYLBUILD="$BLD"
+	make -B -C /hogan VINYLSRC="$SRC" VINYLBUILD="$BLD" O="$OUT" \
+	    HOGAN_DEBUG="$HOGAN_DEBUG"
+fi
+
+if [ "$HOGAN_ASAN" = 1 ]; then
+	ASAN_LOG=$W/asan-logs/$(date +%Y%m%d-%H%M%S)-$$
+	mkdir -p "$ASAN_LOG"
+	# Leak checking is off because the child exits with objects still
+	# allocated. allocator_may_return_null keeps the malloc failure paths
+	# in hogan reachable. The signal settings match the Vinyl CI: Vinyl
+	# handles SIGSEGV and SIGBUS itself, for its stack overflow report.
+	export ASAN_OPTIONS="detect_leaks=0:abort_on_error=1:halt_on_error=1:allocator_may_return_null=1:handle_segv=0:handle_sigbus=0:use_sigaltstack=0:log_path=$ASAN_LOG/asan"
 fi
 
 cd /hogan/tests
@@ -92,6 +132,19 @@ echo "=== running: $(echo $TESTS)"
 export PATH="$PFX/sbin:$PFX/bin:$PATH"
 # -k keeps going after a failure so one run reports every test. -b: the
 # default 1 MB log buffer overflows on the multi-megabyte body dumps.
-vinyltest -k -b 128M -j"$HOGAN_VTC_JOBS" -t 300 ${HOGAN_VTC_ARGS:--q} \
-    -Dlibhogan=/hogan/libhogan.so $TESTS
+rc=0
+vinyltest -k -b 128M -j"$HOGAN_VTC_JOBS" -t "$VTC_TIMEOUT" \
+    ${HOGAN_VTC_ARGS:--q} -Dlibhogan="$OUT/libhogan.so" $TESTS || rc=$?
+
+if [ "$HOGAN_ASAN" = 1 ]; then
+	if [ -n "$(ls -A "$ASAN_LOG")" ]; then
+		echo "=== ASan reports in $ASAN_LOG"
+		cat "$ASAN_LOG"/*
+		[ "$rc" != 0 ] || rc=1
+	else
+		echo "=== no ASan reports"
+		rmdir "$ASAN_LOG"
+	fi
+fi
+exit $rc
 '

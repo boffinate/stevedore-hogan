@@ -1,0 +1,42 @@
+vtest "hogan: a panic during delivery prints hogan's copy of the attributes"
+
+server s1 {
+	rxreq
+	txresp -hdr "Vary: X-Variant" -body "a"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-p feature=+no_coredump" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M" \
+	-vcl+backend {
+	import vtc;
+
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+	sub vcl_deliver {
+		if (req.http.X-Panic) {
+			vtc.panic("hogan stub panic test");
+		}
+	}
+} -start
+
+client c1 {
+	txreq -url "/a" -hdr "X-Variant: x"
+	rxresp
+	expect resp.body == "a"
+} -run
+
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+
+client c1 {
+	txreq -url "/a" -hdr "X-Variant: x" -hdr "X-Panic: 1"
+	expect_close
+} -run
+
+delay 0.5
+vinyl v1 -cliexpect "Hogan = 0x[0-9a-f]+ .id=[0-9]+, flags=0x1d, qstate=3, vxid=1002, len=1, vary_len=[1-9][0-9]*, res=0x" "panic.show"
+vinyl v1 -cliexpect "Simple = 0x" "panic.show"
+vinyl v1 -cliok "panic.clear"
+vinyl v1 -expectexit 0x40

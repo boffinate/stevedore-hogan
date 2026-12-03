@@ -1,0 +1,100 @@
+vtest "hogan: Vary is matched from hogan's copy, before and after a restart"
+
+# Three variants of /v are stored, then each is a hit with its own body and
+# a fourth variant is a miss. After a restart the loader rebuilds the
+# copies, and all four are hits with no backend left to answer.
+
+server s1 {
+	rxreq
+	expect req.http.X-Variant == "a"
+	txresp -hdr "Vary: X-Variant" -hdr "X-Echo: a" -body "body-a"
+	rxreq
+	expect req.http.X-Variant == "b"
+	txresp -hdr "Vary: X-Variant" -hdr "X-Echo: b" -body "body-b"
+	rxreq
+	expect req.http.X-Variant == "c"
+	txresp -hdr "Vary: X-Variant" -hdr "X-Echo: c" -body "body-c"
+	rxreq
+	expect req.http.X-Variant == "d"
+	txresp -hdr "Vary: X-Variant" -hdr "X-Echo: d" -body "body-d"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M" \
+	-vcl+backend {
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+} -start
+
+client c1 {
+	txreq -url "/v" -hdr "X-Variant: a"
+	rxresp
+	expect resp.body == "body-a"
+	txreq -url "/v" -hdr "X-Variant: b"
+	rxresp
+	expect resp.body == "body-b"
+	txreq -url "/v" -hdr "X-Variant: c"
+	rxresp
+	expect resp.body == "body-c"
+
+	txreq -url "/v" -hdr "X-Variant: b"
+	rxresp
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.X-Echo == "b"
+	expect resp.body == "body-b"
+	txreq -url "/v" -hdr "X-Variant: a"
+	rxresp
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.X-Echo == "a"
+	expect resp.body == "body-a"
+	txreq -url "/v" -hdr "X-Variant: c"
+	rxresp
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.X-Echo == "c"
+	expect resp.body == "body-c"
+
+	txreq -url "/v" -hdr "X-Variant: d"
+	rxresp
+	expect resp.http.X-Vinyl !~ " "
+	expect resp.body == "body-d"
+} -run
+
+server s1 -wait
+vinyl v1 -expect MAIN.cache_hit == 3
+vinyl v1 -expect MAIN.cache_miss == 4
+vinyl v1 -expect HOGAN.hogan.c_persist == 4
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+vinyl v1 -stop
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.c_restored == 4
+
+client c2 {
+	txreq -url "/v" -hdr "X-Variant: d"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Echo == "d"
+	expect resp.body == "body-d"
+	txreq -url "/v" -hdr "X-Variant: a"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Echo == "a"
+	expect resp.body == "body-a"
+	txreq -url "/v" -hdr "X-Variant: c"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Echo == "c"
+	expect resp.body == "body-c"
+	txreq -url "/v" -hdr "X-Variant: b"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Echo == "b"
+	expect resp.body == "body-b"
+} -run
+
+vinyl v1 -expect MAIN.cache_hit == 4
+vinyl v1 -expect MAIN.backend_req == 0
+vinyl v1 -expect HOGAN.hogan.c_reload == 4
+vinyl v1 -expect HOGAN.hogan.c_reload_fail == 0
