@@ -1,0 +1,70 @@
+vtest "hogan: objects freed while their save is queued are never written"
+
+# Every insert is followed at once by a PURGE of the same object, from
+# several clients, so many purges free an object whose save still waits for
+# the writer thread. objfree takes it out of the queue (c_cancel) and writes
+# nothing, not even a delete. The other purges free saved objects and queue
+# a delete. Every response is checked byte for byte, and afterwards every
+# purged or banned object must be a miss and every other one a hit.
+
+shell {exec 2>/dev/null; yes 01234567 | tr -d '\n' | head -c 65536 > ${tmpdir}/body.bin}
+
+shell {
+	python3 -I ${testdir}/hogan_backend.py ${tmpdir}/origin.port \
+	    ${tmpdir}/body.bin </dev/null >/dev/null 2>&1 &
+	echo $! > ${tmpdir}/origin.pid
+	for i in $(seq 50); do
+		test -f ${tmpdir}/origin.port && break
+		sleep 0.1
+	done
+	cat > ${tmpdir}/churn.vcl <<-EOV
+	vcl 4.1;
+	backend origin {
+		.host = "127.0.0.1";
+		.port = "$(cat ${tmpdir}/origin.port)";
+	}
+	sub vcl_recv {
+		if (req.method == "PURGE") {
+			return (purge);
+		}
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+	EOV
+}
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,64M" \
+	-vcl {
+	backend none none;
+} -start
+vinyl v1 -cliok "vcl.load churn ${tmpdir}/churn.vcl"
+vinyl v1 -cliok "vcl.use churn"
+vinyl v1 -cliok "param.set vsl_mask none"
+
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_churn.py ${v1_addr} ${v1_port} \
+	    ${tmpdir}/body.bin ${tmpdir}/urls.json churn 8 3
+}
+
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.g_queue_bytes == 0
+vinyl v1 -vsc HOGAN.*
+vinyl v1 -expect HOGAN.hogan.c_cancel > 0
+vinyl v1 -expect HOGAN.hogan.c_delete > 0
+vinyl v1 -expect HOGAN.hogan.c_persist_fail == 0
+
+# The lurker cannot test req.url, so this ban is tested at lookup.
+vinyl v1 -cliok "ban req.url ~ ^/b"
+
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_churn.py ${v1_addr} ${v1_port} \
+	    ${tmpdir}/body.bin ${tmpdir}/urls.json check
+}
+
+vinyl v1 -expect HOGAN.hogan.c_fail == 0
+vinyl v1 -expect MAIN.fetch_failed == 0
+
+shell {kill $(cat ${tmpdir}/origin.pid)}

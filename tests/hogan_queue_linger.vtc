@@ -1,0 +1,57 @@
+vtest "hogan: a save waiting for room cuts the writer's linger short"
+
+# hogan_queue.vtc with linger=500000: the writer would otherwise hold a
+# short batch for half a second, while with queue=1k every second save
+# waits for room. A waiting save must end the linger at once, so throughput
+# stays far above two saves a second and nothing is dropped.
+
+shell {exec 2>/dev/null; yes 01234567 | tr -d '\n' | head -c 65536 > ${tmpdir}/body.bin}
+
+shell {
+	python3 -I ${testdir}/hogan_backend.py ${tmpdir}/origin.port \
+	    ${tmpdir}/body.bin </dev/null >/dev/null 2>&1 &
+	echo $! > ${tmpdir}/origin.pid
+	for i in $(seq 50); do
+		test -f ${tmpdir}/origin.port && break
+		sleep 0.1
+	done
+	cat > ${tmpdir}/queue.vcl <<-EOV
+	vcl 4.1;
+	backend origin {
+		.host = "127.0.0.1";
+		.port = "$(cat ${tmpdir}/origin.port)";
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+	EOV
+}
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,64M,queue=1k,linger=500000" \
+	-vcl {
+	backend none none;
+} -start
+vinyl v1 -cliok "vcl.load queue ${tmpdir}/queue.vcl"
+vinyl v1 -cliok "vcl.use queue"
+vinyl v1 -cliok "param.set vsl_mask none"
+
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_load.py ${v1_addr} ${v1_port} \
+	    ${tmpdir}/body.bin 200 2 8 3
+}
+
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.g_queue_bytes == 0
+vinyl v1 -vsc HOGAN.*
+vinyl v1 -expect HOGAN.hogan.c_queue_wait > 0
+vinyl v1 -expect HOGAN.hogan.c_linger_cut > 0
+vinyl v1 -expect HOGAN.hogan.c_persist > 1000
+vinyl v1 -expect HOGAN.hogan.c_persist == MAIN.n_object
+vinyl v1 -expect HOGAN.hogan.c_persist_fail == 0
+vinyl v1 -expect HOGAN.hogan.c_cancel == 0
+vinyl v1 -expect HOGAN.hogan.c_fail == 0
+vinyl v1 -expect MAIN.fetch_failed == 0
+
+shell {kill $(cat ${tmpdir}/origin.pid)}

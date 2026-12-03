@@ -122,7 +122,7 @@ HOGAN_LOAD_SEQUENTIAL=1 HOGAN_LOAD_TAGS=$TAGS python3 -I \
     /hogan/tests/hogan_load.py 127.0.0.1 8080 $D/body.bin \
     $OBJECTS 12 2 $SECS $RATE all &
 LP=$!
-F="-f MAIN.fetch_failed -f MAIN.n_lru_nuked -f MAIN.n_object -f MAIN.exp_mailed -f MAIN.exp_received -f HOGAN.hogan.c_fail -f HOGAN.hogan.c_reload -f HOGAN.hogan.g_resident -f SMA.s0.g_bytes"
+F="-f MAIN.fetch_failed -f MAIN.n_lru_nuked -f MAIN.n_object -f MAIN.exp_mailed -f MAIN.exp_received -f HOGAN.hogan.c_fail -f HOGAN.hogan.c_reload -f HOGAN.hogan.g_resident -f HOGAN.hogan.g_queue_items -f HOGAN.hogan.g_queue_bytes -f SMA.s0.g_bytes"
 while kill -0 $LP 2>/dev/null; do
 	sleep 1
 	printf "rss_kb=%s " "$(awk "/VmRSS/{print \$2}" /proc/$(pgrep cache-main)/status)"

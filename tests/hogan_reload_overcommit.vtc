@@ -1,0 +1,93 @@
+vtest "hogan: a body reload goes over the RAM budget rather than fail"
+
+# Two 600 KiB bodies against 1 MiB of RAM, and a writer that lingers for a
+# second. A is fetched and saved. B's fetch then drops A's body to make
+# room, and B's own save lingers in the queue, so B cannot be dropped. A hit
+# on A in that second must read A's body back with nothing to evict. The
+# headers are already on their way to the client, so the reload has to go
+# over budget (c_overcommit); failing it truncates the response. A later
+# allocation, once B is saved, must bring RAM back within the budget.
+#
+# If the hit on A misses the linger window, B is dropped instead and
+# c_overcommit stays 0, so the test fails rather than passing by luck.
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Obj: a" -bodylen 614400
+	rxreq
+	expect req.url == "/b"
+	txresp -hdr "X-Obj: b" -bodylen 614400
+	rxreq
+	expect req.url == "/c"
+	txresp -hdr "X-Obj: c" -bodylen 1000
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M,linger=1000000" \
+	-vcl+backend {
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+} -start
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 614400
+	expect resp.http.X-Obj == "a"
+} -run
+
+# A's body can only be dropped once its batch is on disk.
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+
+# Back to back, inside B's linger.
+client c2 {
+	txreq -url "/b"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 614400
+	expect resp.http.X-Obj == "b"
+
+	txreq -url "/a"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 614400
+	expect resp.http.X-Obj == "a"
+	expect resp.http.X-Vinyl ~ " "
+} -run
+
+vinyl v1 -vsc HOGAN.*
+vinyl v1 -expect HOGAN.hogan.c_evict == 1
+vinyl v1 -expect HOGAN.hogan.c_reload == 1
+vinyl v1 -expect HOGAN.hogan.c_reload_fail == 0
+vinyl v1 -expect HOGAN.hogan.c_overcommit == 1
+vinyl v1 -expect HOGAN.hogan.c_fail == 0
+vinyl v1 -expect HOGAN.hogan.g_overcommit_bytes > 0
+vinyl v1 -expect HOGAN.hogan.g_bytes > 1048576
+vinyl v1 -expect HOGAN.hogan.g_space == 0
+
+# Nothing pays the overshoot back in the background: the next allocation
+# does, by dropping A's body again once it is idle.
+vinyl v1 -expect HOGAN.hogan.c_persist == 2
+
+client c3 {
+	txreq -url "/c"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 1000
+	expect resp.http.X-Obj == "c"
+} -run
+
+server s1 -wait
+vinyl v1 -vsc HOGAN.*
+vinyl v1 -expect HOGAN.hogan.c_evict == 2
+vinyl v1 -expect HOGAN.hogan.g_overcommit_bytes == 0
+vinyl v1 -expect HOGAN.hogan.g_bytes <= 1048576
+vinyl v1 -expect HOGAN.hogan.g_space <= 1048576
+vinyl v1 -expect HOGAN.hogan.c_overcommit == 1
+vinyl v1 -expect HOGAN.hogan.c_fail == 0
+vinyl v1 -expect MAIN.n_lru_nuked == 0
+vinyl v1 -expect MAIN.backend_req == 3

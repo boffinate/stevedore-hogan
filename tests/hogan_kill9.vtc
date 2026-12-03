@@ -1,7 +1,7 @@
 vtest "hogan: objects and bans survive kill -9 of the cache process"
 
 # kill -9 gives RocksDB no chance to flush anything of its own. With sync=0
-# the WAL is written to the kernel on every write, so only power loss could
+# the WAL is written to the kernel on every batch, so only power loss could
 # lose it; this test cannot show that case.
 
 server s1 {
@@ -38,6 +38,10 @@ client c1 {
 server s1 -wait
 vinyl v1 -expect HOGAN.hogan.c_persist == 3
 vinyl v1 -cliok "ban obj.http.X-Gen == 1 && req.url == /b"
+
+# Only what the writer thread has written survives kill -9: a save or delete
+# still in the queue dies with the process. Bans are written synchronously.
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
 
 # v1_pid is the manager; its only child is the cache process.
 shell {kill -9 $(pgrep -P ${v1_pid})}

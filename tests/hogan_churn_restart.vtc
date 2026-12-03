@@ -1,0 +1,86 @@
+vtest "hogan: nothing purged or banned comes back after a restart"
+
+# The same churn as hogan_cancel.vtc: inserts, each followed at once by a
+# PURGE, from several clients, so purges land on queued saves (cancelled),
+# saves being copied (objfree waits) and saved objects (a queued delete).
+# A third of the objects is then banned by req.url, which only lookup can
+# test, so those stay on disk until the reloaded ban kills them. After a
+# clean restart, everything purged or banned must be a miss and everything
+# else a hit, read back from RocksDB.
+
+shell {exec 2>/dev/null; yes 01234567 | tr -d '\n' | head -c 65536 > ${tmpdir}/body.bin}
+
+shell {
+	python3 -I ${testdir}/hogan_backend.py ${tmpdir}/origin.port \
+	    ${tmpdir}/body.bin </dev/null >/dev/null 2>&1 &
+	echo $! > ${tmpdir}/origin.pid
+	for i in $(seq 50); do
+		test -f ${tmpdir}/origin.port && break
+		sleep 0.1
+	done
+	cat > ${tmpdir}/churn.vcl <<-EOV
+	vcl 4.1;
+	backend origin {
+		.host = "127.0.0.1";
+		.port = "$(cat ${tmpdir}/origin.port)";
+	}
+	sub vcl_recv {
+		if (req.method == "PURGE") {
+			return (purge);
+		}
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+	EOV
+}
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,64M" \
+	-vcl {
+	backend none none;
+} -start
+vinyl v1 -cliok "vcl.load churn ${tmpdir}/churn.vcl"
+vinyl v1 -cliok "vcl.use churn"
+vinyl v1 -cliok "param.set vsl_mask none"
+
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_churn.py ${v1_addr} ${v1_port} \
+	    ${tmpdir}/body.bin ${tmpdir}/urls.json churn 8 3
+}
+
+vinyl v1 -expect HOGAN.hogan.c_cancel > 0
+
+# The lurker cannot test req.url, so this ban is tested at lookup.
+vinyl v1 -cliok "ban req.url ~ ^/b"
+
+vinyl v1 -stop
+vinyl v1 -start
+vinyl v1 -cliok "param.set vsl_mask none"
+# Wait for the loader: a kept object looked up before it is restored would
+# be a miss.
+shell {
+	want=$(python3 -I -c 'import json, sys
+u = json.load(open(sys.argv[1]))
+print(len(u["kept"]) + len(u["banned"]))' ${tmpdir}/urls.json)
+	for i in $(seq 300); do
+		got=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.c_restored |
+		    awk '{print $2}')
+		test "$got" = "$want" && exit 0
+		sleep 0.1
+	done
+	echo "restored $got of $want"
+	exit 1
+}
+vinyl v1 -vsc HOGAN.*
+
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_churn.py ${v1_addr} ${v1_port} \
+	    ${tmpdir}/body.bin ${tmpdir}/urls.json check
+}
+
+vinyl v1 -expect HOGAN.hogan.c_fail == 0
+vinyl v1 -expect MAIN.fetch_failed == 0
+
+shell {kill $(cat ${tmpdir}/origin.pid)}

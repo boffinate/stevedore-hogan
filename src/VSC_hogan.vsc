@@ -15,7 +15,9 @@
 	:level:	info
 	:oneliner:	Allocator failures
 
-	Allocations refused because RAM was full and no body could be dropped.
+	Allocations refused because RAM was full and no body could be dropped,
+	or because malloc failed. Body reloads are not refused for lack of RAM;
+	they count in c_overcommit instead.
 
 .. vinyl_vsc:: g_bytes
 	:type:	gauge
@@ -28,6 +30,22 @@
 	:level:	info
 	:format: bytes
 	:oneliner:	RAM bytes available
+
+.. vinyl_vsc:: c_overcommit
+	:type:	counter
+	:level:	info
+	:oneliner:	Body reloads that went over the RAM size
+
+	The body had to be read back for a delivery whose headers were already
+	sent, and dropping other bodies did not make room for it.
+
+.. vinyl_vsc:: g_overcommit_bytes
+	:type:	gauge
+	:level:	info
+	:format: bytes
+	:oneliner:	RAM bytes in use beyond the RAM size
+
+	Later allocations drop bodies to bring this back to 0.
 
 .. vinyl_vsc:: g_resident
 	:type:	gauge
@@ -64,6 +82,64 @@
 	:type:	counter
 	:level:	info
 	:oneliner:	TTL or ban events that left the saved metadata unchanged
+
+.. vinyl_vsc:: c_cancel
+	:type:	counter
+	:level:	info
+	:oneliner:	Saves cancelled because the object was freed first
+
+	The object was freed (or slimmed) while its save still waited in the
+	write-behind queue, so neither the save nor a delete was written.
+
+.. vinyl_vsc:: c_copy_wait
+	:type:	counter
+	:level:	info
+	:oneliner:	Frees that waited for the writer to finish copying the body
+
+.. vinyl_vsc:: c_batch
+	:type:	counter
+	:level:	info
+	:oneliner:	Batches written by the writer thread
+
+.. vinyl_vsc:: c_batch_full
+	:type:	counter
+	:level:	info
+	:oneliner:	Batches whose linger ended with a full batch
+
+	The queue reached the batch limit (256 records) while the writer
+	lingered, or already held that many when it woke.
+
+.. vinyl_vsc:: c_linger_timeout
+	:type:	counter
+	:level:	info
+	:oneliner:	Batches taken when the linger time ran out
+
+.. vinyl_vsc:: c_linger_cut
+	:type:	counter
+	:level:	info
+	:oneliner:	Lingers cut short by a save waiting for room or by stopping
+
+	Batches without linger (linger=0) count in none of c_batch_full,
+	c_linger_timeout and c_linger_cut.
+
+.. vinyl_vsc:: c_queue_wait
+	:type:	counter
+	:level:	info
+	:oneliner:	Saves that waited for room in the write-behind queue
+
+.. vinyl_vsc:: g_queue_items
+	:type:	gauge
+	:level:	info
+	:oneliner:	Records not yet written by the writer thread
+
+	Counts saves, metadata updates and deletes from when they are queued
+	until the batch holding them has been written.
+
+.. vinyl_vsc:: g_queue_bytes
+	:type:	gauge
+	:level:	info
+	:format: bytes
+	:oneliner:	Body bytes waiting for the writer thread
 
 .. vinyl_vsc:: c_delete
 	:type:	counter
