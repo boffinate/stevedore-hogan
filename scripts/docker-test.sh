@@ -152,12 +152,12 @@ else
 	TESTS=$(ls hogan_*.vtc)
 fi
 if [ "$HOGAN_DEBUG" = 0 ]; then
-	# test_read_fail= exists only in HOGAN_DEBUG builds, so vinyld would
-	# refuse the argument.
+	# The test_* options exist only in HOGAN_DEBUG builds, so vinyld would
+	# refuse them.
 	KEEP=
 	for t in $TESTS; do
-		if grep -q test_read_fail= "$t"; then
-			echo "=== skipping $t: test_read_fail needs HOGAN_DEBUG=1"
+		if grep -qE "test_(read_fail|write_fail|nofile)=" "$t"; then
+			echo "=== skipping $t: its test_* options need HOGAN_DEBUG=1"
 		else
 			KEEP="$KEEP $t"
 		fi

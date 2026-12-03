@@ -33,6 +33,8 @@
  * A save is durable once the writer's batch is written: kill -9 loses what
  * is still queued (g_queue_items counts it), and with sync=0 power loss can
  * also lose what the kernel has not yet written. Bans are written at once.
+ * A batch RocksDB refuses is written again, with a growing pause, until it
+ * is taken; meanwhile its objects stay in RAM.
  *
  * The allocator accounting follows Vinyl's storage_malloc.c.
  *
@@ -65,6 +67,11 @@
  *   test_read_fail=<n>	HOGAN_DEBUG builds only: the n-th RocksDB read of a
  *			reload, counted from 1, fails as if RocksDB had
  *			returned an error
+ *   test_write_fail=<path>
+ *			HOGAN_DEBUG builds only: while the file exists, every
+ *			batch write fails as if RocksDB had returned an error
+ *   test_nofile=<n>	HOGAN_DEBUG builds only: set the open file limit to
+ *			n instead of raising it
  *
  * The RAM size covers bodies and object headers only. RocksDB's memtables
  * and block cache come on top: up to 3.5 x memtable + blockcache (912M at
@@ -78,14 +85,18 @@
 
 #include "config.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <rocksdb/c.h>
 
@@ -247,9 +258,12 @@ struct hogan_sc {
 	int			direct_reads;
 	int			evict_attrs;
 	int			stub_reads_disk;
+	int			max_open_files;
 #ifdef HOGAN_DEBUG
 	uint64_t		test_read_fail;
 	uint64_t		test_reads;	/* atomic */
+	char			*test_write_fail;
+	unsigned		test_nofile;
 #endif
 
 	const struct stevedore	*stv;
@@ -302,6 +316,10 @@ struct hogan_sc {
 	 * or someone waits for room. Every wait clears its flag after. */
 	int			w_idle;
 	int			w_linger;
+	/* Pausing before it writes a failed batch again. */
+	int			w_backoff;
+	/* The writer's last batch write failed and it is trying again. */
+	int			q_failing;
 	unsigned		q_waiters;	/* producers waiting for room */
 	/* An attribute reload went over mem_max: the writer drops the
 	 * overshoot before it waits again. */
@@ -313,8 +331,8 @@ struct hogan_sc {
 	int			q_running;
 	pthread_t		writer;
 	uint64_t		batch_seq;	/* writer thread only */
-	uint64_t		written_seq;	/* atomic */
-	int			write_failed;	/* atomic */
+	/* Every batch up to this one is on disk. Atomic. */
+	uint64_t		written_seq;
 
 	rocksdb_t		*db;
 	rocksdb_options_t	*dbopt;
@@ -548,17 +566,14 @@ enum hogan_alloc_mode {
 	 * has already sent the headers, so failing truncates the response,
 	 * while a failed fetch allocation makes Vinyl LRU-nuke a whole object
 	 * instead. The overshoot is then about one body per concurrent
-	 * reload, because later allocations drop it again. After a failed
-	 * batch write nothing can be dropped (hogan_evict() refuses), so
-	 * forcing would grow RAM without limit; these then fail as fetches
-	 * do. */
+	 * reload: a reloaded body was saved long ago, so it can be dropped
+	 * again as soon as its delivery ends, and later allocations do. */
 	HA_FORCE,
 	/* Attribute reloads: never drop anything and never refuse for lack
-	 * of room, also after a failed batch write. They may run under
-	 * oh->mtx, where dropping objects could pick one on the same objhead,
-	 * and their callers assert on a missing attribute. Each stub
-	 * reloads at most once while nothing can be dropped, so the overshoot
-	 * is bounded by the objects cached. */
+	 * of room. They may run under oh->mtx, where dropping objects could
+	 * pick one on the same objhead, and their callers assert on a missing
+	 * attribute. The writer thread drops the overshoot afterwards
+	 * (hogan_reclaim()). */
 	HA_NOEVICT,
 };
 
@@ -582,8 +597,7 @@ hogan_alloc_ram(struct hogan_sc *sc, size_t size, enum hogan_alloc_mode mode,
 			sc->stats->c_req++;
 		if (sc->mem_alloc + (VCL_BYTES)size <= sc->mem_max) {
 			ok = 1;
-		} else if (mode == HA_NOEVICT || (last && mode == HA_FORCE &&
-		    !__atomic_load_n(&sc->write_failed, __ATOMIC_ACQUIRE))) {
+		} else if (mode == HA_NOEVICT || (last && mode == HA_FORCE)) {
 			ok = 1;
 			wentover = 1;
 		} else if (mode == HA_FETCH && freed >= size) {
@@ -734,7 +748,9 @@ hogan_free_space(const struct stevedore *stv)
  * Only objects in res_list are candidates, and only the writer (once a
  * save is copied into a batch) and a reload put them there; queued and
  * in-flight saves are not. An object is dropped only once its batch is on
- * disk: the writer lists an object before its rocksdb_write() returns.
+ * disk: the writer lists an object before its rocksdb_write() returns, and
+ * written_seq never passes a batch that is not on disk, because the writer
+ * writes a failed batch again before it takes the next.
  * Dropping also frees the object's hogan_res. Nothing else can be using
  * it: the reader that would (a delivery, a touch) holds a reference, and
  * objfree and the writer reach it under res_mtx or never see a listed
@@ -763,9 +779,6 @@ hogan_evict(struct hogan_sc *sc, size_t want)
 	uint64_t written;
 	int body;
 
-	/* A failed batch write leaves listed bodies that are not on disk. */
-	if (__atomic_load_n(&sc->write_failed, __ATOMIC_ACQUIRE))
-		return (0);
 	written = __atomic_load_n(&sc->written_seq, __ATOMIC_ACQUIRE);
 
 	VTAILQ_INIT(&victims);
@@ -1285,10 +1298,106 @@ hogan_reclaim_wake(struct hogan_sc *sc)
 	PTOK(pthread_mutex_lock(&sc->q_mtx));
 	if (!sc->q_reclaim) {
 		sc->q_reclaim = 1;
-		if (sc->w_idle)
+		if (sc->w_idle || sc->w_backoff)
 			PTOK(pthread_cond_signal(&sc->q_work));
 	}
 	PTOK(pthread_mutex_unlock(&sc->q_mtx));
+}
+
+#define HOGAN_BACKOFF_MAX_MS	1000
+
+/* Write a batch, and write it again until RocksDB takes it. Dropping it
+ * instead would let written_seq pass it, and eviction would then drop
+ * objects whose only copy is in RAM. Later records wait behind it, which
+ * also keeps each object's save, updates and delete in order. While it
+ * fails the writer pauses between tries, 1 ms doubling to a second, and
+ * runs the reclaims asked for meanwhile, so objects saved in earlier
+ * batches are still dropped.
+ *
+ * RocksDB latches some errors, a failed WAL creation among them: every
+ * later write returns the same error until the database is reopened.
+ * Hogan does not reopen it while running, so only a restart of the child
+ * ends that kind of outage.
+ *
+ * Returns NULL once the batch is written. When stopping, a batch that still
+ * fails is given up and the error returned, for the caller to free:
+ * otherwise a write that can never succeed would keep the child from
+ * exiting. */
+static char *
+hogan_batch_write(struct hogan_sc *sc, rocksdb_writebatch_t *wb)
+{
+	struct timespec dl;
+	unsigned fails = 0, ms = 1;
+	char *err;
+	int r;
+
+	for (;;) {
+		err = NULL;
+#ifdef HOGAN_DEBUG
+		/* rocksdb_free() is free(), so this copy goes the same way as
+		 * RocksDB's own message. */
+		if (sc->test_write_fail != NULL &&
+		    access(sc->test_write_fail, F_OK) == 0) {
+			err = strdup("test_write_fail");
+			AN(err);
+		} else
+#endif
+			rocksdb_write(sc->db, sc->wopt, wb, &err);
+		if (err == NULL)
+			break;
+		HSTAT_ADD(sc, c_write_fail, 1);
+		PTOK(pthread_mutex_lock(&sc->q_mtx));
+		if (sc->q_stop) {
+			PTOK(pthread_mutex_unlock(&sc->q_mtx));
+			return (err);
+		}
+		if (fails++ == 0) {
+			fprintf(stderr, "hogan: batch write failed, trying "
+			    "again: %s\n", err);
+			sc->q_failing = 1;
+			sc->stats->g_write_failing = 1;
+			/* Saves waiting for room stop waiting (hogan_bocdone()). */
+			PTOK(pthread_cond_broadcast(&sc->q_done));
+		}
+		rocksdb_free(err);
+		AZ(clock_gettime(CLOCK_MONOTONIC, &dl));
+		dl.tv_sec += ms / 1000;
+		dl.tv_nsec += (long)(ms % 1000) * 1000000;
+		if (dl.tv_nsec >= 1000000000) {
+			dl.tv_sec++;
+			dl.tv_nsec -= 1000000000;
+		}
+		sc->w_backoff = 1;
+		for (;;) {
+			if (sc->q_reclaim) {
+				sc->q_reclaim = 0;
+				PTOK(pthread_mutex_unlock(&sc->q_mtx));
+				hogan_reclaim(sc);
+				PTOK(pthread_mutex_lock(&sc->q_mtx));
+				continue;
+			}
+			if (sc->q_stop)
+				break;
+			r = pthread_cond_timedwait(&sc->q_work, &sc->q_mtx, &dl);
+			if (r == ETIMEDOUT)
+				break;
+			PTOK(r);
+		}
+		sc->w_backoff = 0;
+		PTOK(pthread_mutex_unlock(&sc->q_mtx));
+		if (ms < HOGAN_BACKOFF_MAX_MS)
+			ms *= 2;
+	}
+	if (fails > 0) {
+		PTOK(pthread_mutex_lock(&sc->q_mtx));
+		sc->q_failing = 0;
+		sc->stats->g_write_failing = 0;
+		PTOK(pthread_mutex_unlock(&sc->q_mtx));
+		HSTAT_ADD(sc, c_write_recover, 1);
+		fprintf(stderr, "hogan: batch written after %u failed tries\n",
+		    fails);
+	}
+	return (NULL);
 }
 
 static void *
@@ -1304,6 +1413,7 @@ hogan_writer(void *priv)
 	unsigned nrec, nsave, nmeta, ndel, nfail;
 	uint64_t seq, saved_bytes, queued_bytes;
 	int64_t len;
+	int lost = 0;
 
 	CAST_OBJ_NOTNULL(sc, priv, HOGAN_SC_MAGIC);
 	(void)pthread_setname_np(pthread_self(), "hogan-write");
@@ -1318,9 +1428,9 @@ hogan_writer(void *priv)
 			sc->w_idle = 0;
 		}
 		if (sc->q_reclaim) {
-			/* One try per request, whatever it frees: after a
-			 * failed batch write it frees nothing, and retrying
-			 * would spin. */
+			/* One try per request, whatever it frees: when what
+			 * is listed is all in use or not yet on disk, trying
+			 * again at once would spin. */
 			sc->q_reclaim = 0;
 			PTOK(pthread_mutex_unlock(&sc->q_mtx));
 			hogan_reclaim(sc);
@@ -1426,8 +1536,7 @@ hogan_writer(void *priv)
 		PTOK(pthread_cond_broadcast(&sc->q_done));
 		PTOK(pthread_mutex_unlock(&sc->q_mtx));
 
-		err = NULL;
-		rocksdb_write(sc->db, sc->wopt, wb, &err);
+		err = hogan_batch_write(sc, wb);
 		rocksdb_writebatch_destroy(wb);
 
 		/* g_queue_items counts records until they are written, so a
@@ -1438,17 +1547,21 @@ hogan_writer(void *priv)
 		PTOK(pthread_mutex_unlock(&sc->q_mtx));
 		HSTAT_ADD(sc, c_batch, 1);
 		if (err != NULL) {
-			if (!__atomic_exchange_n(&sc->write_failed, 1,
-			    __ATOMIC_ACQ_REL))
-				fprintf(stderr, "hogan: batch write failed, "
-				    "no more evictions: %s\n", err);
+			/* Given up while stopping. written_seq stays where it
+			 * is from now on, so nothing listed from this batch
+			 * on is taken to be on disk. */
+			fprintf(stderr, "hogan: stopping, %u records not "
+			    "written: %s\n", nrec, err);
 			rocksdb_free(err);
 			HSTAT_ADD(sc, c_persist_fail, nrec);
 			sc->id_mark = sc->id_mark_written;
+			lost = 1;
 			continue;
 		}
 		sc->id_mark_written = sc->id_mark;
-		__atomic_store_n(&sc->written_seq, seq, __ATOMIC_RELEASE);
+		if (!lost)
+			__atomic_store_n(&sc->written_seq, seq,
+			    __ATOMIC_RELEASE);
 		HSTAT_ADD(sc, c_persist, nsave);
 		HSTAT_ADD(sc, c_persist_bytes, saved_bytes);
 		HSTAT_ADD(sc, c_meta_update, nmeta);
@@ -2223,7 +2336,7 @@ hogan_bocdone(struct worker *wrk, struct objcore *oc, struct boc *boc)
 	 * into an object that does not survive a restart. One body larger
 	 * than the cap goes in alone. */
 	while (sc->q_bytes > 0 && sc->q_bytes + len > sc->q_cap &&
-	    sc->q_running) {
+	    sc->q_running && !sc->q_failing) {
 		if (!waited++)
 			sc->stats->c_queue_wait++;
 		sc->q_waiters++;
@@ -2235,6 +2348,16 @@ hogan_bocdone(struct worker *wrk, struct objcore *oc, struct boc *boc)
 	if (!sc->q_running || ho->qstate != HQ_NONE) {
 		PTOK(pthread_mutex_unlock(&sc->q_mtx));
 		FREE_OBJ(r);
+		return;
+	}
+	/* The writer cannot write. Waiting would hold this thread, and every
+	 * fetch that finishes after it, for as long as RocksDB refuses. The
+	 * object stays in RAM unsaved instead: never listed, so hogan never
+	 * drops it, and Vinyl's LRU nukes it when it needs the room. */
+	if (sc->q_failing && sc->q_bytes > 0 && sc->q_bytes + len > sc->q_cap) {
+		PTOK(pthread_mutex_unlock(&sc->q_mtx));
+		FREE_OBJ(r);
+		HSTAT_ADD(sc, c_persist_fail, 1);
 		return;
 	}
 	AN(ho->res);
@@ -2937,6 +3060,94 @@ hogan_loader(struct worker *wrk, void *priv)
  * survive the fork from the manager.
  */
 
+/* Without a bound RocksDB keeps every table and blob file it has opened
+ * open, and BlobDB writes a blob file per memtable flush, so a cache keeps
+ * about its body bytes divided by memtable= of them: 801 blob files and 256
+ * SSTs at 3M objects and 128m. Once the process runs out of descriptors the
+ * next file RocksDB opens fails, and when that is a new WAL, RocksDB takes
+ * no more writes until it is reopened. max_open_files bounds the table
+ * cache, which holds the open blob files too. Hogan raises the soft limit
+ * to the hard one and gives RocksDB's table cache half of it, less what
+ * RocksDB keeps open outside that cache: the WAL, MANIFEST and LOG, and the
+ * files a flush or compaction writes. The other half is Vinyl's, for its
+ * sockets.
+ *
+ * Fewer, larger blob files would need a larger memtable, which is RAM
+ * outside the cache size, or blob_file_starting_level, which writes every
+ * body a second time; past the bound RocksDB only reopens a file now and
+ * then. */
+#define HOGAN_FD_UNCACHED	64
+/* Below this many cached files a few GB of bodies already reopen files. */
+#define HOGAN_FD_LOW		1024
+
+static void
+hogan_open_files(struct hogan_sc *sc)
+{
+	struct rlimit rl;
+	rlim_t was, m;
+	DIR *dir;
+	struct dirent *de;
+	size_t l;
+	unsigned files = 0;
+	int e = 0;
+
+	AZ(getrlimit(RLIMIT_NOFILE, &rl));
+	was = rl.rlim_cur;
+#ifdef HOGAN_DEBUG
+	if (sc->test_nofile > 0) {
+		rl.rlim_cur = sc->test_nofile;
+		if (setrlimit(RLIMIT_NOFILE, &rl) != 0)
+			e = errno;
+	} else
+#endif
+	if (rl.rlim_cur < rl.rlim_max) {
+		rl.rlim_cur = rl.rlim_max;
+		if (setrlimit(RLIMIT_NOFILE, &rl) != 0)
+			e = errno;
+	}
+	if (e != 0)
+		rl.rlim_cur = was;
+
+	m = rl.rlim_cur / 2;
+	m = m > HOGAN_FD_UNCACHED ? m - HOGAN_FD_UNCACHED : 0;
+	/* RocksDB's own floor. */
+	if (m < 20)
+		m = 20;
+	if (m > INT_MAX)
+		m = INT_MAX;
+	sc->max_open_files = (int)m;
+
+	dir = opendir(sc->path);
+	if (dir != NULL) {
+		while ((de = readdir(dir)) != NULL) {
+			l = strlen(de->d_name);
+			if ((l > 4 && !strcmp(de->d_name + l - 4, ".sst")) ||
+			    (l > 5 && !strcmp(de->d_name + l - 5, ".blob")))
+				files++;
+		}
+		AZ(closedir(dir));
+	}
+
+	fprintf(stderr, "hogan: open file limit %ju (was %ju), RocksDB keeps "
+	    "up to %d table and blob files open, about %ju GB of bodies at "
+	    "memtable=%zu; %u such files now\n", (uintmax_t)rl.rlim_cur,
+	    (uintmax_t)was, sc->max_open_files,
+	    (uintmax_t)((m * sc->memtable) >> 30), sc->memtable, files);
+	if (e != 0)
+		fprintf(stderr, "hogan: warning: cannot raise the open file "
+		    "limit to %ju: %s\n", (uintmax_t)rl.rlim_max, strerror(e));
+	if (sc->max_open_files < HOGAN_FD_LOW)
+		fprintf(stderr, "hogan: warning: open file limit %ju is low "
+		    "for memtable=%zu: past %d files, reads reopen them; raise "
+		    "it (ulimit -n) or memtable=\n", (uintmax_t)rl.rlim_cur,
+		    sc->memtable, sc->max_open_files);
+	if (files > (unsigned)sc->max_open_files)
+		fprintf(stderr, "hogan: warning: %u table and blob files, more "
+		    "than the %d RocksDB may keep open: reads reopen files; "
+		    "raise the open file limit (ulimit -n)\n", files,
+		    sc->max_open_files);
+}
+
 static void
 hogan_db_open(struct hogan_sc *sc)
 {
@@ -2963,6 +3174,7 @@ hogan_db_open(struct hogan_sc *sc)
 	rocksdb_options_set_max_background_jobs(sc->dbopt, 4);
 	rocksdb_options_set_enable_pipelined_write(sc->dbopt, 1);
 	rocksdb_options_set_max_total_wal_size(sc->dbopt, 4 * sc->memtable);
+	rocksdb_options_set_max_open_files(sc->dbopt, sc->max_open_files);
 	rocksdb_options_set_block_based_table_factory(sc->dbopt, sc->bbto);
 	/* DB-wide: rocksdb_open_column_families() takes it from dbopt. Set
 	 * before meta and body are copied so their options agree. */
@@ -3161,6 +3373,22 @@ hogan_init(struct stevedore *parent, int ac, char * const *av)
 				e = "test_read_fail must be a read number from 1";
 			else
 				sc->test_read_fail = u;
+		} else if (!strncmp(arg, "test_write_fail=", 16)) {
+			if (arg[16] != '/')
+				e = "test_write_fail must be an absolute path";
+			else {
+				sc->test_write_fail = strdup(arg + 16);
+				AN(sc->test_write_fail);
+				e = NULL;
+			}
+		} else if (!strncmp(arg, "test_nofile=", 12)) {
+			errno = 0;
+			u = strtoumax(arg + 12, &p, 10);
+			if (errno != 0 || p == arg + 12 || *p != '\0' ||
+			    u < 64 || u > UINT_MAX)
+				e = "test_nofile must be a limit from 64";
+			else
+				sc->test_nofile = (unsigned)u;
 #endif
 		} else
 			ARGV_ERR("(-s%s) unknown option \"%s\"\n",
@@ -3223,6 +3451,7 @@ hogan_open(struct stevedore *st)
 	sc->stats = VSC_hogan_New(NULL, NULL, "%s", st->ident);
 	sc->stats->g_space = sc->mem_max;
 
+	hogan_open_files(sc);
 	hogan_db_open(sc);
 	hogan_load_bans(sc);
 	sc->q_running = 1;

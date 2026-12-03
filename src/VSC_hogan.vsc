@@ -43,9 +43,9 @@
 	:level:	info
 	:oneliner:	Allocator failures after an eviction pass freed nothing
 
-	An eviction pass dropped nothing: nothing was in RAM and saved, the ones
-	it looked at were in use, not yet on disk or on a locked objhead, or
-	a batch write had failed.
+	An eviction pass dropped nothing: nothing was in RAM and saved, or the
+	ones it looked at were in use, not yet on disk or on a locked
+	objhead.
 
 .. vinyl_vsc:: g_bytes
 	:type:	gauge
@@ -121,7 +121,36 @@
 .. vinyl_vsc:: c_persist_fail
 	:type:	counter
 	:level:	info
-	:oneliner:	Failed RocksDB writes, and saves dropped for lack of memory
+	:oneliner:	Saves, metadata updates and deletes never written
+
+	Saves dropped for lack of memory or because the queue was full while
+	batch writes were failing, and records given up when a batch still
+	failed at stop. A batch that fails is written again, so a failed
+	write alone does not count here; see c_write_fail.
+
+.. vinyl_vsc:: c_write_fail
+	:type:	counter
+	:level:	info
+	:oneliner:	Failed batch writes
+
+	Every try counts. The writer writes the same batch again, after a
+	pause that doubles from 1 ms to a second, until RocksDB takes it.
+	Some errors, such as a failed WAL creation, RocksDB keeps returning
+	until the database is reopened, which takes a restart of the child.
+
+.. vinyl_vsc:: c_write_recover
+	:type:	counter
+	:level:	info
+	:oneliner:	Batches written after failing
+
+.. vinyl_vsc:: g_write_failing
+	:type:	gauge
+	:level:	info
+	:oneliner:	1 while the writer is trying a failed batch again
+
+	While it is 1, the objects of that batch and every save queued behind
+	it stay in RAM, and a save that finds the queue full is not made
+	(c_persist_fail). Objects saved earlier are still dropped as usual.
 
 .. vinyl_vsc:: c_meta_update
 	:type:	counter

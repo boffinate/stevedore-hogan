@@ -1,0 +1,199 @@
+vtest "hogan: failed batch writes are written again, and eviction goes on"
+
+# test_write_fail makes every batch write fail while the file exists.
+#
+# First outage: /b's batch fails and /c's save queues behind it. A push
+# needs room: /a, saved before the outage, is dropped, while /b and /c,
+# whose only copy is in RAM, stay. The push's own save finds the queue
+# full while writes fail and is not made (c_persist_fail), rather than
+# holding the fetch. /a is read back over the RAM size. Once the file is
+# gone the batch is written, then /c.
+#
+# Second outage: /p is purged while its save is in the failing batch. Its
+# delete queues behind the save, so after recovery it is not on disk.
+#
+# Third outage: vinyld stops while /q's batch still fails. The writer
+# gives the batch up rather than keep the child from exiting.
+#
+# After a restart /a, /b and /c come back with their bodies; /p and /q do
+# not.
+
+server s300 -repeat 4 {
+	rxreq
+	txresp -bodylen 307200
+} -start
+
+server s10 -repeat 4 {
+	rxreq
+	txresp -bodylen 10240
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M,evict_attrs=1,test_write_fail=${tmpdir}/wfail" \
+	-vcl+backend {
+	sub vcl_recv {
+		if (req.method == "PURGE") {
+			return (purge);
+		}
+		if (req.url ~ "^/[pq]$") {
+			set req.backend_hint = s10;
+		} else {
+			set req.backend_hint = s300;
+		}
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+		set beresp.http.X-Obj = bereq.url;
+	}
+} -start
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.http.X-Obj == "/a"
+	expect resp.bodylen == 307200
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+# First outage.
+shell {touch ${tmpdir}/wfail}
+
+client c2 {
+	txreq -url "/b"
+	rxresp
+	expect resp.http.X-Obj == "/b"
+	expect resp.bodylen == 307200
+} -run
+vinyl v1 -expect HOGAN.hogan.g_write_failing == 1
+vinyl v1 -expect HOGAN.hogan.c_write_fail >= 1
+
+client c3 {
+	txreq -url "/c"
+	rxresp
+	expect resp.http.X-Obj == "/c"
+	expect resp.bodylen == 307200
+} -run
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 2
+
+client c4 {
+	txreq -url "/push"
+	rxresp
+	expect resp.http.X-Obj == "/push"
+	expect resp.bodylen == 307200
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist_fail == 1
+vinyl v1 -expect HOGAN.hogan.c_attr_evict == 1
+vinyl v1 -expect HOGAN.hogan.g_stub == 1
+vinyl v1 -expect HOGAN.hogan.c_fail == 0
+
+# /b and /c are still in RAM: no read.
+client c5 {
+	txreq -url "/b"
+	rxresp
+	expect resp.http.X-Obj == "/b"
+	expect resp.bodylen == 307200
+	txreq -url "/c"
+	rxresp
+	expect resp.http.X-Obj == "/c"
+	expect resp.bodylen == 307200
+} -run
+vinyl v1 -expect HOGAN.hogan.c_attr_reload == 0
+
+# /a is read back. Nothing listed can be dropped for it, so it goes over
+# the RAM size.
+client c6 {
+	txreq -url "/a"
+	rxresp
+	expect resp.http.X-Obj == "/a"
+	expect resp.bodylen == 307200
+} -run
+vinyl v1 -expect HOGAN.hogan.c_attr_reload == 1
+vinyl v1 -expect HOGAN.hogan.c_overcommit == 1
+vinyl v1 -expect HOGAN.hogan.c_reload_fail == 0
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vinyl v1 -expect HOGAN.hogan.g_write_failing == 1
+
+shell {rm ${tmpdir}/wfail}
+vinyl v1 -expect HOGAN.hogan.g_write_failing == 0
+vinyl v1 -expect HOGAN.hogan.c_write_recover == 1
+vinyl v1 -expect HOGAN.hogan.c_persist == 3
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+# Second outage.
+shell {touch ${tmpdir}/wfail}
+client c7 {
+	txreq -url "/p"
+	rxresp
+	expect resp.http.X-Obj == "/p"
+	expect resp.bodylen == 10240
+} -run
+vinyl v1 -expect HOGAN.hogan.g_write_failing == 1
+client c8 {
+	txreq -req PURGE -url "/p"
+	rxresp
+	expect resp.status == 200
+} -run
+# The save in the failing batch and the delete behind it.
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 2
+shell {rm ${tmpdir}/wfail}
+vinyl v1 -expect HOGAN.hogan.c_write_recover == 2
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.c_persist == 4
+vinyl v1 -expect HOGAN.hogan.c_delete == 1
+
+# Third outage, until the stop.
+shell {touch ${tmpdir}/wfail}
+client c9 {
+	txreq -url "/q"
+	rxresp
+	expect resp.http.X-Obj == "/q"
+	expect resp.bodylen == 10240
+} -run
+vinyl v1 -expect HOGAN.hogan.g_write_failing == 1
+vinyl v1 -vsc HOGAN.hogan.c_*
+vinyl v1 -stop
+shell {rm ${tmpdir}/wfail}
+vinyl v1 -start
+
+shell {
+	for i in $(seq 100); do
+		got=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.c_restored |
+		    awk '{print $2}')
+		test "$got" = 3 && exit 0
+		sleep 0.1
+	done
+	echo "restored $got"
+	exit 1
+}
+vinyl v1 -expect HOGAN.hogan.c_restore_skip == 0
+
+client c10 {
+	txreq -url "/a"
+	rxresp
+	expect resp.http.X-Obj == "/a"
+	expect resp.bodylen == 307200
+	txreq -url "/b"
+	rxresp
+	expect resp.http.X-Obj == "/b"
+	expect resp.bodylen == 307200
+	txreq -url "/c"
+	rxresp
+	expect resp.http.X-Obj == "/c"
+	expect resp.bodylen == 307200
+	txreq -url "/p"
+	rxresp
+	expect resp.http.X-Obj == "/p"
+	expect resp.bodylen == 10240
+	txreq -url "/q"
+	rxresp
+	expect resp.http.X-Obj == "/q"
+	expect resp.bodylen == 10240
+} -run
+
+# Only /p and /q were fetched again.
+vinyl v1 -expect MAIN.backend_req == 2
+vinyl v1 -expect HOGAN.hogan.c_attr_reload == 3
+vinyl v1 -expect HOGAN.hogan.c_reload_fail == 0
+vinyl v1 -expect HOGAN.hogan.c_write_fail == 0

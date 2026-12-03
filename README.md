@@ -22,6 +22,8 @@ vinyld -E /path/to/libhogan.so -s hogan=hogan,/var/lib/hogan,2G[,key=value...]
 | `evict_attrs=0\|1` | 0 | Drop whole objects (headers, ESI data and body), not only bodies. See [Whole-object eviction](#whole-object-eviction). |
 | `stub_reads=record\|disk` | record | Measurement only, not for production; needs `evict_attrs=1`. See [Measuring a build without the stub's copies](#measuring-a-build-without-the-stubs-copies). |
 | `test_read_fail=<n>` | off | Test builds (`HOGAN_DEBUG=1`) only: the *n*th RocksDB read of a reload, counted from 1, fails as if RocksDB had returned an error. |
+| `test_write_fail=<path>` | off | Test builds only: while the file exists, every batch write fails as if RocksDB had returned an error. |
+| `test_nofile=<n>` | off | Test builds only: set the open file limit to *n* (at least 64) instead of raising it. |
 
 The memtable default scales with the RAM size: 2G gets 256M, 256M gets 32M, and anything up to 128M gets 16M. An explicit `memtable=` wins.
 
@@ -85,7 +87,7 @@ For a comparison at equal RAM, raise `blockcache=` by the RAM the stubs' copies 
 
 ### Body reloads over the RAM size
 
-A body read back from disk for a delivery is allocated even when dropping other bodies cannot make room for it, because Vinyl has already sent the response headers and a failure would truncate the response. That happens when every body is still waiting to be saved or being delivered, or when other allocations keep taking the room that was freed. Such a reload goes over the RAM size by its body size and counts in `c_overcommit`. `g_overcommit_bytes` shows how far RAM is currently over the RAM size. While it is above 0, every allocation drops enough bodies to cover the overshoot as well as itself, and frees reduce it too. The overshoot is about the bodies being delivered at the time. Ordinary fetch allocations still fail when RAM is full, and Vinyl then LRU-nukes whole objects. After a failed batch write hogan can no longer drop bodies, so reloads no longer go over the RAM size either; they fail as fetches do, and the response is truncated.
+A body read back from disk for a delivery is allocated even when dropping other bodies cannot make room for it, because Vinyl has already sent the response headers and a failure would truncate the response. That happens when every body is still waiting to be saved or being delivered, or when other allocations keep taking the room that was freed. Such a reload goes over the RAM size by its body size and counts in `c_overcommit`. `g_overcommit_bytes` shows how far RAM is currently over the RAM size. While it is above 0, every allocation drops enough bodies to cover the overshoot as well as itself, and frees reduce it too. The overshoot is about the bodies being delivered at the time. Ordinary fetch allocations still fail when RAM is full, and Vinyl then LRU-nukes whole objects.
 
 With `evict_attrs=1` a delivery reads the whole object back, and the same rule applies to its headers and body. Attribute reads without the body always go over the RAM size, and the writer thread wins the overshoot back as described above, also when no fetch follows.
 
@@ -111,7 +113,7 @@ A database written in another format is cleared at the first start: the first re
 
 Everything is built and tested inside Docker:
 
-- `scripts/docker-test.sh` builds Vinyl and hogan and runs the VTCs in `tests/`. `HOGAN_EVICT_ATTRS=1` runs the VTCs that do not set `evict_attrs` themselves with whole-object eviction; the `hogan_full_evict_*` VTCs always use it. `HOGAN_STUB_READS=disk` (with `HOGAN_EVICT_ATTRS=1`) runs every VTC with `stub_reads=disk`. With `HOGAN_DEBUG=0` the VTCs that need `test_read_fail` are skipped, and the script says so.
+- `scripts/docker-test.sh` builds Vinyl and hogan and runs the VTCs in `tests/`. `HOGAN_EVICT_ATTRS=1` runs the VTCs that do not set `evict_attrs` themselves with whole-object eviction; the `hogan_full_evict_*` VTCs always use it. `HOGAN_STUB_READS=disk` (with `HOGAN_EVICT_ATTRS=1`) runs every VTC with `stub_reads=disk`. With `HOGAN_DEBUG=0` the VTCs that use a `test_*` option are skipped, and the script says so.
 - `scripts/docker-mixed-load.sh` runs a mixed read, insert and purge load outside vtest and prints counters every second.
 
 ## Writes and durability
@@ -130,9 +132,23 @@ What survives a crash:
 
 Bans are written to RocksDB at once and are not part of this window.
 
+### When a batch write fails
+
+The writer writes the same batch again, with a pause that doubles from 1 ms to a second, until RocksDB takes it, and only then takes the next batch. Its objects stay in RAM meanwhile, because their only copy is there, and so does every save queued behind it. Objects saved in earlier batches are still dropped as usual. `stderr` gets one line when a batch fails and one when it is written. A save that finds the queue full while writes fail is not made, rather than holding its fetch for the whole outage; the object stays in RAM unsaved until Vinyl's LRU nukes it (`c_persist_fail`). Deletes and metadata updates keep queuing behind the failed batch, with no limit: 64 bytes per delete, and about 100 per metadata update.
+
+RocksDB latches some errors: after a failed WAL creation, for one, every write returns the same error until the database is reopened. Hogan does not reopen it while running, so such an outage lasts until the child restarts. At stop the writer gives each batch one more try, then gives it up, and logs how many records were lost. Saves acknowledged before the outage are on disk and come back after the restart; deletes queued during it do not reach disk, so objects purged or nuked during the outage come back too.
+
+An outage is not a working RAM-only mode. New objects stay in RAM, which fills, and Vinyl's LRU then nukes the oldest objects, which are stubs and free nothing (`c_stub_slim`). In a test with 4M of RAM, one outage nuked every stub and left 127 objects of 3,081, and some misses got a 503.
+
+### Open files
+
+Without a bound RocksDB keeps every table and blob file it has opened open, and BlobDB writes one blob file per memtable flush, so a cache keeps about its body bytes divided by `memtable=` of them: 801 blob files and 256 SSTs at 3M objects and 128m. When the process runs out of descriptors, the next file RocksDB opens fails, and if that is a new WAL, RocksDB takes no more writes (above).
+
+At startup hogan raises the soft open file limit to the hard one and sets RocksDB's `max_open_files` to half of it, less 64 for the files RocksDB keeps open outside its table cache (WAL, MANIFEST, LOG, files being flushed or compacted). Open blob files count against the same bound. The other half is left for Vinyl's sockets. Past the bound, RocksDB closes the least recently used files and reopens them when it reads them again. `stderr` gets one line with the limit, the bound and the table and blob files present, and a warning if the limit cannot be raised, if it leaves RocksDB fewer than 1024 files, or if there are already more files than the bound.
+
 ## Counters
 
-The `HOGAN.<name>.*` counters are described in `src/VSC_hogan.vsc`. The write-behind ones are `g_queue_items`, `g_queue_bytes`, `c_queue_wait` (saves that waited for room), `c_cancel`, `c_copy_wait` (frees that waited while the writer copied the body), `c_batch`, and for linger `c_batch_full`, `c_linger_timeout` and `c_linger_cut`, which say how each lingering batch ended. `c_overcommit` counts body reloads that went over the RAM size, and `g_overcommit_bytes` is how far over it RAM is now. `c_persist_fail` counts failed RocksDB writes and saves dropped because their save record could not be allocated.
+The `HOGAN.<name>.*` counters are described in `src/VSC_hogan.vsc`. The write-behind ones are `g_queue_items`, `g_queue_bytes`, `c_queue_wait` (saves that waited for room), `c_cancel`, `c_copy_wait` (frees that waited while the writer copied the body), `c_batch`, and for linger `c_batch_full`, `c_linger_timeout` and `c_linger_cut`, which say how each lingering batch ended. `c_overcommit` counts body reloads that went over the RAM size, and `g_overcommit_bytes` is how far over it RAM is now. `c_persist_fail` counts saves, metadata updates and deletes that were never written: saves whose record could not be allocated or that found the queue full while writes failed, and batches given up at stop. `c_write_fail` counts failed batch writes, every try; `c_write_recover` counts batches written after failing; `g_write_failing` is 1 while the writer is trying a failed batch again.
 
 `c_fail` counts every allocation hogan refused. Two counters split it by cause: `c_fail_tries` when the eviction passes together freed less than the allocation needed and the retries ran out, and `c_fail_nofree` when an eviction pass freed nothing. What is left of `c_fail` is malloc failures.
 

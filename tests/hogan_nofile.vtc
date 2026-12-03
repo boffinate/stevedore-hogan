@@ -1,0 +1,75 @@
+vtest "hogan: RocksDB keeps no more files open than the open file limit allows"
+
+# test_nofile=256 sets the child's open file limit to 256, so RocksDB's
+# table cache, which holds the open blob files too, keeps at most 64 files
+# open. With memtable=256k each flush writes a blob file of about 256 KiB,
+# so 4000 objects of 32 KiB leave a few hundred table and blob files, and
+# reading every object back opens all of them. Without the bound RocksDB
+# keeps every file it opens until it runs out of descriptors: reads fail,
+# and so does the next write that needs a new WAL.
+
+shell {exec 2>/dev/null; yes 01234567 | tr -d '\n' | head -c 32768 > ${tmpdir}/body.bin}
+
+shell {
+	python3 -I ${testdir}/hogan_backend.py ${tmpdir}/origin.port \
+	    ${tmpdir}/body.bin </dev/null >/dev/null 2>&1 &
+	echo $! > ${tmpdir}/origin.pid
+	for i in $(seq 50); do
+		test -f ${tmpdir}/origin.port && break
+		sleep 0.1
+	done
+	cat > ${tmpdir}/fill.vcl <<-EOV
+	vcl 4.1;
+	backend origin {
+		.host = "127.0.0.1";
+		.port = "$(cat ${tmpdir}/origin.port)";
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+	EOV
+}
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,4M,evict_attrs=1,memtable=256k,test_nofile=256" \
+	-vcl {
+	backend none none;
+} -start
+vinyl v1 -cliok "vcl.load fill ${tmpdir}/fill.vcl"
+vinyl v1 -cliok "vcl.use fill"
+vinyl v1 -cliok "param.set vsl_mask none"
+
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_churn.py ${v1_addr} ${v1_port} \
+	    ${tmpdir}/body.bin ${tmpdir}/urls.json fill 8 4000
+}
+vinyl v1 -expect HOGAN.hogan.c_persist == 4000
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_churn.py ${v1_addr} ${v1_port} \
+	    ${tmpdir}/body.bin ${tmpdir}/urls.json check
+}
+
+# More table and blob files than the limit allows open descriptors, and the
+# child still below it.
+shell -exit 0 {
+	files=$(ls ${tmpdir}/hogan.db | grep -cE '[.](sst|blob)$')
+	fds=0
+	for p in $(pgrep -P ${v1_pid}); do
+		n=$(ls /proc/$p/fd | wc -l)
+		test $n -gt $fds && fds=$n
+	done
+	echo "$files table and blob files, $fds descriptors"
+	test $files -gt 256 && test $fds -lt 256
+}
+
+vinyl v1 -expect HOGAN.hogan.c_attr_reload >= 3000
+vinyl v1 -expect HOGAN.hogan.c_reload_fail == 0
+vinyl v1 -expect HOGAN.hogan.c_placeholder == 0
+vinyl v1 -expect HOGAN.hogan.c_write_fail == 0
+vinyl v1 -expect HOGAN.hogan.c_persist_fail == 0
+vinyl v1 -expect HOGAN.hogan.c_fail == 0
+
+shell {kill $(cat ${tmpdir}/origin.pid)}
