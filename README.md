@@ -134,7 +134,9 @@ Bans are written to RocksDB at once and are not part of this window.
 
 The `HOGAN.<name>.*` counters are described in `src/VSC_hogan.vsc`. The write-behind ones are `g_queue_items`, `g_queue_bytes`, `c_queue_wait` (saves that waited for room), `c_cancel`, `c_copy_wait` (frees that waited while the writer copied the body), `c_batch`, and for linger `c_batch_full`, `c_linger_timeout` and `c_linger_cut`, which say how each lingering batch ended. `c_overcommit` counts body reloads that went over the RAM size, and `g_overcommit_bytes` is how far over it RAM is now. `c_persist_fail` counts failed RocksDB writes and saves dropped because their save record could not be allocated.
 
-`c_fail` counts every allocation hogan refused. Two counters split it by cause: `c_fail_tries` when every eviction pass freed something but other allocations kept taking the room until the retries ran out, and `c_fail_nofree` when an eviction pass freed nothing. What is left of `c_fail` is malloc failures.
+`c_fail` counts every allocation hogan refused. Two counters split it by cause: `c_fail_tries` when the eviction passes together freed less than the allocation needed and the retries ran out, and `c_fail_nofree` when an eviction pass freed nothing. What is left of `c_fail` is malloc failures.
+
+A fetch whose own evictions freed at least its size takes that room even if other allocations used it first, going over the RAM size by up to its own size (`c_fetch_over`). Without that, at a small RAM size, where every fetch has to evict, concurrent fetches take each other's room until one runs out of retries, and Vinyl then nukes a whole object that only needed to leave RAM. Later allocations drop the overshoot again.
 
 `c_persist_bytes`, `c_reload_bytes` and `g_queue_bytes` count body bytes only, without the attribute block in front of the body.
 

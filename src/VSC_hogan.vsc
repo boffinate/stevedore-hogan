@@ -25,8 +25,18 @@
 	:level:	info
 	:oneliner:	Allocator failures after every retry
 
-	Every eviction pass freed something, but other allocations took the
-	room before this one could, until the retries ran out.
+	Every eviction pass freed something, but together less than this
+	allocation needed, and other allocations took the room before this
+	one could, until the retries ran out.
+
+.. vinyl_vsc:: c_fetch_over
+	:type:	counter
+	:level:	info
+	:oneliner:	Fetch allocations that took room their evictions freed
+
+	Other allocations used the room this fetch's own evictions had
+	freed, so it took that room anyway and went over the RAM size by up
+	to its own size. Later allocations drop the overshoot again.
 
 .. vinyl_vsc:: c_fail_nofree
 	:type:	counter

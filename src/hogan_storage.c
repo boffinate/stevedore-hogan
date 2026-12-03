@@ -535,7 +535,14 @@ hogan_space_locked(struct hogan_sc *sc)
 }
 
 enum hogan_alloc_mode {
-	/* Fetches: fail when dropping objects cannot make room. */
+	/* Fetches: fail when dropping objects cannot make room. A fetch whose
+	 * own evictions have freed at least its size takes that room even if
+	 * other allocations used it first (c_fetch_over). Otherwise, with
+	 * every fetch evicting at a small RAM size, concurrent fetches keep
+	 * taking each other's room until one runs out of retries, and Vinyl
+	 * then nukes a whole object that only needed to leave RAM. The
+	 * overshoot is at most one allocation per concurrent fetch, and later
+	 * allocations drop it again. */
 	HA_FETCH,
 	/* Reloads for a delivery: go over mem_max rather than fail. Vinyl
 	 * has already sent the headers, so failing truncates the response,
@@ -563,7 +570,7 @@ hogan_alloc_ram(struct hogan_sc *sc, size_t size, enum hogan_alloc_mode mode,
 {
 	struct hogan_st *hs;
 	unsigned attempt;
-	size_t want;
+	size_t want, freed = 0, f;
 	int ok = 0, last = 0, nofree = 0, wentover = 0;
 	void *p;
 
@@ -579,6 +586,10 @@ hogan_alloc_ram(struct hogan_sc *sc, size_t size, enum hogan_alloc_mode mode,
 		    !__atomic_load_n(&sc->write_failed, __ATOMIC_ACQUIRE))) {
 			ok = 1;
 			wentover = 1;
+		} else if (mode == HA_FETCH && freed >= size) {
+			ok = 1;
+			wentover = 1;
+			sc->stats->c_fetch_over++;
 		} else if (last) {
 			sc->stats->c_fail++;
 			if (nofree)
@@ -606,9 +617,11 @@ hogan_alloc_ram(struct hogan_sc *sc, size_t size, enum hogan_alloc_mode mode,
 		 * few times before giving up. */
 		if (attempt >= 4) {
 			last = 1;
-		} else if (hogan_evict(sc, want) == 0) {
+		} else if ((f = hogan_evict(sc, want)) == 0) {
 			last = 1;
 			nofree = 1;
+		} else {
+			freed += f;
 		}
 	}
 
