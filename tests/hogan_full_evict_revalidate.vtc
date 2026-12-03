@@ -1,0 +1,129 @@
+vtest "hogan evict_attrs=1: a fetch finds room behind objects held by conditional fetches"
+
+# 80 stale stubs are revalidated at once. Each conditional fetch reads its
+# stale object's headers back (an attribute reload, which puts the object
+# at the head of the eviction list) and holds the object until the origin
+# answers, here after 5 s. While they wait, a fetch of 600 KiB needs room.
+# The first 64 objects an eviction pass looks at are all held, so that
+# pass frees nothing; the idle object behind them must still be found,
+# rather than the allocation failing (c_fail_nofree) and Vinyl nuking a
+# stub, which frees no RAM and throws a stale copy away.
+
+shell {exec 2>/dev/null; yes 01234567 | tr -d '\n' | head -c 8192 > ${tmpdir}/body.bin}
+
+server s2 -repeat 3 {
+	rxreq
+	txresp -bodylen 614400
+} -start
+
+shell {
+	python3 -I ${testdir}/hogan_backend.py ${tmpdir}/origin.port \
+	    ${tmpdir}/body.bin revalidate=5 </dev/null >/dev/null 2>&1 &
+	echo $! > ${tmpdir}/origin.pid
+	for i in $(seq 50); do
+		test -f ${tmpdir}/origin.port && break
+		sleep 0.1
+	done
+	cat > ${tmpdir}/reval.vcl <<-EOV
+	vcl 4.1;
+	backend origin {
+		.host = "127.0.0.1";
+		.port = "$(cat ${tmpdir}/origin.port)";
+	}
+	backend s2 {
+		.host = "${s2_addr}";
+		.port = "${s2_port}";
+	}
+	sub vcl_recv {
+		if (req.url ~ "^/(push|big)") {
+			set req.backend_hint = s2;
+		} else {
+			set req.backend_hint = origin;
+		}
+	}
+	sub vcl_backend_response {
+		if (bereq.url ~ "^/(push|big)") {
+			set beresp.ttl = 1h;
+		} else {
+			set beresp.ttl = 1s;
+			set beresp.grace = 0s;
+			set beresp.keep = 1h;
+		}
+	}
+	EOV
+}
+
+# Room for 80 client sessions and their 80 fetches at once.
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M,evict_attrs=1" \
+	-arg "-p thread_pools=1 -p thread_pool_min=250 -p thread_pool_max=500" \
+	-vcl {
+	backend none none;
+} -start
+vinyl v1 -cliok "vcl.load reval ${tmpdir}/reval.vcl"
+vinyl v1 -cliok "vcl.use reval"
+
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_churn.py ${v1_addr} ${v1_port} \
+	    ${tmpdir}/body.bin ${tmpdir}/urls.json fill 4 80
+}
+vinyl v1 -expect HOGAN.hogan.c_persist == 80
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+client cp1 {
+	txreq -url "/push1"
+	rxresp
+	expect resp.bodylen == 614400
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 81
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+client cp2 {
+	txreq -url "/push2"
+	rxresp
+	expect resp.bodylen == 614400
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 82
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+# Every object but /push2 is a stub.
+vinyl v1 -expect HOGAN.hogan.g_stub == 81
+
+delay 1.5
+
+shell {
+	python3 -I ${testdir}/hogan_churn.py ${v1_addr} ${v1_port} \
+	    ${tmpdir}/body.bin ${tmpdir}/urls.json revalidate \
+	    >${tmpdir}/reval.out 2>&1 </dev/null &
+}
+
+# All 80 conditional fetches have read their stale object's headers and
+# are waiting for the origin. They fit in the free RAM, so nothing has
+# been evicted or reclaimed since /push2.
+vinyl v1 -expect HOGAN.hogan.c_attr_reload == 80
+vinyl v1 -expect HOGAN.hogan.c_overcommit == 0
+vinyl v1 -expect HOGAN.hogan.c_attr_evict == 81
+
+client cb {
+	txreq -url "/big"
+	rxresp
+	expect resp.bodylen == 614400
+} -run
+
+vinyl v1 -expect HOGAN.hogan.c_fail_nofree == 0
+vinyl v1 -expect HOGAN.hogan.c_fail == 0
+
+shell -exit 0 -expect " 0 errors" {
+	for i in $(seq 300); do
+		grep -q errors ${tmpdir}/reval.out && break
+		sleep 0.1
+	done
+	cat ${tmpdir}/reval.out
+}
+
+vinyl v1 -expect MAIN.fetch_304 == 80
+vinyl v1 -expect MAIN.n_lru_nuked == 0
+vinyl v1 -expect HOGAN.hogan.c_stub_slim == 0
+vinyl v1 -expect HOGAN.hogan.c_fail == 0
+vinyl v1 -expect HOGAN.hogan.c_reload_fail == 0
+
+shell {kill $(cat ${tmpdir}/origin.pid)}

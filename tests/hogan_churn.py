@@ -5,6 +5,7 @@
 Usage: hogan_churn.py HOST PORT BODYFILE STATEFILE churn THREADS SECONDS
        hogan_churn.py HOST PORT BODYFILE STATEFILE fill THREADS COUNT
        hogan_churn.py HOST PORT BODYFILE STATEFILE check
+       hogan_churn.py HOST PORT BODYFILE STATEFILE revalidate
 
 churn: for SECONDS, THREADS threads each insert new objects in turn as
 /p<t>-<n> (purged with PURGE right after the GET returns, so most purges
@@ -17,6 +18,10 @@ fill: THREADS threads insert COUNT new objects between them, as
 
 check: every purged and banned URL must be a miss and every kept URL a hit,
 each with BODYFILE's bytes.
+
+revalidate: every kept URL at once, one thread each. The objects are
+expected to be stale, so each request is a miss that revalidates them;
+each must be a 200 with BODYFILE's bytes.
 
 A hit carries two transaction ids in X-Vinyl, a miss one. Prints a summary
 and exits 1 on any error, so a VTC `shell` step fails.
@@ -147,6 +152,22 @@ def main():
         print("check: %d misses expected, %d hits expected; %d errors" % (
             len(urls["purged"]) + len(urls["banned"]), len(urls["kept"]),
             len(errors)))
+    elif mode == "revalidate":
+        with open(statefile) as f:
+            urls = json.load(f)
+
+        def revalidator(url):
+            request([None], "GET", url, want_hit=False)
+
+        threads = [threading.Thread(target=revalidator, args=(url,))
+                   for url in urls["kept"]]
+        t0 = time.time()
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        print("revalidate %.1fs: %d objects; %d errors" % (
+            time.time() - t0, len(urls["kept"]), len(errors)))
     else:
         sys.exit("unknown mode " + mode)
 

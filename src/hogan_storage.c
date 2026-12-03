@@ -117,6 +117,7 @@
 
 #define HOGAN_STRIPES		256
 #define HOGAN_EVICT_SCAN	64
+#define HOGAN_EVICT_EMPTY	16
 #define HOGAN_BATCH		256
 
 /* Every record carries the format version. A database written in another
@@ -533,7 +534,7 @@ hogan_priv(const struct objcore *oc)
  * RAM allocator
  */
 
-static size_t hogan_evict(struct hogan_sc *sc, size_t want);
+static size_t hogan_evict(struct hogan_sc *sc, size_t want, int *more);
 
 /* Call with sc->mtx held. Set rather than adjusted: a forced reload takes
  * mem_alloc past mem_max, and these gauges are unsigned. */
@@ -584,9 +585,9 @@ hogan_alloc_ram(struct hogan_sc *sc, size_t size, enum hogan_alloc_mode mode,
     int *over)
 {
 	struct hogan_st *hs;
-	unsigned attempt;
+	unsigned attempt, tries = 0, empty = 0;
 	size_t want, freed = 0, f;
-	int ok = 0, last = 0, nofree = 0, wentover = 0;
+	int ok = 0, last = 0, nofree = 0, wentover = 0, more;
 	void *p;
 
 	assert(size <= UINT_MAX);
@@ -628,14 +629,26 @@ hogan_alloc_ram(struct hogan_sc *sc, size_t size, enum hogan_alloc_mode mode,
 			return (NULL);
 		/* Dropping bodies only helps once the evictions land; a
 		 * concurrent allocator can take the space first, so retry a
-		 * few times before giving up. */
-		if (attempt >= 4) {
+		 * few times before giving up.
+		 *
+		 * A pass that freed nothing moved what it looked at to the
+		 * tail, so the next one looks further. Objects held by their
+		 * readers gather at the head: an attribute reload lists its
+		 * object there, and a conditional fetch holds the stale
+		 * object it reloaded until the origin answers. One pass can
+		 * meet only those while idle objects wait behind them, and
+		 * failing then makes Vinyl nuke an object, most likely a
+		 * stub, which frees nothing and loses a stale copy. So up to
+		 * HOGAN_EVICT_EMPTY such passes, 1024 entries, are made
+		 * before giving up. */
+		if (tries >= 4) {
 			last = 1;
-		} else if ((f = hogan_evict(sc, want)) == 0) {
+		} else if ((f = hogan_evict(sc, want, &more)) > 0) {
+			freed += f;
+			tries++;
+		} else if (!more || ++empty >= HOGAN_EVICT_EMPTY) {
 			last = 1;
 			nofree = 1;
-		} else {
-			freed += f;
 		}
 	}
 
@@ -763,12 +776,24 @@ hogan_free_space(const struct stevedore *stv)
  * contended objhead is usually one whose objects are in use.
  */
 
+static void
+hogan_evict_keep(struct hogan_sc *sc, struct hogan_res *res,
+    struct hogan_res **kept)
+{
+
+	VTAILQ_INSERT_TAIL(&sc->res_list, res, list);
+	if (*kept == NULL)
+		*kept = res;
+}
+
+/* *more is set when the pass stopped at HOGAN_EVICT_SCAN entries with
+ * entries left that it had not looked at. */
 static size_t
-hogan_evict(struct hogan_sc *sc, size_t want)
+hogan_evict(struct hogan_sc *sc, size_t want, int *more)
 {
 	struct storagehead victims;
 	struct storage *st, *stn;
-	struct hogan_res *res, *dead[HOGAN_EVICT_SCAN];
+	struct hogan_res *res, *kept = NULL, *dead[HOGAN_EVICT_SCAN];
 	struct hogan_obj *ho;
 	struct objcore *oc;
 	struct objhead *oh;
@@ -777,7 +802,7 @@ hogan_evict(struct hogan_sc *sc, size_t want)
 	unsigned scanned = 0, n = 0, nbody = 0, nattr = 0, i;
 	size_t freed = 0, bytes = 0;
 	uint64_t written;
-	int body;
+	int body, seen = 0;
 
 	written = __atomic_load_n(&sc->written_seq, __ATOMIC_ACQUIRE);
 
@@ -785,11 +810,13 @@ hogan_evict(struct hogan_sc *sc, size_t want)
 	PTOK(pthread_mutex_lock(&sc->res_mtx));
 	while (freed < want && scanned++ < HOGAN_EVICT_SCAN) {
 		res = VTAILQ_FIRST(&sc->res_list);
-		if (res == NULL)
+		if (res == NULL || res == kept) {
+			seen = 1;
 			break;
+		}
 		VTAILQ_REMOVE(&sc->res_list, res, list);
 		if (res->save_seq > written) {
-			VTAILQ_INSERT_TAIL(&sc->res_list, res, list);
+			hogan_evict_keep(sc, res, &kept);
 			continue;
 		}
 		oc = res->oc;
@@ -798,14 +825,14 @@ hogan_evict(struct hogan_sc *sc, size_t want)
 		assert(ho->res == res);
 		oh = oc->objhead;
 		if (oh == NULL || Lck_Trylock(&oh->mtx)) {
-			VTAILQ_INSERT_TAIL(&sc->res_list, res, list);
+			hogan_evict_keep(sc, res, &kept);
 			continue;
 		}
 		if (oc->refcnt != 1 || oc->boc != NULL ||
 		    !(oc->exp_flags & OC_EF_REFD) ||
 		    (oc->flags & (OC_F_BUSY | OC_F_PRIVATE))) {
 			Lck_Unlock(&oh->mtx);
-			VTAILQ_INSERT_TAIL(&sc->res_list, res, list);
+			hogan_evict_keep(sc, res, &kept);
 			continue;
 		}
 		stripe = NULL;
@@ -813,13 +840,13 @@ hogan_evict(struct hogan_sc *sc, size_t want)
 			stripe = &sc->stripes[ho->id % HOGAN_STRIPES];
 			if (pthread_mutex_trylock(stripe)) {
 				Lck_Unlock(&oh->mtx);
-				VTAILQ_INSERT_TAIL(&sc->res_list, res, list);
+				hogan_evict_keep(sc, res, &kept);
 				continue;
 			}
 			if (hogan_flags(ho) & HO_F_EXPIRING) {
 				PTOK(pthread_mutex_unlock(stripe));
 				Lck_Unlock(&oh->mtx);
-				VTAILQ_INSERT_TAIL(&sc->res_list, res, list);
+				hogan_evict_keep(sc, res, &kept);
 				continue;
 			}
 		}
@@ -860,6 +887,8 @@ hogan_evict(struct hogan_sc *sc, size_t want)
 		dead[n++] = res;
 	}
 	PTOK(pthread_mutex_unlock(&sc->res_mtx));
+	if (more != NULL)
+		*more = (freed < want && !seen);
 
 	VTAILQ_FOREACH_SAFE(st, &victims, list, stn) {
 		VTAILQ_REMOVE(&victims, st, list);
@@ -1285,7 +1314,7 @@ hogan_reclaim(struct hogan_sc *sc)
 	if (over == 0)
 		return;
 	HSTAT_ADD(sc, c_reclaim, 1);
-	(void)hogan_evict(sc, over);
+	(void)hogan_evict(sc, over, NULL);
 }
 
 /* Called by an attribute reload that went over mem_max. q_mtx is a leaf,

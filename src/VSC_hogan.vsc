@@ -43,9 +43,9 @@
 	:level:	info
 	:oneliner:	Allocator failures after an eviction pass freed nothing
 
-	An eviction pass dropped nothing: nothing was in RAM and saved, or the
-	ones it looked at were in use, not yet on disk or on a locked
-	objhead.
+	Eviction passes dropped nothing: nothing was in RAM and saved, or
+	every object they looked at, the whole list or 1024 entries, was in
+	use, not yet on disk or on a locked objhead.
 
 .. vinyl_vsc:: g_bytes
 	:type:	gauge
