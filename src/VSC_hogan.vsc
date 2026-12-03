@@ -237,6 +237,42 @@
 	A stub's record could not be read, so it was rebuilt as an empty 503
 	response and expired. Also counted in c_reload_fail.
 
+.. vinyl_vsc:: c_stub_read
+	:type:	counter
+	:level:	info
+	:oneliner:	Fixed records read for a stub's Vary, length or flags
+
+	Measurement only, with stub_reads=disk: the reads a build without the
+	stub's copies would need. The stub still answers.
+
+.. vinyl_vsc:: c_stub_read_ns
+	:type:	counter
+	:level:	info
+	:oneliner:	Nanoseconds spent in c_stub_read reads
+
+	Monotonic clock, around the Get. Divide by c_stub_read for the mean.
+
+.. vinyl_vsc:: c_stub_read_vary
+	:type:	counter
+	:level:	info
+	:oneliner:	Fixed records read for a stub's Vary
+
+	Part of c_stub_read. At Vinyl 8b4fcbe36 only the lookup reads Vary,
+	under the objhead lock, so these are the reads a lookup waits for.
+
+.. vinyl_vsc:: c_stub_read_vary_ns
+	:type:	counter
+	:level:	info
+	:oneliner:	Nanoseconds spent in c_stub_read_vary reads
+
+.. vinyl_vsc:: c_stub_read_fail
+	:type:	counter
+	:level:	info
+	:oneliner:	c_stub_read reads that failed or found no usable record
+
+	The stub answered anyway; a build without it would need a
+	placeholder.
+
 .. vinyl_vsc:: c_reload
 	:type:	counter
 	:level:	info

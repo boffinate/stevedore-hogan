@@ -59,7 +59,7 @@ server s3 -repeat 4 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M,evict_attrs=1" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M,evict_attrs=1,stub_reads=${stub_reads}" \
 	-arg "-pshortlived=0" \
 	-arg "-pban_lurker_age=0" \
 	-arg "-pban_lurker_sleep=0.01" \

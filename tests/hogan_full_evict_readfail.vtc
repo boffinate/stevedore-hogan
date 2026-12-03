@@ -27,7 +27,7 @@ server s2 -repeat 2 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan1.db,1M,evict_attrs=1,test_read_fail=1" \
+	-arg "-shogan=hogan,${tmpdir}/hogan1.db,1M,evict_attrs=1,stub_reads=${stub_reads},test_read_fail=1" \
 	-vcl+backend {
 	sub vcl_recv {
 		if (req.url ~ "^/push") {
@@ -114,7 +114,7 @@ server s2 -repeat 2 {
 
 vinyl v2 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan2.db,1M,evict_attrs=1,test_read_fail=1" \
+	-arg "-shogan=hogan,${tmpdir}/hogan2.db,1M,evict_attrs=1,stub_reads=${stub_reads},test_read_fail=1" \
 	-arg "-pban_lurker_age=0" \
 	-arg "-pban_lurker_sleep=0.01" \
 	-vcl+backend {

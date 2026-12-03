@@ -3,6 +3,7 @@
 """Insert-and-purge churn against vinyld for the hogan write-behind VTCs.
 
 Usage: hogan_churn.py HOST PORT BODYFILE STATEFILE churn THREADS SECONDS
+       hogan_churn.py HOST PORT BODYFILE STATEFILE fill THREADS COUNT
        hogan_churn.py HOST PORT BODYFILE STATEFILE check
 
 churn: for SECONDS, THREADS threads each insert new objects in turn as
@@ -10,6 +11,9 @@ churn: for SECONDS, THREADS threads each insert new objects in turn as
 reach the object while its save is still queued), /k<t>-<n> (kept) and
 /b<t>-<n> (left for the VTC to ban). Every GET must be a 200 with exactly
 BODYFILE's bytes and a miss. The URLs are written to STATEFILE.
+
+fill: THREADS threads insert COUNT new objects between them, as
+/f<t>-<n>, all kept.
 
 check: every purged and banned URL must be a miss and every kept URL a hit,
 each with BODYFILE's bytes.
@@ -109,6 +113,29 @@ def main():
         print("churn %.1fs: %d purged, %d kept, %d to ban; %d errors" % (
             time.time() - t0, len(urls["purged"]), len(urls["kept"]),
             len(urls["banned"]), len(errors)))
+    elif mode == "fill":
+        nthreads, count = int(sys.argv[6]), int(sys.argv[7])
+        urls = {"purged": [], "kept": [], "banned": []}
+
+        def filler(t):
+            box = [None]
+            for n in range(t, count, nthreads):
+                url = "/f%d-%d" % (t, n)
+                request(box, "GET", url, want_hit=False)
+                with lock:
+                    urls["kept"].append(url)
+
+        threads = [threading.Thread(target=filler, args=(t,))
+                   for t in range(nthreads)]
+        t0 = time.time()
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        with open(statefile, "w") as f:
+            json.dump(urls, f)
+        print("fill %.1fs: %d objects; %d errors" % (
+            time.time() - t0, len(urls["kept"]), len(errors)))
     elif mode == "check":
         with open(statefile) as f:
             urls = json.load(f)

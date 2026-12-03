@@ -3,8 +3,9 @@ vtest "hogan evict_attrs=1: a panic on a stub prints the stub, and the object su
 # /a is pushed out whole. Its vcl_hit panics before anything has read its
 # headers, so the object is still a stub: the panic shows hogan's line
 # with state=stub, the VXID and length from the stub, and SML's
-# "Simple = (nil)". After a restart of the child the loader restores /a,
-# and it is a hit with no backend request.
+# "Simple = (nil)". After a restart of the child the loader restores all
+# three objects as stubs, with nothing charged to the RAM size, and /a is
+# a hit with no backend request.
 
 server s1 {
 	rxreq
@@ -20,7 +21,7 @@ server s2 -repeat 2 {
 vinyl v1 -jail "-jnone" \
 	-arg "-p feature=+no_coredump" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M,evict_attrs=1" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M,evict_attrs=1,stub_reads=${stub_reads}" \
 	-vcl+backend {
 	import vtc;
 
@@ -77,6 +78,8 @@ vinyl v1 -cliok "panic.clear"
 # vtest turns auto_restart off. The loader brings /a back.
 vinyl v1 -cliok "start"
 vinyl v1 -expect HOGAN.hogan.c_restored == 3
+vinyl v1 -expect HOGAN.hogan.g_stub == 3
+vinyl v1 -expect HOGAN.hogan.g_bytes == 0
 
 client c2 {
 	txreq -url "/a" -hdr "X-Variant: x"
@@ -87,5 +90,7 @@ client c2 {
 } -run
 
 vinyl v1 -expect MAIN.backend_req == 0
+vinyl v1 -expect HOGAN.hogan.g_stub == 2
+vinyl v1 -expect HOGAN.hogan.c_attr_reload == 1
 vinyl v1 -expect HOGAN.hogan.c_reload_fail == 0
 vinyl v1 -expectexit 0x40

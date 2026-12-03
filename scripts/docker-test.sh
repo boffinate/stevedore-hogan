@@ -18,6 +18,9 @@
 #   HOGAN_EVICT_ATTRS   evict_attrs= value the VTCs pass to hogan through
 #                       ${evict_attrs} (default: 0). Tests written for one
 #                       setting set it themselves.
+#   HOGAN_STUB_READS    stub_reads= value every VTC passes to hogan through
+#                       ${stub_reads}: record (default) or disk. disk needs
+#                       HOGAN_EVICT_ATTRS=1, as hogan does.
 #   HOGAN_REBUILD_VINYL set to 1 to discard the cached Vinyl build
 #   HOGAN_IMAGE         image tag (default: hogan-build:latest)
 #   HOGAN_SHELL         set to 1 to get a shell in the container instead
@@ -45,6 +48,16 @@ case "$EVICT_ATTRS" in
 0|1) ;;
 *) echo "HOGAN_EVICT_ATTRS must be 0 or 1" >&2; exit 2 ;;
 esac
+STUB_READS=${HOGAN_STUB_READS:-record}
+case "$STUB_READS" in
+record) ;;
+disk)
+	if [ "$EVICT_ATTRS" != 1 ]; then
+		echo "HOGAN_STUB_READS=disk needs HOGAN_EVICT_ATTRS=1" >&2
+		exit 2
+	fi ;;
+*) echo "HOGAN_STUB_READS must be record or disk" >&2; exit 2 ;;
+esac
 
 if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
 	docker build -f "$HOGAN_DIR/docker/build.Dockerfile" \
@@ -62,6 +75,7 @@ exec docker run --rm \
     -w /hogan \
     -e VINYL_COMMIT="$VINYL_COMMIT" \
     -e EVICT_ATTRS="$EVICT_ATTRS" \
+    -e STUB_READS="$STUB_READS" \
     -e HOGAN_TESTS="${HOGAN_TESTS:-}" \
     -e HOGAN_VTC_ARGS="${HOGAN_VTC_ARGS:-}" \
     -e HOGAN_VTC_JOBS="${HOGAN_VTC_JOBS:-4}" \
@@ -150,14 +164,14 @@ if [ "$HOGAN_DEBUG" = 0 ]; then
 	done
 	TESTS=$KEEP
 fi
-echo "=== running with evict_attrs=$EVICT_ATTRS: $(echo $TESTS)"
+echo "=== running with evict_attrs=$EVICT_ATTRS stub_reads=$STUB_READS: $(echo $TESTS)"
 export PATH="$PFX/sbin:$PFX/bin:$PATH"
 # -k keeps going after a failure so one run reports every test. -b: the
 # default 1 MB log buffer overflows on the multi-megabyte body dumps.
 rc=0
 vinyltest -k -b 128M -j"$HOGAN_VTC_JOBS" -t "$VTC_TIMEOUT" \
     ${HOGAN_VTC_ARGS:--q} -Dlibhogan="$OUT/libhogan.so" \
-    -Devict_attrs="$EVICT_ATTRS" $TESTS || rc=$?
+    -Devict_attrs="$EVICT_ATTRS" -Dstub_reads="$STUB_READS" $TESTS || rc=$?
 
 if [ "$HOGAN_ASAN" = 1 ]; then
 	if [ -n "$(ls -A "$ASAN_LOG")" ]; then

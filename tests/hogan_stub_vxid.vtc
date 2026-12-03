@@ -13,7 +13,7 @@ server s1 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,evict_attrs=${evict_attrs}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,evict_attrs=${evict_attrs},stub_reads=${stub_reads}" \
 	-arg "-pshortlived=0" \
 	-vcl+backend {
 	sub vcl_backend_response {
