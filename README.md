@@ -12,9 +12,9 @@ vinyld -E /path/to/libhogan.so -s hogan=hogan,/var/lib/hogan,2G[,key=value...]
 
 | Option | Default | Meaning |
 |---|---|---|
-| `memtable=<bytes>` | RAM/8, at least 16M and at most 256M | Body write buffer, up to three of them. The meta column family gets a quarter of it, up to two. |
+| `memtable=<bytes>` | RAM/8, at least 16M and at most 256M | Body write buffer, up to three of them. The meta and fixed column families get an eighth of it each, up to two. |
 | `blockcache=<bytes>` | 16M | RocksDB block cache for metadata. |
-| `min_blob=<bytes>` | 0 | Smallest body stored as a blob. |
+| `min_blob=<bytes>` | 0 | Smallest body column family value stored as a blob. The value is the attribute block (56 bytes, plus the headers and any ESI data) followed by the body. |
 | `sync=0\|1` | 0 | fsync the WAL on every batch. |
 | `direct_reads=0\|1` | 0 | Open SST and blob files for reading with O_DIRECT. Flush and compaction writes stay buffered. |
 | `queue=<bytes>` | min(64M, RAM/8) | Most body bytes waiting for the writer. A finished fetch waits for room beyond it. |
@@ -27,7 +27,7 @@ The memtable default scales with the RAM size: 2G gets 256M, 256M gets 32M, and 
 The RAM size covers bodies and object headers only. RocksDB's write buffers and block cache come on top, up to:
 
 ```
-3 × memtable + 2 × memtable/4 + blockcache = 3.5 × memtable + blockcache
+3 × memtable + 2 × memtable/8 + 2 × memtable/8 + blockcache = 3.5 × memtable + blockcache
 ```
 
 At the defaults that is 912M at 2G, 128M at 256M and 72M at 128M or less. The batch the writer is building (up to the queue size in body copies) and Vinyl's own memory come on top of that. The write buffers hold recently saved bodies, which is why the memtable default scales with the RAM size: a fixed 256M next to a 256M budget would serve much of the traffic meant to come from disk out of the memtable.
@@ -55,11 +55,31 @@ Size the RAM so the headers fit with room for bodies: about 304 B × objects is 
 
 A body read back from disk for a delivery is allocated even when dropping other bodies cannot make room for it, because Vinyl has already sent the response headers and a failure would truncate the response. That happens when every body is still waiting to be saved or being delivered, or when other allocations keep taking the room that was freed. Such a reload goes over the RAM size by its body size and counts in `c_overcommit`. `g_overcommit_bytes` shows how far RAM is currently over the RAM size. While it is above 0, every allocation drops enough bodies to cover the overshoot as well as itself, and frees reduce it too. The overshoot is about the bodies being delivered at the time. Ordinary fetch allocations still fail when RAM is full, and Vinyl then LRU-nukes whole objects. After a failed batch write hogan can no longer drop bodies, so reloads no longer go over the RAM size either; they fail as fetches do, and the response is truncated.
 
+## On-disk format
+
+This is format 2. Every object has one record in each of three column families, all keyed by the object's id as 8 bytes, big-endian. The three are written in one batch when the object is saved and deleted in one batch when it is freed. Records are in host byte order.
+
+| Column family | Record | Size | Written |
+|---|---|---|---|
+| `meta` | magic `HGM2`, version, `t_origin`, `ttl`, `grace`, `keep`, ban time | 40 B | at the save, and again on every TTL or ban change that alters them |
+| `fixed` | magic `HGF2`, version, `oa_present`, digest, body length (OA_LEN), VXID, Vary length, object flags (OA_FLAGS), one byte reserved for hogan's own flags (0), then the Vary string | 60 B plus Vary | once, at the save |
+| `body` | magic `HGA2`, version, headers length, ESI data length, gzip bits, last-modified time (56 B), then the stored headers, the ESI data and the body | 56 B plus headers, ESI data and body | once, at the save |
+
+A TTL or ban change rewrites only the 40 B meta record, built from the objcore without touching the object's headers. `meta` and `fixed` keep their records in SST files, and only `body` uses BlobDB, so the Vary string can be read without touching a blob.
+
+The default column family holds the bans and `id_mark`, a number above every id ever written. Ids are issued from it, so no id that reached disk is issued again, even after the newest objects are deleted, or a database in another format is cleared, and the cache restarts. Each save that reaches the mark moves it 1,048,576 ids ahead in the same batch. At startup the mark is also written if the newest record is above it, which is the case for a database from a build without the mark.
+
+At startup the loader reads `meta` and `fixed` side by side in one pass. For each live object it reads the `body` value once to rebuild the headers and ESI data in RAM; the body itself stays on disk. A body reload is one Get of the same value; only the body is copied out of it.
+
+A database written in another format, such as format 1 from earlier builds, is cleared at the first start: the first record whose magic or version does not match triggers one range delete of every object record, and the bans are kept. `c_restore_skip` counts the records dropped.
+
+A build from before format 2 cannot open a format 2 database: RocksDB refuses to open a database without naming every column family in it, and those builds do not know `fixed`. Remove the directory before going back to one.
+
 ## Building and testing
 
 Everything is built and tested inside Docker:
 
-- `scripts/docker-test.sh` builds Vinyl and hogan and runs the VTCs in `tests/`.
+- `scripts/docker-test.sh` builds Vinyl and hogan and runs the VTCs in `tests/`. It also builds hogan from commit 5239651, the last to write format 1, for `hogan_format_v1.vtc`.
 - `scripts/docker-mixed-load.sh` runs a mixed read, insert and purge load outside vtest and prints counters every second.
 
 ## Writes and durability
@@ -81,3 +101,7 @@ Bans are written to RocksDB at once and are not part of this window.
 ## Counters
 
 The `HOGAN.<name>.*` counters are described in `src/VSC_hogan.vsc`. The write-behind ones are `g_queue_items`, `g_queue_bytes`, `c_queue_wait` (saves that waited for room), `c_cancel`, `c_copy_wait` (frees that waited while the writer copied the body), `c_batch`, and for linger `c_batch_full`, `c_linger_timeout` and `c_linger_cut`, which say how each lingering batch ended. `c_overcommit` counts body reloads that went over the RAM size, and `g_overcommit_bytes` is how far over it RAM is now. `c_persist_fail` counts failed RocksDB writes and saves dropped because their save record could not be allocated.
+
+`c_fail` counts every allocation hogan refused. Two counters split it by cause: `c_fail_tries` when every eviction pass freed something but other allocations kept taking the room until the retries ran out, and `c_fail_nofree` when an eviction pass freed nothing. What is left of `c_fail` is malloc failures.
+
+`c_persist_bytes`, `c_reload_bytes` and `g_queue_bytes` count body bytes only, without the attribute block in front of the body.

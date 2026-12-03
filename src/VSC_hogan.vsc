@@ -17,7 +17,25 @@
 
 	Allocations refused because RAM was full and no body could be dropped,
 	or because malloc failed. Body reloads are not refused for lack of RAM;
-	they count in c_overcommit instead.
+	they count in c_overcommit instead. c_fail_tries and c_fail_nofree
+	split the first cause; c_fail minus both is the malloc failures.
+
+.. vinyl_vsc:: c_fail_tries
+	:type:	counter
+	:level:	info
+	:oneliner:	Allocator failures after every retry
+
+	Every eviction pass freed something, but other allocations took the
+	room before this one could, until the retries ran out.
+
+.. vinyl_vsc:: c_fail_nofree
+	:type:	counter
+	:level:	info
+	:oneliner:	Allocator failures after an eviction pass freed nothing
+
+	An eviction pass dropped no body: none was in RAM and saved, the ones
+	it looked at were in use, not yet on disk or on a locked objhead, or
+	a batch write had failed.
 
 .. vinyl_vsc:: g_bytes
 	:type:	gauge
@@ -183,6 +201,8 @@
 	:level:	info
 	:oneliner:	Saved objects dropped at startup
 
-	Expired, unreadable, or tied to a ban that no longer exists.
+	Expired, unreadable, tied to a ban that no longer exists, or written
+	in another on-disk format. A database in another format is cleared
+	whole, and every record in it counts here.
 
 .. vinyl_vsc_end::	hogan

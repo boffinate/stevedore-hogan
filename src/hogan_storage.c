@@ -3,8 +3,16 @@
  *
  * Hogan, configuration A: a Vinyl stevedore that serves objects from RAM
  * through Vinyl's SML object methods and saves every finished object to
- * RocksDB. Metadata (expiry, ban time, attributes) goes to the "meta" column
- * family; bodies go to the "body" column family, which has BlobDB enabled.
+ * RocksDB in three column families, all keyed by the object's id:
+ *
+ *   meta	the timers and ban time, rewritten on every TTL or ban change
+ *   fixed	digest, oa_present, VXID, length, flags and Vary, written once
+ *   body	headers, ESI data, gzip bits and last-modified, then the body,
+ *		written once, with BlobDB enabled
+ *
+ * The layouts are struct hogan_meta, struct hogan_fixed and struct
+ * hogan_attr below. The default column family holds the bans and the id
+ * mark.
  *
  * When RAM is full, the body of an idle saved object is dropped and read back
  * from RocksDB on its next delivery. Headers and the objcore stay in RAM, so
@@ -25,11 +33,14 @@
  * The allocator accounting follows Vinyl's storage_malloc.c.
  *
  * Arguments: -s name=hogan,<directory>,<ram size>[,key=value...]
- *   memtable=<bytes>	body write buffer, up to three of them; meta gets
- *			a quarter of it, up to two (default an eighth of
- *			the RAM size, at least 16M and at most 256M)
+ *   memtable=<bytes>	body write buffer, up to three of them; meta and
+ *			fixed get an eighth of it each, up to two (default
+ *			an eighth of the RAM size, at least 16M and at most
+ *			256M)
  *   blockcache=<bytes>	RocksDB block cache for metadata (default 16M)
- *   min_blob=<bytes>	smallest body stored as a blob (default 0)
+ *   min_blob=<bytes>	smallest body column family value stored as a
+ *			blob; the value is the attribute block and the
+ *			body (default 0)
  *   sync=0|1		fsync the WAL on every batch (default 0)
  *   direct_reads=0|1	open SST and blob files for reading with O_DIRECT,
  *			bypassing the page cache (default 0). Flush and
@@ -80,11 +91,22 @@
 #define HOGAN_EVICT_SCAN	64
 #define HOGAN_BATCH		256
 
-#define HOGAN_META_MAGIC	0x314d4748	/* "HGM1" */
-#define HOGAN_META_VERSION	1
+/* Every record carries the format version. A database written in another
+ * format is cleared by the loader, not converted. */
+#define HOGAN_FORMAT_VERSION	2
+#define HOGAN_META_MAGIC	0x324d4748	/* "HGM2" */
+#define HOGAN_FIXED_MAGIC	0x32464748	/* "HGF2" */
+#define HOGAN_ATTR_MAGIC	0x32414748	/* "HGA2" */
 
 static const char hogan_bans_key[] = "bans";
 static const char hogan_ban_prefix[] = "ban+";
+/* CF default: 8 bytes, big-endian. No id at or above it has been written
+ * to any per-object column family, so no id that reached disk is issued
+ * again, even after the newest objects are deleted, or a database in
+ * another format is cleared, and the cache restarts. Moved ahead a block
+ * at a time, in the batch of the first save that needs it. */
+static const char hogan_idmark_key[] = "id_mark";
+#define HOGAN_ID_BLOCK		(1ULL << 20)
 
 struct hogan_obj;
 struct hogan_res;
@@ -218,6 +240,14 @@ struct hogan_sc {
 	pthread_mutex_t		meta_stripes[HOGAN_STRIPES];
 
 	uint64_t		next_id;
+	/* Writer thread only: the mark as queued in a batch, and as last
+	 * written. A failed batch puts the first back to the second. */
+	uint64_t		id_mark;
+	uint64_t		id_mark_written;
+	/* next_id when the database was opened. Records at or above it
+	 * belong to this run, so the loader leaves them alone, including
+	 * when it clears a database written in another format. */
+	uint64_t		load_hi;
 	uint64_t		ban_seq;
 	int			closing;
 	pthread_t		loader;
@@ -251,12 +281,18 @@ struct hogan_sc {
 	rocksdb_t		*db;
 	rocksdb_options_t	*dbopt;
 	rocksdb_options_t	*metaopt;
+	rocksdb_options_t	*fixedopt;
 	rocksdb_options_t	*bodyopt;
 	rocksdb_cache_t		*cache;
 	rocksdb_block_based_table_options_t *bbto;
 	rocksdb_column_family_handle_t *cf_default;
 	rocksdb_column_family_handle_t *cf_meta;
+	rocksdb_column_family_handle_t *cf_fixed;
 	rocksdb_column_family_handle_t *cf_body;
+	/* Every column family keyed by object id. Deletes and clears go
+	 * through this list, never through the handles one by one. */
+#define HOGAN_OBJ_CFS		3
+	rocksdb_column_family_handle_t *obj_cfs[HOGAN_OBJ_CFS];
 	rocksdb_writeoptions_t	*wopt;
 	rocksdb_readoptions_t	*ropt;
 };
@@ -269,30 +305,78 @@ struct hogan_st {
 	struct hogan_sc		*sc;
 };
 
-/* Fixed attribute bytes, in obj_attr.h order. */
+/* The records below name every object attribute Vinyl has. One added to
+ * obj_attr.h must fail the build here, not be dropped from every save. */
 #define OBJ_FIXATTR(U, l, s)	+ (s)
-static const size_t hogan_fa_size = 0
+enum { HOGAN_FA_BYTES = 0
 #include "tbl/obj_attr.h"
-    ;
+};
+#define OBJ_VARATTR(U, l)	+ 1
+enum { HOGAN_VA_COUNT = 0
+#include "tbl/obj_attr.h"
+};
+#define OBJ_AUXATTR(U, l)	+ 1
+enum { HOGAN_AA_COUNT = 0
+#include "tbl/obj_attr.h"
+};
+_Static_assert(HOGAN_FA_BYTES == 8 + 8 + 1 + 32 + 8 && HOGAN_VA_COUNT == 2 &&
+    HOGAN_AA_COUNT == 1, "Vinyl's object attributes changed");
 
+/* Records are in host byte order, like the objcore fields they copy, and
+ * RocksDB gives values no alignment, so each header is copied out before
+ * it is read. */
+
+/* CF meta: what a TTL or ban change rewrites. Built from the objcore and
+ * hogan_ban_t() alone, so a rewrite never needs struct object. */
 struct hogan_meta {
 	uint32_t		magic;
 	uint16_t		version;
-	uint16_t		oa_present;
-	uint8_t			digest[DIGEST_LEN];
+	uint16_t		pad0;
 	double			t_origin;
 	float			ttl;
 	float			grace;
 	float			keep;
-	uint32_t		fa_size;
+	uint32_t		pad1;
 	double			ban_t;
-	uint64_t		body_len;
-	uint32_t		vary_len;
+};
+
+/* CF fixed: written once, in the save's batch, and never rewritten. A
+ * column family of its own, not a second key in meta, so that compactions
+ * driven by meta rewrites never carry these records along, and a lookup
+ * of the Vary string reads blocks that only change on save and delete.
+ * It has no BlobDB, so the record stays in the SST. */
+struct hogan_fixed {
+	uint32_t		magic;
+	uint16_t		version;
+	uint16_t		oa_present;
+	uint8_t			digest[DIGEST_LEN];
+	uint8_t			fa_len[8];	/* OA_LEN, as stored */
+	uint8_t			fa_vxid[8];	/* OA_VXID, as stored */
+	uint16_t		vary_len;
+	uint8_t			fa_flags;	/* OA_FLAGS */
+	/* Reserved for hogan's own per-object flags, such as whether the
+	 * object has tags and its lifecycle class. Written as 0, ignored
+	 * on load. */
+	uint8_t			flags;
+	/* followed by vary_len bytes of OA_VARY */
+};
+
+/* CF body: the value starts with this, then headers_len bytes of
+ * OA_HEADERS, esidata_len bytes of OA_ESIDATA and the body, whose length
+ * is the fixed record's OA_LEN. One Get returns all of it. */
+struct hogan_attr {
+	uint32_t		magic;
+	uint16_t		version;
+	uint16_t		pad;
 	uint32_t		headers_len;
 	uint32_t		esidata_len;
-	uint32_t		pad;
-	/* followed by fixed attributes, vary, headers, esidata */
+	uint8_t			fa_gzipbits[32];
+	uint8_t			fa_lastmodified[8];
 };
+
+_Static_assert(sizeof(struct hogan_meta) == 40, "hogan_meta size");
+_Static_assert(sizeof(struct hogan_fixed) == 60, "hogan_fixed size");
+_Static_assert(sizeof(struct hogan_attr) == 56, "hogan_attr size");
 
 static struct obj_methods hogan_methods;
 static struct VSC_lck *lck_hogan;
@@ -419,7 +503,7 @@ hogan_alloc_ram(struct hogan_sc *sc, size_t size, int force)
 	struct hogan_st *hs;
 	unsigned attempt;
 	size_t want;
-	int ok = 0, last = 0;
+	int ok = 0, last = 0, nofree = 0;
 	void *p;
 
 	assert(size <= UINT_MAX);
@@ -436,6 +520,10 @@ hogan_alloc_ram(struct hogan_sc *sc, size_t size, int force)
 			sc->stats->c_overcommit++;
 		} else if (last) {
 			sc->stats->c_fail++;
+			if (nofree)
+				sc->stats->c_fail_nofree++;
+			else
+				sc->stats->c_fail_tries++;
 		}
 		want = size;
 		if (ok) {
@@ -455,7 +543,12 @@ hogan_alloc_ram(struct hogan_sc *sc, size_t size, int force)
 		/* Dropping bodies only helps once the evictions land; a
 		 * concurrent allocator can take the space first, so retry a
 		 * few times before giving up. */
-		last = attempt >= 4 || hogan_evict(sc, want) == 0;
+		if (attempt >= 4) {
+			last = 1;
+		} else if (hogan_evict(sc, want) == 0) {
+			last = 1;
+			nofree = 1;
+		}
 	}
 
 	p = malloc(size);
@@ -710,91 +803,103 @@ hogan_saved_same(const struct hogan_obj *ho, const struct objcore *oc,
 	    oc->grace, oc->keep, ban_t));
 }
 
-static void *
-hogan_meta_build(struct objcore *oc, const struct object *o,
-    uint64_t body_len, vtim_real ban_t, size_t *lenp)
+static void
+hogan_meta_build(struct hogan_meta *m, const struct objcore *oc,
+    vtim_real ban_t)
 {
-	struct hogan_meta *m;
-	const uint8_t *esi = NULL;
-	uint32_t esi_len = 0;
-	size_t len;
-	uint8_t *p;
 
 	CHECK_OBJ_NOTNULL(oc, OBJCORE_MAGIC);
-	CHECK_OBJ_NOTNULL(oc->objhead, OBJHEAD_MAGIC);
-	CHECK_OBJ_NOTNULL(o, OBJECT_MAGIC);
-
-	if (o->aa_esidata != NULL) {
-		esi = o->aa_esidata->ptr;
-		esi_len = o->aa_esidata->len;
-	}
-	len = sizeof *m + hogan_fa_size + o->va_vary_len +
-	    o->va_headers_len + esi_len;
-	m = calloc(1, len);
-	if (m == NULL)
-		return (NULL);
+	memset(m, 0, sizeof *m);
 	m->magic = HOGAN_META_MAGIC;
-	m->version = HOGAN_META_VERSION;
-	m->oa_present = oc->oa_present;
-	memcpy(m->digest, oc->objhead->digest, sizeof m->digest);
+	m->version = HOGAN_FORMAT_VERSION;
 	EXP_COPY(m, oc);
-	m->fa_size = (uint32_t)hogan_fa_size;
 	m->ban_t = ban_t;
-	m->body_len = body_len;
-	m->vary_len = o->va_vary_len;
-	m->headers_len = o->va_headers_len;
-	m->esidata_len = esi_len;
-
-	p = (uint8_t *)(m + 1);
-#define OBJ_FIXATTR(U, l, s)					\
-	memcpy(p, o->fa_##l, s);				\
-	p += s;
-#include "tbl/obj_attr.h"
-	if (o->va_vary_len > 0) {
-		memcpy(p, o->va_vary, o->va_vary_len);
-		p += o->va_vary_len;
-	}
-	if (o->va_headers_len > 0) {
-		memcpy(p, o->va_headers, o->va_headers_len);
-		p += o->va_headers_len;
-	}
-	if (esi_len > 0) {
-		memcpy(p, esi, esi_len);
-		p += esi_len;
-	}
-	assert((size_t)(p - (uint8_t *)m) == len);
-	*lenp = len;
-	return (m);
 }
 
-/* RocksDB values carry no alignment promise, so the header is copied out
- * before its doubles are read. */
-static const uint8_t *
+/* The loader's verdict on a CF meta value. */
+enum hogan_rec_check {
+	HRC_OK,
+	HRC_BAD,	/* this record only: drop the object */
+	HRC_FORMAT,	/* written in another format: clear the database */
+};
+
+static enum hogan_rec_check
 hogan_meta_check(const char *val, size_t len, struct hogan_meta *m)
 {
 
-	if (len < sizeof *m)
-		return (NULL);
+	/* Format 1 kept magic and version at the same offsets. Only a
+	 * recognisable "HGMn" record clears the database: a damaged record
+	 * that merely fails the magic would otherwise take every later
+	 * object with it. */
+	if (len < 8)
+		return (HRC_BAD);
+	memcpy(m, val, 8);
+	if (m->magic != HOGAN_META_MAGIC || m->version != HOGAN_FORMAT_VERSION)
+		return ((m->magic & 0x00ffffff) == (HOGAN_META_MAGIC & 0x00ffffff) ?
+		    HRC_FORMAT : HRC_BAD);
+	if (len != sizeof *m)
+		return (HRC_BAD);
 	memcpy(m, val, sizeof *m);
-	if (m->magic != HOGAN_META_MAGIC || m->version != HOGAN_META_VERSION ||
-	    m->fa_size != hogan_fa_size)
+	return (HRC_OK);
+}
+
+/* Returns the Vary bytes inside val, or NULL if the record is unusable. */
+static const uint8_t *
+hogan_fixed_check(const char *val, size_t len, struct hogan_fixed *f)
+{
+
+	if (len < sizeof *f)
 		return (NULL);
-	if (len != sizeof *m + hogan_fa_size + (size_t)m->vary_len +
-	    m->headers_len + m->esidata_len)
+	memcpy(f, val, sizeof *f);
+	if (f->magic != HOGAN_FIXED_MAGIC ||
+	    f->version != HOGAN_FORMAT_VERSION ||
+	    len != sizeof *f + f->vary_len)
 		return (NULL);
-	return ((const uint8_t *)val + sizeof *m);
+	return ((const uint8_t *)val + sizeof *f);
+}
+
+/* Checks the attribute block at the start of a CF body value against the
+ * body length from the fixed record. Returns the offset of the body, or 0
+ * if the value is unusable; the block itself is never empty. */
+static size_t
+hogan_attr_check(const char *val, size_t len, uint64_t body_len,
+    struct hogan_attr *a)
+{
+	uint64_t want;
+
+	if (len < sizeof *a)
+		return (0);
+	memcpy(a, val, sizeof *a);
+	if (a->magic != HOGAN_ATTR_MAGIC || a->version != HOGAN_FORMAT_VERSION)
+		return (0);
+	want = sizeof *a + (uint64_t)a->headers_len + a->esidata_len;
+	if (body_len > UINT64_MAX - want || len != want + body_len)
+		return (0);
+	return ((size_t)want);
+}
+
+/* Every record of one object, in every column family keyed by id. */
+static void
+hogan_wb_delete(const struct hogan_sc *sc, rocksdb_writebatch_t *wb,
+    uint64_t id)
+{
+	char key[8];
+	unsigned u;
+
+	hogan_key(id, key);
+	for (u = 0; u < HOGAN_OBJ_CFS; u++)
+		rocksdb_writebatch_delete_cf(wb, sc->obj_cfs[u], key,
+		    sizeof key);
 }
 
 static void
 hogan_db_delete(struct hogan_sc *sc, uint64_t id)
 {
 	rocksdb_writebatch_t *wb;
-	char key[8], *err = NULL;
+	char *err = NULL;
 
-	hogan_key(id, key);
 	wb = rocksdb_writebatch_create();
-	rocksdb_writebatch_delete_cf(wb, sc->cf_meta, key, sizeof key);
-	rocksdb_writebatch_delete_cf(wb, sc->cf_body, key, sizeof key);
+	hogan_wb_delete(sc, wb, id);
 	rocksdb_write(sc->db, sc->wopt, wb, &err);
 	rocksdb_writebatch_destroy(wb);
 	if (err != NULL) {
@@ -812,8 +917,8 @@ hogan_db_delete(struct hogan_sc *sc, uint64_t id)
  * updates, delete: an update or delete is only queued once the save has
  * left the queue (the event callback waits for SAVED_VALID, objfree for
  * HQ_SAVED), so it lands in a later batch. Ids come from next_id, which only
- * grows (and starts above the newest id on disk), so no record can be
- * confused with an older object's.
+ * grows and starts at the id mark, above every id ever written, so no
+ * record can be confused with an older object's.
  */
 
 static void
@@ -896,42 +1001,85 @@ hogan_batch_save(struct hogan_sc *sc, rocksdb_writebatch_t *wb,
 	struct objcore *oc;
 	struct object *o;
 	struct storage *st;
+	struct hogan_meta meta;
+	struct hogan_fixed fixed;
+	struct hogan_attr attr;
 	const char *vals_s[16], **vals = vals_s;
 	size_t lens_s[16], *lens = lens_s;
-	const char *keyp;
-	size_t keylen, metalen;
+	const char *keyp, *fvals[2];
+	size_t keylen, flens[2];
 	uint64_t body_len = 0;
-	unsigned n = 0, i;
+	unsigned n = 0, nv, i;
 	pthread_mutex_t *mstripe;
 	vtim_real ban_t;
 	char key[8];
-	void *meta;
 
 	AN(ho->res);
 	oc = ho->res->oc;
 	CHECK_OBJ_NOTNULL(oc, OBJCORE_MAGIC);
+	CHECK_OBJ_NOTNULL(oc->objhead, OBJHEAD_MAGIC);
 	CAST_OBJ_NOTNULL(o, oc->stobj->priv, OBJECT_MAGIC);
+	assert(hogan_flags(ho) & HO_F_FA_FINAL);
 
+	memset(&attr, 0, sizeof attr);
+	attr.magic = HOGAN_ATTR_MAGIC;
+	attr.version = HOGAN_FORMAT_VERSION;
+	attr.headers_len = o->va_headers_len;
+	if (o->aa_esidata != NULL) {
+		CHECK_OBJ(o->aa_esidata, STORAGE_MAGIC);
+		attr.esidata_len = o->aa_esidata->len;
+	}
+	memcpy(attr.fa_gzipbits, o->fa_gzipbits, sizeof attr.fa_gzipbits);
+	memcpy(attr.fa_lastmodified, o->fa_lastmodified,
+	    sizeof attr.fa_lastmodified);
+
+	/* The attribute block, the headers and the ESI data go in front of
+	 * the body slices. */
 	VTAILQ_FOREACH(st, &o->list, list)
 		n++;
-	if (n > 16) {
-		vals = malloc(n * sizeof *vals);
-		lens = malloc(n * sizeof *lens);
+	nv = 3 + n;
+	if (nv > 16) {
+		vals = malloc(nv * sizeof *vals);
+		lens = malloc(nv * sizeof *lens);
 		if (vals == NULL || lens == NULL) {
 			free(vals);
 			free(lens);
 			return (-1);
 		}
 	}
+	vals[0] = (const char *)&attr;
+	lens[0] = sizeof attr;
+	vals[1] = attr.headers_len > 0 ? (const char *)o->va_headers : "";
+	lens[1] = attr.headers_len;
+	vals[2] = attr.esidata_len > 0 ?
+	    (const char *)o->aa_esidata->ptr : "";
+	lens[2] = attr.esidata_len;
 	/* The list is newest first; the body is stored oldest first. */
-	i = n;
+	i = nv;
 	VTAILQ_FOREACH(st, &o->list, list) {
 		i--;
 		vals[i] = (const char *)st->ptr;
 		lens[i] = st->len;
 		body_len += st->len;
 	}
+	assert(i == 3);
 	assert(body_len == hogan_body_len(ho));
+
+	/* From the stub: these are the copies Vinyl is served from, and they
+	 * are final once FA_FINAL is set. */
+	memset(&fixed, 0, sizeof fixed);
+	fixed.magic = HOGAN_FIXED_MAGIC;
+	fixed.version = HOGAN_FORMAT_VERSION;
+	fixed.oa_present = oc->oa_present;
+	memcpy(fixed.digest, oc->objhead->digest, sizeof fixed.digest);
+	memcpy(fixed.fa_len, ho->fa_len, sizeof fixed.fa_len);
+	memcpy(fixed.fa_vxid, ho->fa_vxid, sizeof fixed.fa_vxid);
+	fixed.vary_len = ho->vary_len;
+	fixed.fa_flags = ho->fa_flags;
+	fvals[0] = (const char *)&fixed;
+	flens[0] = sizeof fixed;
+	fvals[1] = (const char *)ho->vary;
+	flens[1] = ho->vary_len;
 
 	/* The record reflects the objcore as it is now. An event that came
 	 * while the save was queued found SAVED_VALID clear and left it to
@@ -939,28 +1087,35 @@ hogan_batch_save(struct hogan_sc *sc, rocksdb_writebatch_t *wb,
 	mstripe = &sc->meta_stripes[ho->id % HOGAN_STRIPES];
 	PTOK(pthread_mutex_lock(mstripe));
 	ban_t = hogan_ban_t(oc);
-	meta = hogan_meta_build(oc, o, body_len, ban_t, &metalen);
-	if (meta != NULL)
-		hogan_saved_set(ho, oc, ban_t);
+	hogan_meta_build(&meta, oc, ban_t);
+	hogan_saved_set(ho, oc, ban_t);
 	PTOK(pthread_mutex_unlock(mstripe));
 
-	if (meta != NULL) {
-		hogan_key(ho->id, key);
-		keyp = key;
-		keylen = sizeof key;
-		/* Both calls copy the bytes into the batch, which is what
-		 * lets objfree go ahead once we mark the object saved. */
-		rocksdb_writebatch_putv_cf(wb, sc->cf_body, 1, &keyp, &keylen,
-		    (int)n, vals, lens);
-		rocksdb_writebatch_put_cf(wb, sc->cf_meta, key, sizeof key,
-		    meta, metalen);
-		free(meta);
+	/* In the same batch as the save, so no record on disk is ever at or
+	 * above the mark on disk. */
+	if (ho->id >= sc->id_mark) {
+		sc->id_mark = ho->id + HOGAN_ID_BLOCK;
+		hogan_key(sc->id_mark, key);
+		rocksdb_writebatch_put_cf(wb, sc->cf_default, hogan_idmark_key,
+		    sizeof hogan_idmark_key - 1, key, sizeof key);
 	}
+
+	hogan_key(ho->id, key);
+	keyp = key;
+	keylen = sizeof key;
+	/* Every call copies the bytes into the batch, which is what lets
+	 * objfree go ahead once we mark the object saved. */
+	rocksdb_writebatch_putv_cf(wb, sc->cf_body, 1, &keyp, &keylen,
+	    (int)nv, vals, lens);
+	rocksdb_writebatch_putv_cf(wb, sc->cf_fixed, 1, &keyp, &keylen,
+	    2, fvals, flens);
+	rocksdb_writebatch_put_cf(wb, sc->cf_meta, key, sizeof key,
+	    (const char *)&meta, sizeof meta);
 	if (vals != vals_s)
 		free(vals);
 	if (lens != lens_s)
 		free(lens);
-	return (meta != NULL ? (int64_t)body_len : -1);
+	return ((int64_t)body_len);
 }
 
 static void *
@@ -1045,11 +1200,7 @@ hogan_writer(void *priv)
 				nmeta++;
 				break;
 			case HR_DELETE:
-				hogan_key(r->id, key);
-				rocksdb_writebatch_delete_cf(wb, sc->cf_meta,
-				    key, sizeof key);
-				rocksdb_writebatch_delete_cf(wb, sc->cf_body,
-				    key, sizeof key);
+				hogan_wb_delete(sc, wb, r->id);
 				ndel++;
 				break;
 			default:
@@ -1110,8 +1261,10 @@ hogan_writer(void *priv)
 				    "no more evictions: %s\n", err);
 			rocksdb_free(err);
 			HSTAT_ADD(sc, c_persist_fail, nrec);
+			sc->id_mark = sc->id_mark_written;
 			continue;
 		}
+		sc->id_mark_written = sc->id_mark;
 		__atomic_store_n(&sc->written_seq, seq, __ATOMIC_RELEASE);
 		HSTAT_ADD(sc, c_persist, nsave);
 		HSTAT_ADD(sc, c_persist_bytes, saved_bytes);
@@ -1181,8 +1334,9 @@ hogan_ensure_body(struct worker *wrk, struct objcore *oc)
 	struct storage *st = NULL;
 	rocksdb_pinnableslice_t *ps;
 	pthread_mutex_t *stripe;
+	struct hogan_attr attr;
 	const char *val;
-	size_t vlen;
+	size_t vlen, off, blen = 0;
 	char key[8], *err = NULL;
 	int r = -1;
 
@@ -1221,21 +1375,26 @@ hogan_ensure_body(struct worker *wrk, struct objcore *oc)
 		goto fail;
 	}
 	val = rocksdb_pinnableslice_value(ps, &vlen);
-	if (vlen != hogan_body_len(ho)) {
-		VSLb(wrk->vsl, SLT_Error, "hogan: body length %zu != %ju",
-		    vlen, (uintmax_t)hogan_body_len(ho));
+	/* The attributes in front of the body are already in struct object;
+	 * only the body is copied out. */
+	off = hogan_attr_check(val, vlen, hogan_body_len(ho), &attr);
+	if (off == 0) {
+		VSLb(wrk->vsl, SLT_Error,
+		    "hogan: body record of %zu bytes does not hold a %ju byte "
+		    "body", vlen, (uintmax_t)hogan_body_len(ho));
 		rocksdb_pinnableslice_destroy(ps);
 		goto fail;
 	}
-	if (vlen > 0) {
-		st = hogan_alloc_ram(sc, vlen, 1);
+	blen = vlen - off;
+	if (blen > 0) {
+		st = hogan_alloc_ram(sc, blen, 1);
 		if (st == NULL) {
 			VSLb(wrk->vsl, SLT_Error, "hogan: malloc failed for body");
 			rocksdb_pinnableslice_destroy(ps);
 			goto fail;
 		}
-		memcpy(st->ptr, val, vlen);
-		st->len = vlen;
+		memcpy(st->ptr, val + off, blen);
+		st->len = blen;
 	}
 	rocksdb_pinnableslice_destroy(ps);
 
@@ -1250,7 +1409,7 @@ hogan_ensure_body(struct worker *wrk, struct objcore *oc)
 	hogan_flag_clear(ho, HO_F_EVICTED);
 	PTOK(pthread_mutex_unlock(&sc->res_mtx));
 	HSTAT_ADD(sc, c_reload, 1);
-	HSTAT_ADD(sc, c_reload_bytes, vlen);
+	HSTAT_ADD(sc, c_reload_bytes, blen);
 	HSTAT_SUB(sc, g_ondisk, 1);
 	HSTAT_ADD(sc, g_resident, 1);
 	r = 0;
@@ -1631,7 +1790,10 @@ hogan_touch(struct worker *wrk, struct objcore *oc, vtim_real now)
 }
 
 /*--------------------------------------------------------------------
- * TTL and ban changes rewrite the metadata record
+ * TTL and ban changes rewrite the metadata record. It is built from the
+ * objcore and the ban alone: the expiry thread sends OEV_TTLCHG holding
+ * only its own reference and no oh->mtx, so nothing here may rely on
+ * struct object staying in RAM.
  */
 
 static void v_matchproto_(obj_event_f)
@@ -1641,12 +1803,10 @@ hogan_oc_event(struct worker *wrk, void *priv, struct objcore *oc,
 	struct hogan_sc *sc;
 	struct hogan_obj *ho;
 	struct hogan_rec *r;
-	struct object *o;
+	struct hogan_meta *meta;
 	pthread_mutex_t *mstripe;
 	char key[8], *err = NULL;
 	vtim_real ban_t;
-	size_t metalen;
-	void *meta;
 
 	(void)wrk;
 	(void)ev;
@@ -1671,13 +1831,13 @@ hogan_oc_event(struct worker *wrk, void *priv, struct objcore *oc,
 		HSTAT_ADD(sc, c_meta_skip, 1);
 		return;
 	}
-	CAST_OBJ_NOTNULL(o, oc->stobj->priv, OBJECT_MAGIC);
-	meta = hogan_meta_build(oc, o, hogan_body_len(ho), ban_t, &metalen);
+	meta = malloc(sizeof *meta);
 	if (meta == NULL) {
 		PTOK(pthread_mutex_unlock(mstripe));
 		HSTAT_ADD(sc, c_persist_fail, 1);
 		return;
 	}
+	hogan_meta_build(meta, oc, ban_t);
 	hogan_saved_set(ho, oc, ban_t);
 	/* Queued under the stripe, so two events for one object keep their
 	 * order. This can run under oh->mtx; the queue lock is a leaf. */
@@ -1686,7 +1846,7 @@ hogan_oc_event(struct worker *wrk, void *priv, struct objcore *oc,
 	r->kind = HR_META;
 	r->id = ho->id;
 	r->meta = meta;
-	r->metalen = metalen;
+	r->metalen = sizeof *meta;
 	if (hogan_enqueue(sc, r)) {
 		PTOK(pthread_mutex_unlock(mstripe));
 		return;
@@ -1694,8 +1854,8 @@ hogan_oc_event(struct worker *wrk, void *priv, struct objcore *oc,
 	/* After the final close: write it here. */
 	FREE_OBJ(r);
 	hogan_key(ho->id, key);
-	rocksdb_put_cf(sc->db, sc->wopt, sc->cf_meta, key, sizeof key, meta,
-	    metalen, &err);
+	rocksdb_put_cf(sc->db, sc->wopt, sc->cf_meta, key, sizeof key,
+	    (const char *)meta, sizeof *meta, &err);
 	PTOK(pthread_mutex_unlock(mstripe));
 	free(meta);
 	if (err != NULL) {
@@ -1806,24 +1966,28 @@ hogan_load_bans(struct hogan_sc *sc)
 }
 
 /*--------------------------------------------------------------------
- * Startup: recreate an objcore for every saved object. Headers come back
- * into RAM, bodies stay on disk until first delivery.
+ * Startup: recreate an objcore for every saved object. CF meta and CF fixed
+ * are read in one pass, in step, since both are keyed by id. Headers and
+ * ESI data come back into RAM from the attribute block at the front of the
+ * object's CF body value, with one Get that reads the body too. Bodies stay
+ * on disk until first delivery.
  */
 
 static struct object *
 hogan_restore_object(struct hogan_sc *sc, struct objcore *oc,
-    const struct hogan_meta *m, const uint8_t *p)
+    const struct hogan_fixed *f, const uint8_t *vary,
+    const struct hogan_attr *a, const uint8_t *p)
 {
 	struct storage *st, *esi = NULL;
 	struct object *o;
 	size_t ltot;
 
-	ltot = sizeof *o + m->vary_len + m->headers_len;
+	ltot = sizeof *o + f->vary_len + a->headers_len;
 	st = hogan_alloc(sc->stv, ltot);
 	if (st == NULL)
 		return (NULL);
-	if (m->esidata_len > 0) {
-		esi = hogan_alloc(sc->stv, m->esidata_len);
+	if (a->esidata_len > 0) {
+		esi = hogan_alloc(sc->stv, a->esidata_len);
 		if (esi == NULL) {
 			hogan_free(st);
 			return (NULL);
@@ -1834,116 +1998,262 @@ hogan_restore_object(struct hogan_sc *sc, struct objcore *oc,
 	st->len = sizeof *o;
 	o->objstore = st;
 
-#define OBJ_FIXATTR(U, l, s)					\
-	memcpy(o->fa_##l, p, s);				\
-	p += s;
-#include "tbl/obj_attr.h"
-	if (m->vary_len > 0) {
+	memcpy(o->fa_len, f->fa_len, sizeof o->fa_len);
+	memcpy(o->fa_vxid, f->fa_vxid, sizeof o->fa_vxid);
+	o->fa_flags[0] = f->fa_flags;
+	memcpy(o->fa_gzipbits, a->fa_gzipbits, sizeof o->fa_gzipbits);
+	memcpy(o->fa_lastmodified, a->fa_lastmodified,
+	    sizeof o->fa_lastmodified);
+	if (f->vary_len > 0) {
 		o->va_vary = st->ptr + st->len;
-		memcpy(o->va_vary, p, m->vary_len);
-		o->va_vary_len = m->vary_len;
-		st->len += m->vary_len;
-		p += m->vary_len;
+		memcpy(o->va_vary, vary, f->vary_len);
+		o->va_vary_len = f->vary_len;
+		st->len += f->vary_len;
 	}
-	if (m->headers_len > 0) {
+	if (a->headers_len > 0) {
 		o->va_headers = st->ptr + st->len;
-		memcpy(o->va_headers, p, m->headers_len);
-		o->va_headers_len = m->headers_len;
-		st->len += m->headers_len;
-		p += m->headers_len;
+		memcpy(o->va_headers, p, a->headers_len);
+		o->va_headers_len = a->headers_len;
+		st->len += a->headers_len;
+		p += a->headers_len;
 	}
 	if (esi != NULL) {
-		memcpy(esi->ptr, p, m->esidata_len);
-		esi->len = m->esidata_len;
+		memcpy(esi->ptr, p, a->esidata_len);
+		esi->len = a->esidata_len;
 		o->aa_esidata = esi;
 	}
 	return (o);
+}
+
+/* Delete every object record from id lo up to load_hi, in every column
+ * family keyed by id, with one batch. Records from load_hi on were written
+ * by this run's fetches, which may already be saving while the loader
+ * runs. The bans in the default column family are kept: their format is
+ * Vinyl's, not hogan's. */
+static void
+hogan_db_clear(struct hogan_sc *sc, uint64_t lo)
+{
+	rocksdb_writebatch_t *wb;
+	char lok[8], hik[8], *err = NULL;
+	unsigned u;
+
+	assert(lo < sc->load_hi);
+	hogan_key(lo, lok);
+	hogan_key(sc->load_hi, hik);
+	wb = rocksdb_writebatch_create();
+	for (u = 0; u < HOGAN_OBJ_CFS; u++)
+		rocksdb_writebatch_delete_range_cf(wb, sc->obj_cfs[u], lok,
+		    sizeof lok, hik, sizeof hik);
+	rocksdb_write(sc->db, sc->wopt, wb, &err);
+	rocksdb_writebatch_destroy(wb);
+	if (err != NULL) {
+		fprintf(stderr, "hogan: clearing records in another format: "
+		    "%s\n", err);
+		rocksdb_free(err);
+		HSTAT_ADD(sc, c_persist_fail, 1);
+		return;
+	}
+	fprintf(stderr, "hogan: records in another format, deleted ids %ju "
+	    "to %ju\n", (uintmax_t)lo, (uintmax_t)(sc->load_hi - 1));
+}
+
+/* Move it to the next entry with an 8-byte key, if any, and return its
+ * id. */
+static int
+hogan_iter_id(rocksdb_iterator_t *it, uint64_t *id)
+{
+	const char *k;
+	size_t kl;
+
+	for (; rocksdb_iter_valid(it); rocksdb_iter_next(it)) {
+		k = rocksdb_iter_key(it, &kl);
+		if (kl == 8) {
+			*id = hogan_key_id(k);
+			return (1);
+		}
+	}
+	return (0);
+}
+
+enum hogan_restore {
+	HRS_RESTORED,
+	HRS_DROPPED,	/* records deleted */
+	HRS_FULL,	/* no RAM for the headers: stop loading */
+};
+
+static enum hogan_restore
+hogan_restore_one(struct worker *wrk, struct hogan_sc *sc, uint64_t id,
+    const struct hogan_meta *m, const char *fv, size_t fvl, vtim_real t_now)
+{
+	struct hogan_fixed f;
+	struct hogan_attr a;
+	struct hogan_obj *ho;
+	struct objcore *oc;
+	struct object *o;
+	struct ban *ban = NULL;
+	rocksdb_pinnableslice_t *ps = NULL;
+	const uint8_t *vary = NULL;
+	const char *bv = NULL;
+	size_t bvl = 0;
+	char key[8], *err = NULL;
+
+	memset(&f, 0, sizeof f);
+	memset(&a, 0, sizeof a);
+	if (fv != NULL)
+		vary = hogan_fixed_check(fv, fvl, &f);
+	/* Expiry and ban first, so that a dead object costs no body read. */
+	if (m != NULL && vary != NULL && EXP_WHEN(m) >= t_now)
+		ban = BAN_FindBan(m->ban_t);
+	if (ban != NULL) {
+		hogan_key(id, key);
+		ps = rocksdb_get_pinned_cf(sc->db, sc->ropt, sc->cf_body, key,
+		    sizeof key, &err);
+		if (err != NULL) {
+			fprintf(stderr, "hogan: restoring id %ju: %s\n",
+			    (uintmax_t)id, err);
+			rocksdb_free(err);
+		}
+		if (ps != NULL) {
+			bv = rocksdb_pinnableslice_value(ps, &bvl);
+			if (hogan_attr_check(bv, bvl, vbe64dec(f.fa_len),
+			    &a) == 0)
+				bv = NULL;
+		}
+	}
+	if (bv == NULL) {
+		if (ps != NULL)
+			rocksdb_pinnableslice_destroy(ps);
+		hogan_db_delete(sc, id);
+		return (HRS_DROPPED);
+	}
+
+	ho = calloc(1, sizeof *ho + f.vary_len);
+	AN(ho);
+	ho->magic = HOGAN_OBJ_MAGIC;
+	oc = ObjNew(wrk);
+	o = hogan_restore_object(sc, oc, &f, vary, &a,
+	    (const uint8_t *)bv + sizeof a);
+	rocksdb_pinnableslice_destroy(ps);
+	if (o == NULL) {
+		FREE_OBJ(ho);
+		ObjDestroy(wrk, &oc);
+		return (HRS_FULL);
+	}
+	ho->id = id;
+	memcpy(ho->fa_len, f.fa_len, sizeof ho->fa_len);
+	memcpy(ho->fa_vxid, f.fa_vxid, sizeof ho->fa_vxid);
+	ho->fa_flags = f.fa_flags;
+	if (f.vary_len > 0) {
+		memcpy(ho->vary, vary, f.vary_len);
+		ho->vary_len = f.vary_len;
+	}
+	ho->flags = HO_F_PERSISTED | HO_F_EVICTED | HO_F_SAVED_VALID |
+	    HO_F_FA_FINAL;
+	ho->qstate = HQ_SAVED;
+	oc->stobj->priv2 = (uintptr_t)ho;
+	EXP_COPY(oc, m);
+	/* Not yet visible to events, so no meta stripe needed. */
+	ho->saved_hash = hogan_saved_hash(m->t_origin, m->ttl, m->grace,
+	    m->keep, m->ban_t);
+	oc->oa_present = f.oa_present;
+	oc->refcnt++;
+	HSH_Insert(wrk, f.digest, oc, ban);
+	AN(oc->ban);
+	HSH_DerefBoc(wrk, oc);
+	(void)HSH_DerefObjCore(wrk, &oc);
+	wrk->stats->n_object++;
+	HSTAT_ADD(sc, g_ondisk, 1);
+	return (HRS_RESTORED);
 }
 
 static void *
 hogan_loader(struct worker *wrk, void *priv)
 {
 	struct hogan_sc *sc;
-	struct hogan_obj *ho;
-	struct hogan_meta mbuf, *m;
-	const uint8_t *payload;
-	rocksdb_iterator_t *it;
-	struct objcore *oc;
-	struct object *o;
-	struct ban *ban;
-	const char *k, *v;
-	size_t kl, vl;
+	struct hogan_meta mbuf;
+	rocksdb_iterator_t *it, *fit;
+	enum hogan_rec_check chk;
+	const char *v, *fv;
+	size_t vl, fvl;
 	vtim_real t_now;
-	uint64_t restored = 0, skipped = 0;
+	uint64_t id, fid = 0, restored = 0, skipped = 0;
+	int have_f, cleared = 0, stopped = 0;
 
 	CHECK_OBJ_NOTNULL(wrk, WORKER_MAGIC);
 	CAST_OBJ_NOTNULL(sc, priv, HOGAN_SC_MAGIC);
 
 	t_now = VTIM_real();
 	it = rocksdb_create_iterator_cf(sc->db, sc->ropt, sc->cf_meta);
-	for (rocksdb_iter_seek_to_first(it); rocksdb_iter_valid(it);
+	fit = rocksdb_create_iterator_cf(sc->db, sc->ropt, sc->cf_fixed);
+	rocksdb_iter_seek_to_first(fit);
+	have_f = hogan_iter_id(fit, &fid);
+	for (rocksdb_iter_seek_to_first(it); hogan_iter_id(it, &id);
 	    rocksdb_iter_next(it)) {
-		if (sc->closing)
+		if (sc->closing) {
+			stopped = 1;
 			break;
-		k = rocksdb_iter_key(it, &kl);
-		v = rocksdb_iter_value(it, &vl);
-		if (kl != 8)
-			continue;
-		payload = hogan_meta_check(v, vl, &mbuf);
-		/* Such a Vary never gets a stub, so it was never saved. */
-		if (payload != NULL && mbuf.vary_len > UINT16_MAX)
-			payload = NULL;
-		m = payload != NULL ? &mbuf : NULL;
-		ban = NULL;
-		if (m != NULL && EXP_WHEN(m) >= t_now)
-			ban = BAN_FindBan(m->ban_t);
-		if (ban == NULL) {
-			hogan_db_delete(sc, hogan_key_id(k));
+		}
+		if (id >= sc->load_hi)
+			break;
+		/* Counted, so c_restore_skip says how much was cleared. */
+		if (cleared) {
 			skipped++;
 			continue;
 		}
-		ho = calloc(1, sizeof *ho + m->vary_len);
-		AN(ho);
-		ho->magic = HOGAN_OBJ_MAGIC;
-		oc = ObjNew(wrk);
-		o = hogan_restore_object(sc, oc, m, payload);
-		if (o == NULL) {
+		v = rocksdb_iter_value(it, &vl);
+		chk = hogan_meta_check(v, vl, &mbuf);
+		/* Ids only grow, so a database written in another format
+		 * has all its records below this run's and the first one
+		 * is enough to tell. The rest of the range goes in one
+		 * batch rather than one write per object. */
+		if (chk == HRC_FORMAT) {
+			hogan_db_clear(sc, id);
+			cleared = 1;
+			skipped++;
+			continue;
+		}
+		/* A fixed record below id has lost its meta record. */
+		while (have_f && fid < id) {
+			hogan_db_delete(sc, fid);
+			rocksdb_iter_next(fit);
+			have_f = hogan_iter_id(fit, &fid);
+		}
+		fv = NULL;
+		fvl = 0;
+		if (have_f && fid == id)
+			fv = rocksdb_iter_value(fit, &fvl);
+		switch (hogan_restore_one(wrk, sc, id,
+		    chk == HRC_OK ? &mbuf : NULL, fv, fvl, t_now)) {
+		case HRS_RESTORED:
+			restored++;
+			break;
+		case HRS_DROPPED:
+			skipped++;
+			break;
+		case HRS_FULL:
 			/* RAM is full of headers. The rest stay on disk
 			 * and are tried again at the next start. */
-			FREE_OBJ(ho);
-			ObjDestroy(wrk, &oc);
 			skipped++;
+			stopped = 1;
 			break;
 		}
-		ho->id = hogan_key_id(k);
-		/* The stored length rather than OA_LEN, because it is what
-		 * the reload checks the body against. They are equal for
-		 * every record hogan writes. */
-		vbe64enc(ho->fa_len, m->body_len);
-		memcpy(ho->fa_vxid, o->fa_vxid, sizeof ho->fa_vxid);
-		ho->fa_flags = o->fa_flags[0];
-		if (m->vary_len > 0) {
-			memcpy(ho->vary, o->va_vary, m->vary_len);
-			ho->vary_len = (uint16_t)m->vary_len;
+		if (stopped)
+			break;
+		/* Only now: fv points into the iterator. */
+		if (fv != NULL) {
+			rocksdb_iter_next(fit);
+			have_f = hogan_iter_id(fit, &fid);
 		}
-		ho->flags = HO_F_PERSISTED | HO_F_EVICTED | HO_F_SAVED_VALID |
-		    HO_F_FA_FINAL;
-		ho->qstate = HQ_SAVED;
-		oc->stobj->priv2 = (uintptr_t)ho;
-		EXP_COPY(oc, m);
-		/* Not yet visible to events, so no meta stripe needed. */
-		ho->saved_hash = hogan_saved_hash(m->t_origin, m->ttl,
-		    m->grace, m->keep, m->ban_t);
-		oc->oa_present = m->oa_present;
-		oc->refcnt++;
-		HSH_Insert(wrk, m->digest, oc, ban);
-		AN(oc->ban);
-		HSH_DerefBoc(wrk, oc);
-		(void)HSH_DerefObjCore(wrk, &oc);
-		wrk->stats->n_object++;
-		HSTAT_ADD(sc, g_ondisk, 1);
-		restored++;
 	}
+	/* Fixed records above the last meta record have lost theirs too. */
+	if (!stopped && !cleared) {
+		while (have_f && fid < sc->load_hi) {
+			hogan_db_delete(sc, fid);
+			rocksdb_iter_next(fit);
+			have_f = hogan_iter_id(fit, &fid);
+		}
+	}
+	rocksdb_iter_destroy(fit);
 	rocksdb_iter_destroy(it);
 	HSTAT_ADD(sc, c_restored, restored);
 	HSTAT_ADD(sc, c_restore_skip, skipped);
@@ -1962,13 +2272,15 @@ hogan_loader(struct worker *wrk, void *priv)
 static void
 hogan_db_open(struct hogan_sc *sc)
 {
-	const char *cf_names[3] = { "default", "meta", "body" };
-	const rocksdb_options_t *cf_opts[3];
-	rocksdb_column_family_handle_t *cfh[3];
+	const char *cf_names[4] = { "default", "meta", "fixed", "body" };
+	const rocksdb_options_t *cf_opts[4];
+	rocksdb_column_family_handle_t *cfh[4];
 	rocksdb_iterator_t *it;
-	const char *k;
-	size_t kl;
-	char *err = NULL;
+	const char *k, *v;
+	size_t kl, vl;
+	char *err = NULL, mkey[8];
+	uint64_t mark = 0;
+	unsigned u;
 
 	sc->cache = rocksdb_cache_create_lru(sc->blockcache);
 	sc->bbto = rocksdb_block_based_options_create();
@@ -1989,9 +2301,15 @@ hogan_db_open(struct hogan_sc *sc)
 	rocksdb_options_set_use_direct_reads(sc->dbopt,
 	    (unsigned char)sc->direct_reads);
 
+	/* Meta and fixed records are 40 and 60 bytes plus Vary, so an
+	 * eighth of the body's write buffer each is plenty. */
 	sc->metaopt = rocksdb_options_create_copy(sc->dbopt);
-	rocksdb_options_set_write_buffer_size(sc->metaopt, sc->memtable / 4);
+	rocksdb_options_set_write_buffer_size(sc->metaopt, sc->memtable / 8);
 	rocksdb_options_set_max_write_buffer_number(sc->metaopt, 2);
+
+	sc->fixedopt = rocksdb_options_create_copy(sc->dbopt);
+	rocksdb_options_set_write_buffer_size(sc->fixedopt, sc->memtable / 8);
+	rocksdb_options_set_max_write_buffer_number(sc->fixedopt, 2);
 
 	sc->bodyopt = rocksdb_options_create_copy(sc->dbopt);
 	rocksdb_options_set_write_buffer_size(sc->bodyopt, sc->memtable);
@@ -2007,9 +2325,13 @@ hogan_db_open(struct hogan_sc *sc)
 
 	cf_opts[0] = sc->dbopt;
 	cf_opts[1] = sc->metaopt;
-	cf_opts[2] = sc->bodyopt;
+	cf_opts[2] = sc->fixedopt;
+	cf_opts[3] = sc->bodyopt;
 
-	sc->db = rocksdb_open_column_families(sc->dbopt, sc->path, 3, cf_names,
+	/* RocksDB refuses to open a database without naming every column
+	 * family it has, so a build without "fixed" cannot open one this
+	 * build has written. */
+	sc->db = rocksdb_open_column_families(sc->dbopt, sc->path, 4, cf_names,
 	    cf_opts, cfh, &err);
 	if (err != NULL) {
 		fprintf(stderr, "hogan: rocksdb_open(%s): %s\n", sc->path, err);
@@ -2017,24 +2339,62 @@ hogan_db_open(struct hogan_sc *sc)
 	}
 	sc->cf_default = cfh[0];
 	sc->cf_meta = cfh[1];
-	sc->cf_body = cfh[2];
+	sc->cf_fixed = cfh[2];
+	sc->cf_body = cfh[3];
+	sc->obj_cfs[0] = sc->cf_meta;
+	sc->obj_cfs[1] = sc->cf_fixed;
+	sc->obj_cfs[2] = sc->cf_body;
 
 	sc->wopt = rocksdb_writeoptions_create();
 	rocksdb_writeoptions_set_sync(sc->wopt, sc->sync);
 	sc->ropt = rocksdb_readoptions_create();
 	rocksdb_readoptions_set_verify_checksums(sc->ropt, 1);
 
-	/* Ids carry on from the newest saved object. */
-	it = rocksdb_create_iterator_cf(sc->db, sc->ropt, sc->cf_meta);
-	rocksdb_iter_seek_to_last(it);
-	if (rocksdb_iter_valid(it)) {
-		k = rocksdb_iter_key(it, &kl);
-		if (kl == 8)
-			sc->next_id = hogan_key_id(k) + 1;
+	/* Ids carry on from the id mark, or from the newest record if that
+	 * is higher: a database from a build without the mark has none. */
+	v = rocksdb_get_cf(sc->db, sc->ropt, sc->cf_default, hogan_idmark_key,
+	    sizeof hogan_idmark_key - 1, &vl, &err);
+	if (err != NULL) {
+		fprintf(stderr, "hogan: reading the id mark: %s\n", err);
+		WRONG("hogan: cannot read the id mark");
 	}
-	rocksdb_iter_destroy(it);
+	if (v != NULL) {
+		if (vl == 8)
+			mark = hogan_key_id(v);
+		rocksdb_free((void *)(uintptr_t)v);
+	}
+	sc->next_id = mark;
+	for (u = 0; u < HOGAN_OBJ_CFS; u++) {
+		it = rocksdb_create_iterator_cf(sc->db, sc->ropt,
+		    sc->obj_cfs[u]);
+		rocksdb_iter_seek_to_last(it);
+		if (rocksdb_iter_valid(it)) {
+			k = rocksdb_iter_key(it, &kl);
+			if (kl == 8 && hogan_key_id(k) >= sc->next_id)
+				sc->next_id = hogan_key_id(k) + 1;
+		}
+		rocksdb_iter_destroy(it);
+	}
 	if (sc->next_id == 0)
 		sc->next_id = 1;
+	/* Written now if the keys are ahead of it: the loader may clear
+	 * those records, and without the mark the next start would issue
+	 * their ids again. Not in the clear's batch, because by then the
+	 * writer may have moved the mark further. */
+	if (mark < sc->next_id) {
+		hogan_key(sc->next_id, mkey);
+		rocksdb_put_cf(sc->db, sc->wopt, sc->cf_default,
+		    hogan_idmark_key, sizeof hogan_idmark_key - 1, mkey,
+		    sizeof mkey, &err);
+		if (err != NULL) {
+			fprintf(stderr, "hogan: writing the id mark: %s\n", err);
+			WRONG("hogan: cannot write the id mark");
+		}
+	}
+	sc->load_hi = sc->next_id;
+	/* The first save writes the mark a block ahead. */
+	sc->id_mark = sc->next_id;
+	sc->id_mark_written = sc->next_id;
 }
 
 /*--------------------------------------------------------------------
