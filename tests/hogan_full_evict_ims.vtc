@@ -1,4 +1,4 @@
-vtest "hogan evict_attrs=1: a conditional fetch revalidates an evicted stale object"
+vtest "hogan: a conditional fetch revalidates an evicted stale object"
 
 # Two objects with ETag and Last-Modified, TTL 1 s and keep 1 h, one of them
 # gzipped. Both are pushed out whole and go stale. The next request for
@@ -37,7 +37,7 @@ server s2 -repeat 2 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M,evict_attrs=1,stub_reads=${stub_reads}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M" \
 	-vcl+backend {
 	sub vcl_recv {
 		if (req.url ~ "^/push") {

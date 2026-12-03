@@ -1,4 +1,4 @@
-vtest "hogan evict_attrs=1: one URL with many variants, some in RAM and some stubs"
+vtest "hogan: one URL with many variants, some in RAM and some stubs"
 
 # /m has six variants on two headers (Vary: X-A, X-B), one of them for a
 # request without X-B. All six are pushed out whole, then the first three
@@ -48,7 +48,7 @@ server s2 -repeat 2 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M,evict_attrs=1,stub_reads=${stub_reads}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M" \
 	-vcl+backend {
 	sub vcl_recv {
 		if (req.url ~ "^/push") {

@@ -65,10 +65,10 @@
 	:oneliner:	Reloads that went over the RAM size
 
 	A body had to be read back for a delivery whose headers were already
-	sent, and dropping other objects did not make room for it. With
-	evict_attrs=1 this also counts attribute reloads, which never drop
-	anything and go over the RAM size whenever it is full. Counted once
-	per reload, however many allocations it made.
+	sent, and dropping other objects did not make room for it. This also
+	counts attribute reloads, which never drop anything and go over the
+	RAM size whenever it is full. Counted once per reload, however many
+	allocations it made.
 
 .. vinyl_vsc:: g_overcommit_bytes
 	:type:	gauge
@@ -104,8 +104,8 @@
 	:level:	info
 	:oneliner:	Saved objects with nothing in RAM but hogan's stub
 
-	Only with evict_attrs=1. Their headers and other attributes are read
-	back from disk when they are needed.
+	Their headers and other attributes are read back from disk when they
+	are needed.
 
 .. vinyl_vsc:: c_persist
 	:type:	counter
@@ -241,16 +241,16 @@
 	:level:	info
 	:oneliner:	Objects dropped from RAM whole
 
-	With evict_attrs=1: struct object, its headers and its ESI data were
-	freed along with any body still in RAM (that body counts in c_evict
-	too), leaving only the stub.
+	struct object, its headers and its ESI data were freed along with any
+	body still in RAM (that body counts in c_evict too), leaving only the
+	stub.
 
 .. vinyl_vsc:: c_attr_reload
 	:type:	counter
 	:level:	info
 	:oneliner:	Stubs whose attributes were read back
 
-	With evict_attrs=1. A delivery reads the body in the same read
+	A delivery reads the body in the same read
 	(c_attr_reload_body); a lookup-time ban check, the ban lurker or a
 	VCL read of obj.http reads the attributes only.
 
@@ -275,42 +275,6 @@
 
 	A stub's record could not be read, so it was rebuilt as an empty 503
 	response and expired. Also counted in c_reload_fail.
-
-.. vinyl_vsc:: c_stub_read
-	:type:	counter
-	:level:	info
-	:oneliner:	Fixed records read for a stub's Vary, length or flags
-
-	Measurement only, with stub_reads=disk: the reads a build without the
-	stub's copies would need. The stub still answers.
-
-.. vinyl_vsc:: c_stub_read_ns
-	:type:	counter
-	:level:	info
-	:oneliner:	Nanoseconds spent in c_stub_read reads
-
-	Monotonic clock, around the Get. Divide by c_stub_read for the mean.
-
-.. vinyl_vsc:: c_stub_read_vary
-	:type:	counter
-	:level:	info
-	:oneliner:	Fixed records read for a stub's Vary
-
-	Part of c_stub_read. At Vinyl 8b4fcbe36 only the lookup reads Vary,
-	under the objhead lock, so these are the reads a lookup waits for.
-
-.. vinyl_vsc:: c_stub_read_vary_ns
-	:type:	counter
-	:level:	info
-	:oneliner:	Nanoseconds spent in c_stub_read_vary reads
-
-.. vinyl_vsc:: c_stub_read_fail
-	:type:	counter
-	:level:	info
-	:oneliner:	c_stub_read reads that failed or found no usable record
-
-	The stub answered anyway; a build without it would need a
-	placeholder.
 
 .. vinyl_vsc:: c_reload
 	:type:	counter

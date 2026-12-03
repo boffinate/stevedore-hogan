@@ -1,4 +1,4 @@
-vtest "hogan evict_attrs=1: a panic on a stub prints the stub, and the object survives the restart"
+vtest "hogan: a panic on a stub prints the stub, and the object survives the restart"
 
 # /a is pushed out whole. Its vcl_hit panics before anything has read its
 # headers, so the object is still a stub: the panic shows hogan's line
@@ -21,7 +21,7 @@ server s2 -repeat 2 {
 vinyl v1 -jail "-jnone" \
 	-arg "-p feature=+no_coredump" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M,evict_attrs=1,stub_reads=${stub_reads}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M" \
 	-vcl+backend {
 	import vtc;
 

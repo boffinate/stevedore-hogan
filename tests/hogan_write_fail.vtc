@@ -30,7 +30,7 @@ server s10 -repeat 4 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M,evict_attrs=1,test_write_fail=${tmpdir}/wfail" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M,test_write_fail=${tmpdir}/wfail" \
 	-vcl+backend {
 	sub vcl_recv {
 		if (req.method == "PURGE") {

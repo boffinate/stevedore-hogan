@@ -7,7 +7,7 @@ vtest "hogan: ESI and gzip flags are served from hogan's copy, also after the bo
 # objects push the bodies out against 1 MiB of RAM, and every hit after
 # that reads them back from disk. Last, after a restart, the same requests
 # and a client If-Modified-Since check the gzip bits, ESI data and
-# last-modified time the loader read from the attribute block.
+# last-modified time read back from the attribute block.
 
 shell {exec 2>/dev/null; yes 01234567 | tr -d '\n' | head -c 614400 > ${tmpdir}/big.bin}
 
@@ -31,7 +31,7 @@ server s1 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M,evict_attrs=${evict_attrs},stub_reads=${stub_reads}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M" \
 	-arg "-pfeature=+esi_disable_xml_check" \
 	-vcl+backend {
 	sub vcl_backend_response {

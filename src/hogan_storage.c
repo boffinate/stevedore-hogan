@@ -14,13 +14,12 @@
  * hogan_attr below. The default column family holds the bans and the id
  * mark.
  *
- * When RAM is full, the body of an idle saved object is dropped and read back
- * from RocksDB on its next delivery. By default headers and the objcore stay
- * in RAM, so lookup, Vary, the ban lurker and the expiry thread never wait
- * for disk. With evict_attrs=1 struct object and its attributes are dropped
- * too, leaving only struct hogan_obj (the stub) next to the objcore; VXID,
- * Vary, length and flags are served from the stub, and any other attribute
- * is read back from disk when it is asked for.
+ * When RAM is full, an idle saved object is dropped whole: its body, struct
+ * object with its headers, and its ESI data. Only struct hogan_obj (the stub)
+ * stays next to the objcore. VXID, Vary, length and flags are served from
+ * the stub, so lookup and the expiry thread never wait for disk; any other
+ * attribute is read back from RocksDB when it is asked for, and the body on
+ * the next delivery.
  *
  * Writes happen behind the request path: finished objects, metadata changes
  * and deletes go into one FIFO queue, and a single writer thread turns them
@@ -57,13 +56,6 @@
  *   linger=<µs>		how long the writer lets a short batch fill up,
  *			from the arrival of its first record (default
  *			1000; 0 turns it off)
- *   evict_attrs=0|1	drop whole objects, not only bodies (default 0)
- *   stub_reads=record|disk
- *			measurement only, needs evict_attrs=1: with disk,
- *			every read of OA_VARY, OA_LEN or OA_FLAGS on a stub
- *			first reads its CF fixed record, and OA_VXID of a stub
- *			is 0, as a build without the stub's copies would have
- *			to (default record)
  *   test_read_fail=<n>	HOGAN_DEBUG builds only: the n-th RocksDB read of a
  *			reload, counted from 1, fails as if RocksDB had
  *			returned an error
@@ -77,10 +69,10 @@
  * and block cache come on top: up to 3.5 x memtable + blockcache (912M at
  * 2G with the defaults, 128M at 256M), plus the batch being written (up to
  * the queue size in body copies) and Vinyl's own memory. A body reload that
- * cannot get room by dropping bodies goes over the RAM size (c_overcommit)
- * by about the bodies being delivered; later allocations drop bodies to win
- * it back. With evict_attrs=1 attributes read back for a lookup or a ban
- * also go over it, and the writer thread wins that back.
+ * cannot get room by dropping objects goes over the RAM size (c_overcommit)
+ * by about the bodies being delivered; later allocations drop objects to
+ * win it back. Attributes read back for a lookup or a ban also go over it,
+ * and the writer thread wins that back.
  */
 
 #include "config.h"
@@ -228,10 +220,9 @@ struct hogan_obj {
 };
 
 /* Only while something of the object can be evicted: made with the
- * hogan_obj, freed by an eviction, made again by a reload. With
- * evict_attrs=0 that is while the body is in RAM; with evict_attrs=1 also
- * while struct object is in RAM without its body. An object with nothing
- * in RAM to evict costs just its hogan_obj. */
+ * hogan_obj, freed by an eviction, made again by a reload. That is while
+ * struct object is in RAM, with or without its body. An object with
+ * nothing in RAM to evict costs just its hogan_obj. */
 struct hogan_res {
 	struct objcore		*oc;
 	VTAILQ_ENTRY(hogan_res)	list;		/* res_list, under res_mtx */
@@ -257,8 +248,6 @@ struct hogan_sc {
 	uint64_t		min_blob;
 	int			sync;
 	int			direct_reads;
-	int			evict_attrs;
-	int			stub_reads_disk;
 	int			max_open_files;
 #ifdef HOGAN_DEBUG
 	uint64_t		test_read_fail;
@@ -276,8 +265,8 @@ struct hogan_sc {
 	pthread_mutex_t		res_mtx;
 	VTAILQ_HEAD(, hogan_res) res_list;
 
-	/* Serialise reloads of one object, and with evict_attrs=1 its
-	 * eviction (trylocked) and the OEV_EXPIRE mark. Held across a RocksDB
+	/* Serialise reloads of one object, its eviction (trylocked) and the
+	 * OEV_EXPIRE mark. Held across a RocksDB
 	 * read and hogan_alloc_ram(). An attribute reload takes it under
 	 * oh->mtx, so whoever holds it must never wait for an oh->mtx. */
 	pthread_mutex_t		stripes[HOGAN_STRIPES];
@@ -728,7 +717,7 @@ hogan_free_space(const struct stevedore *stv)
 /*--------------------------------------------------------------------
  * Dropping objects from RAM
  *
- * Only a saved object with no user but the expiry thread may lose its body.
+ * Only a saved object with no user but the expiry thread may be dropped.
  * Every reader of a body (delivery, ESI, conditional fetch) holds a
  * reference, and references are taken under oh->mtx. The one remaining
  * reference must be the expiry reference: once an object is killed or
@@ -737,7 +726,7 @@ hogan_free_space(const struct stevedore *stv)
  * reference is dropped, so seeing it set under oh->mtx with refcnt == 1
  * means nobody is reading the body and nobody can start until we unlock.
  *
- * With evict_attrs=1 struct object goes too, and that rule is not enough on
+ * struct object goes with the body, and for that the rule is not enough on
  * its own, because the expiry thread clears OC_EF_REFD without oh->mtx and
  * then reads the object holding nothing but its reference:
  *  - its ObjGetXID() is served from the stub, never from struct object;
@@ -835,20 +824,17 @@ hogan_evict(struct hogan_sc *sc, size_t want, int *more)
 			hogan_evict_keep(sc, res, &kept);
 			continue;
 		}
-		stripe = NULL;
-		if (sc->evict_attrs) {
-			stripe = &sc->stripes[ho->id % HOGAN_STRIPES];
-			if (pthread_mutex_trylock(stripe)) {
-				Lck_Unlock(&oh->mtx);
-				hogan_evict_keep(sc, res, &kept);
-				continue;
-			}
-			if (hogan_flags(ho) & HO_F_EXPIRING) {
-				PTOK(pthread_mutex_unlock(stripe));
-				Lck_Unlock(&oh->mtx);
-				hogan_evict_keep(sc, res, &kept);
-				continue;
-			}
+		stripe = &sc->stripes[ho->id % HOGAN_STRIPES];
+		if (pthread_mutex_trylock(stripe)) {
+			Lck_Unlock(&oh->mtx);
+			hogan_evict_keep(sc, res, &kept);
+			continue;
+		}
+		if (hogan_flags(ho) & HO_F_EXPIRING) {
+			PTOK(pthread_mutex_unlock(stripe));
+			Lck_Unlock(&oh->mtx);
+			hogan_evict_keep(sc, res, &kept);
+			continue;
 		}
 		CAST_OBJ_NOTNULL(o, oc->stobj->priv, OBJECT_MAGIC);
 		body = !(hogan_flags(ho) & HO_F_EVICTED);
@@ -858,27 +844,22 @@ hogan_evict(struct hogan_sc *sc, size_t want, int *more)
 		hogan_res_set(ho, NULL);
 		hogan_flag_clear(ho, HO_F_LISTED);
 		hogan_flag_set(ho, HO_F_EVICTED);
-		if (stripe != NULL) {
-			/* sml_objfree()'s work, minus what the stub path of
-			 * hogan_objfree() does later: the LRU, stobj and
-			 * n_object. */
-			if (o->aa_esidata != NULL) {
-				CHECK_OBJ(o->aa_esidata, STORAGE_MAGIC);
-				freed += o->aa_esidata->space;
-				VTAILQ_INSERT_TAIL(&victims, o->aa_esidata,
-				    list);
-			}
-			st = o->objstore;
-			CHECK_OBJ_NOTNULL(st, STORAGE_MAGIC);
-			freed += st->space;
-			FINI_OBJ(o);
-			__atomic_store_n(&oc->stobj->priv, NULL,
-			    __ATOMIC_RELEASE);
-			hogan_flag_set(ho, HO_F_STUB);
-			VTAILQ_INSERT_TAIL(&victims, st, list);
-			PTOK(pthread_mutex_unlock(stripe));
-			nattr++;
+		/* sml_objfree()'s work, minus what the stub path of
+		 * hogan_objfree() does later: the LRU, stobj and n_object. */
+		if (o->aa_esidata != NULL) {
+			CHECK_OBJ(o->aa_esidata, STORAGE_MAGIC);
+			freed += o->aa_esidata->space;
+			VTAILQ_INSERT_TAIL(&victims, o->aa_esidata, list);
 		}
+		st = o->objstore;
+		CHECK_OBJ_NOTNULL(st, STORAGE_MAGIC);
+		freed += st->space;
+		FINI_OBJ(o);
+		__atomic_store_n(&oc->stobj->priv, NULL, __ATOMIC_RELEASE);
+		hogan_flag_set(ho, HO_F_STUB);
+		VTAILQ_INSERT_TAIL(&victims, st, list);
+		PTOK(pthread_mutex_unlock(stripe));
+		nattr++;
 		Lck_Unlock(&oh->mtx);
 		if (body) {
 			bytes += hogan_body_len(ho);
@@ -1964,8 +1945,7 @@ hogan_ensure_body(struct worker *wrk, struct objcore *oc)
 	CAST_OBJ_NOTNULL(o, hogan_priv(oc), OBJECT_MAGIC);
 
 	/* An attribute reload may have listed the object already. Eviction
-	 * cannot free that hogan_res while we hold the stripe, and with
-	 * evict_attrs=0 there is none. */
+	 * cannot free that hogan_res while we hold the stripe. */
 	res = hogan_res_of(ho);
 	if (res == NULL) {
 		/* Before the read, so that a failed malloc costs no I/O. */
@@ -2093,8 +2073,7 @@ hogan_setattr(struct worker *wrk, struct objcore *oc, enum obj_attr attr,
 /* Test builds: what the stub serves must be what SML would have, when
  * there is a struct object to compare with. The expiry thread reads the
  * VXID holding no lock and only its own reference, which eviction may
- * drop struct object under, so with evict_attrs=1 the VXID is never
- * compared. Every other caller holds a reference or oh->mtx, so struct
+ * drop struct object under, so the VXID is never compared. Every other caller holds a reference or oh->mtx, so struct
  * object cannot go away during the compare. */
 static void
 hogan_check_attr(struct worker *wrk, struct objcore *oc,
@@ -2103,7 +2082,7 @@ hogan_check_attr(struct worker *wrk, struct objcore *oc,
 	const void *q;
 	ssize_t ql = -1;
 
-	if (attr == OA_VXID && hogan_sc_of(oc)->evict_attrs)
+	if (attr == OA_VXID)
 		return;
 	if (hogan_priv(oc) == NULL)
 		return;
@@ -2118,97 +2097,25 @@ hogan_check_attr(struct worker *wrk, struct objcore *oc,
 }
 #endif
 
-/* stub_reads=disk, a measurement: the read a build without the stub's
- * copies of VXID, Vary, LEN and FLAGS would need before it could answer for
- * an object with nothing in RAM, which is one Get of the object's CF fixed
- * record. It goes through the same read options as every other read, so
- * direct_reads and the block cache apply, and hogan caches nothing of it.
- * The value is checked and thrown away; the caller answers from the stub
- * as usual. A failed read is counted and the caller still answers from the
- * stub, where a real build would have to make up a placeholder. Never
- * through hogan_read(), so test_read_fail keeps counting reloads only.
- *
- * At Vinyl 8b4fcbe36 the only reader of OA_VARY is hsh_vry_match(), which
- * only HSH_Lookup() calls, under oh->mtx; no LEN or FLAGS read of a stub
- * happens in lookup. So the Vary reads, counted on their own, are the
- * reads a lookup waits for. wrk->cur_method cannot tell: it keeps the
- * value of the worker's last VCL call, and a request coming back from the
- * waiting list runs its lookup on another worker without calling VCL. */
-static void
-hogan_stub_read(struct worker *wrk, struct hogan_sc *sc,
-    const struct hogan_obj *ho, int vary)
-{
-	rocksdb_pinnableslice_t *ps;
-	struct hogan_fixed f;
-	struct timespec t0, t1;
-	const char *v;
-	size_t vl = 0;
-	char key[8], *err = NULL;
-	uint64_t ns;
-	int ok = 0;
-
-	hogan_key(ho->id, key);
-	AZ(clock_gettime(CLOCK_MONOTONIC, &t0));
-	ps = rocksdb_get_pinned_cf(sc->db, sc->ropt, sc->cf_fixed, key,
-	    sizeof key, &err);
-	if (err == NULL && ps != NULL) {
-		v = rocksdb_pinnableslice_value(ps, &vl);
-		ok = hogan_fixed_check(v, vl, &f) != NULL &&
-		    f.vary_len == ho->vary_len;
-	}
-	if (ps != NULL)
-		rocksdb_pinnableslice_destroy(ps);
-	AZ(clock_gettime(CLOCK_MONOTONIC, &t1));
-	ns = (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000000000ULL +
-	    (uint64_t)t1.tv_nsec - (uint64_t)t0.tv_nsec;
-
-	HSTAT_ADD(sc, c_stub_read, 1);
-	HSTAT_ADD(sc, c_stub_read_ns, ns);
-	if (vary) {
-		HSTAT_ADD(sc, c_stub_read_vary, 1);
-		HSTAT_ADD(sc, c_stub_read_vary_ns, ns);
-	}
-	if (ok)
-		return;
-	HSTAT_ADD(sc, c_stub_read_fail, 1);
-	if (err != NULL) {
-		hogan_log(wrk, "hogan: id %ju: fixed record read: %s",
-		    (uintmax_t)ho->id, err);
-		rocksdb_free(err);
-	} else {
-		hogan_log(wrk, "hogan: id %ju: no usable fixed record",
-		    (uintmax_t)ho->id);
-	}
-}
-
-/* What a build without the stub's copy would have to answer. */
-static const uint8_t hogan_vxid_none[8];
-
 static const void * v_matchproto_(objgetattr_f)
 hogan_getattr(struct worker *wrk, struct objcore *oc, enum obj_attr attr,
     ssize_t *len)
 {
-	struct hogan_sc *sc;
 	struct hogan_obj *ho;
 	const void *p;
 	ssize_t dummy, l;
-	int disk;
 
 	if (oc->stobj->priv2 == 0)
 		return (SML_methods.objgetattr(wrk, oc, attr, len));
 	ho = hogan_ho(oc);
-	sc = hogan_sc_of(oc);
-	disk = sc->stub_reads_disk && (hogan_flags(ho) & HO_F_STUB);
 	if (len == NULL)
 		len = &dummy;
 	switch (attr) {
 	case OA_VXID:
-		p = disk ? hogan_vxid_none : ho->fa_vxid;
+		p = ho->fa_vxid;
 		l = sizeof ho->fa_vxid;
 		break;
 	case OA_VARY:
-		if (disk)
-			hogan_stub_read(wrk, sc, ho, 1);
 		/* As SML: no Vary is NULL, and *len is left alone. */
 		p = ho->vary_len > 0 ? ho->vary : NULL;
 		l = ho->vary_len;
@@ -2217,8 +2124,6 @@ hogan_getattr(struct worker *wrk, struct objcore *oc, enum obj_attr attr,
 	case OA_FLAGS:
 		if (!(hogan_flags(ho) & HO_F_FA_FINAL))
 			return (SML_methods.objgetattr(wrk, oc, attr, len));
-		if (disk)
-			hogan_stub_read(wrk, sc, ho, 0);
 		if (attr == OA_LEN) {
 			p = ho->fa_len;
 			l = sizeof ho->fa_len;
@@ -2766,65 +2671,11 @@ hogan_load_bans(struct hogan_sc *sc)
 
 /*--------------------------------------------------------------------
  * Startup: recreate an objcore for every saved object. CF meta and CF fixed
- * are read in one pass, in step, since both are keyed by id. With
- * evict_attrs=1 that is all: each object comes back as a stub and nothing
- * is charged to the RAM size. With evict_attrs=0 headers and ESI data come
- * back into RAM from the attribute block at the front of the object's CF
- * body value, with one Get that reads the body too, until RAM is full.
- * Bodies stay on disk until first delivery.
+ * are read in one pass, in step, since both are keyed by id, and each object
+ * comes back as a stub, with nothing charged to the RAM size and no body
+ * Get: a restart costs a scan of those two column families. Attributes and
+ * body are read back at first use.
  */
-
-static struct object *
-hogan_restore_object(struct hogan_sc *sc, struct objcore *oc,
-    const struct hogan_fixed *f, const uint8_t *vary,
-    const struct hogan_attr *a, const uint8_t *p)
-{
-	struct storage *st, *esi = NULL;
-	struct object *o;
-	size_t ltot;
-
-	ltot = sizeof *o + f->vary_len + a->headers_len;
-	st = hogan_alloc(sc->stv, ltot);
-	if (st == NULL)
-		return (NULL);
-	if (a->esidata_len > 0) {
-		esi = hogan_alloc(sc->stv, a->esidata_len);
-		if (esi == NULL) {
-			hogan_free(st);
-			return (NULL);
-		}
-	}
-	o = SML_MkObject(sc->stv, oc, st->ptr);
-	CHECK_OBJ_NOTNULL(o, OBJECT_MAGIC);
-	st->len = sizeof *o;
-	o->objstore = st;
-
-	memcpy(o->fa_len, f->fa_len, sizeof o->fa_len);
-	memcpy(o->fa_vxid, f->fa_vxid, sizeof o->fa_vxid);
-	o->fa_flags[0] = f->fa_flags;
-	memcpy(o->fa_gzipbits, a->fa_gzipbits, sizeof o->fa_gzipbits);
-	memcpy(o->fa_lastmodified, a->fa_lastmodified,
-	    sizeof o->fa_lastmodified);
-	if (f->vary_len > 0) {
-		o->va_vary = st->ptr + st->len;
-		memcpy(o->va_vary, vary, f->vary_len);
-		o->va_vary_len = f->vary_len;
-		st->len += f->vary_len;
-	}
-	if (a->headers_len > 0) {
-		o->va_headers = st->ptr + st->len;
-		memcpy(o->va_headers, p, a->headers_len);
-		o->va_headers_len = a->headers_len;
-		st->len += a->headers_len;
-		p += a->headers_len;
-	}
-	if (esi != NULL) {
-		memcpy(esi->ptr, p, a->esidata_len);
-		esi->len = a->esidata_len;
-		o->aa_esidata = esi;
-	}
-	return (o);
-}
 
 /* Delete every object record from id lo up to load_hi, in every column
  * family keyed by id, with one batch. Records from load_hi on were written
@@ -2876,81 +2727,38 @@ hogan_iter_id(rocksdb_iterator_t *it, uint64_t *id)
 	return (0);
 }
 
-enum hogan_restore {
-	HRS_RESTORED,
-	HRS_DROPPED,	/* records deleted */
-	HRS_FULL,	/* no RAM for the headers: stop loading */
-};
-
-static enum hogan_restore
+/* Returns 0 when the object is dead or its records unusable, and its records
+ * were deleted. */
+static int
 hogan_restore_one(struct worker *wrk, struct hogan_sc *sc, uint64_t id,
     const struct hogan_meta *m, const char *fv, size_t fvl, vtim_real t_now)
 {
 	struct hogan_fixed f;
-	struct hogan_attr a;
 	struct hogan_obj *ho;
 	struct objcore *oc;
-	struct object *o;
 	struct ban *ban = NULL;
-	rocksdb_pinnableslice_t *ps = NULL;
 	const uint8_t *vary = NULL;
-	const char *bv = NULL;
-	size_t bvl = 0;
-	char key[8], *err = NULL;
 
 	memset(&f, 0, sizeof f);
-	memset(&a, 0, sizeof a);
 	if (fv != NULL)
 		vary = hogan_fixed_check(fv, fvl, &f);
-	/* Expiry and ban first, so that a dead object costs no body read. */
 	if (m != NULL && vary != NULL && EXP_WHEN(m) >= t_now)
 		ban = BAN_FindBan(m->ban_t);
-	/* With evict_attrs=1 the object comes back as a stub, from the meta
-	 * and fixed records alone, so a restart costs a scan of those and no
-	 * body Get. A body record that cannot be read then shows at the
-	 * first use, as a placeholder, rather than here. */
-	if (ban != NULL && !sc->evict_attrs) {
-		hogan_key(id, key);
-		ps = rocksdb_get_pinned_cf(sc->db, sc->ropt, sc->cf_body, key,
-		    sizeof key, &err);
-		if (err != NULL) {
-			fprintf(stderr, "hogan: restoring id %ju: %s\n",
-			    (uintmax_t)id, err);
-			rocksdb_free(err);
-		}
-		if (ps != NULL) {
-			bv = rocksdb_pinnableslice_value(ps, &bvl);
-			if (hogan_attr_check(bv, bvl, vbe64dec(f.fa_len),
-			    &a) == 0)
-				bv = NULL;
-		}
-	}
-	if (ban == NULL || (bv == NULL && !sc->evict_attrs)) {
-		if (ps != NULL)
-			rocksdb_pinnableslice_destroy(ps);
+	/* A body record that cannot be read shows at the first use, as a
+	 * placeholder, rather than here. */
+	if (ban == NULL) {
 		hogan_db_delete(sc, id);
-		return (HRS_DROPPED);
+		return (0);
 	}
 
 	ho = calloc(1, sizeof *ho + f.vary_len);
 	AN(ho);
 	ho->magic = HOGAN_OBJ_MAGIC;
 	oc = ObjNew(wrk);
-	if (sc->evict_attrs) {
-		/* What SML_MkObject() would set, with priv left NULL. The
-		 * reloads build struct object at first use. */
-		oc->stobj->stevedore = sc->stv;
-		AZ(oc->stobj->priv);
-	} else {
-		o = hogan_restore_object(sc, oc, &f, vary, &a,
-		    (const uint8_t *)bv + sizeof a);
-		rocksdb_pinnableslice_destroy(ps);
-		if (o == NULL) {
-			FREE_OBJ(ho);
-			ObjDestroy(wrk, &oc);
-			return (HRS_FULL);
-		}
-	}
+	/* What SML_MkObject() would set, with priv left NULL. The reloads
+	 * build struct object at first use. */
+	oc->stobj->stevedore = sc->stv;
+	AZ(oc->stobj->priv);
 	ho->id = id;
 	memcpy(ho->fa_len, f.fa_len, sizeof ho->fa_len);
 	memcpy(ho->fa_vxid, f.fa_vxid, sizeof ho->fa_vxid);
@@ -2960,9 +2768,7 @@ hogan_restore_one(struct worker *wrk, struct hogan_sc *sc, uint64_t id,
 		ho->vary_len = f.vary_len;
 	}
 	ho->flags = HO_F_PERSISTED | HO_F_EVICTED | HO_F_SAVED_VALID |
-	    HO_F_FA_FINAL;
-	if (sc->evict_attrs)
-		ho->flags |= HO_F_STUB;
+	    HO_F_FA_FINAL | HO_F_STUB;
 	ho->qstate = HQ_SAVED;
 	oc->stobj->priv2 = (uintptr_t)ho;
 	EXP_COPY(oc, m);
@@ -2973,15 +2779,14 @@ hogan_restore_one(struct worker *wrk, struct hogan_sc *sc, uint64_t id,
 	/* Before HSH_Insert(): a lookup can reload the object as soon as it
 	 * is in the objhead, and its decrements would wrap these gauges. */
 	HSTAT_ADD(sc, g_ondisk, 1);
-	if (sc->evict_attrs)
-		HSTAT_ADD(sc, g_stub, 1);
+	HSTAT_ADD(sc, g_stub, 1);
 	oc->refcnt++;
 	HSH_Insert(wrk, f.digest, oc, ban);
 	AN(oc->ban);
 	HSH_DerefBoc(wrk, oc);
 	(void)HSH_DerefObjCore(wrk, &oc);
 	wrk->stats->n_object++;
-	return (HRS_RESTORED);
+	return (1);
 }
 
 static void *
@@ -3042,23 +2847,11 @@ hogan_loader(struct worker *wrk, void *priv)
 		fvl = 0;
 		if (have_f && fid == id)
 			fv = rocksdb_iter_value(fit, &fvl);
-		switch (hogan_restore_one(wrk, sc, id,
-		    chk == HRC_OK ? &mbuf : NULL, fv, fvl, t_now)) {
-		case HRS_RESTORED:
+		if (hogan_restore_one(wrk, sc, id,
+		    chk == HRC_OK ? &mbuf : NULL, fv, fvl, t_now))
 			restored++;
-			break;
-		case HRS_DROPPED:
+		else
 			skipped++;
-			break;
-		case HRS_FULL:
-			/* RAM is full of headers. The rest stay on disk
-			 * and are tried again at the next start. */
-			skipped++;
-			stopped = 1;
-			break;
-		}
-		if (stopped)
-			break;
 		/* Only now: fv points into the iterator. */
 		if (fv != NULL) {
 			rocksdb_iter_next(fit);
@@ -3382,18 +3175,6 @@ hogan_init(struct stevedore *parent, int ac, char * const *av)
 		} else if (!strcmp(arg, "direct_reads=0")) {
 			sc->direct_reads = 0;
 			e = NULL;
-		} else if (!strcmp(arg, "evict_attrs=1")) {
-			sc->evict_attrs = 1;
-			e = NULL;
-		} else if (!strcmp(arg, "evict_attrs=0")) {
-			sc->evict_attrs = 0;
-			e = NULL;
-		} else if (!strcmp(arg, "stub_reads=disk")) {
-			sc->stub_reads_disk = 1;
-			e = NULL;
-		} else if (!strcmp(arg, "stub_reads=record")) {
-			sc->stub_reads_disk = 0;
-			e = NULL;
 #ifdef HOGAN_DEBUG
 		} else if (!strncmp(arg, "test_read_fail=", 15)) {
 			errno = 0;
@@ -3425,11 +3206,6 @@ hogan_init(struct stevedore *parent, int ac, char * const *av)
 		if (e != NULL)
 			ARGV_ERR("(-s%s) \"%s\": %s\n", parent->name, arg, e);
 	}
-	/* Without evict_attrs there are no stubs, so a measurement arm set up
-	 * this way would quietly measure nothing. */
-	if (sc->stub_reads_disk && !sc->evict_attrs)
-		ARGV_ERR("(-s%s) stub_reads=disk needs evict_attrs=1\n",
-		    parent->name);
 	if (sc->q_cap == 0) {
 		sc->q_cap = sc->mem_max / 8;
 		if (sc->q_cap > 64 << 20)
@@ -3490,8 +3266,7 @@ hogan_open(struct stevedore *st)
 	 * restored object has been attached to its own. */
 	BAN_Hold();
 	(void)ObjSubscribeEvents(hogan_oc_event, sc, OEV_BANCHG | OEV_TTLCHG);
-	if (sc->evict_attrs)
-		(void)ObjSubscribeEvents(hogan_oc_expire, sc, OEV_EXPIRE);
+	(void)ObjSubscribeEvents(hogan_oc_expire, sc, OEV_EXPIRE);
 	WRK_BgThread(&sc->loader, "hogan-load", hogan_loader, sc);
 }
 

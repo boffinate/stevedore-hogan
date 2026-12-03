@@ -1,4 +1,4 @@
-vtest "hogan evict_attrs=1: expiring, banning and purging stubs never reads the disk"
+vtest "hogan: expiring, banning and purging stubs never reads the disk"
 
 # 200 objects with a 10 s TTL and no grace or keep are pushed out whole
 # and then expire. The expiry thread reads their VXID with no lock (from
@@ -59,7 +59,7 @@ server s3 -repeat 4 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M,evict_attrs=1,stub_reads=${stub_reads}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M" \
 	-arg "-pshortlived=0" \
 	-arg "-pban_lurker_age=0" \
 	-arg "-pban_lurker_sleep=0.01" \

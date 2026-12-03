@@ -1,4 +1,4 @@
-vtest "hogan evict_attrs=1: concurrent hits, bans, purges and stale revalidation while whole objects are dropped and rebuilt"
+vtest "hogan: concurrent hits, bans, purges and stale revalidation while whole objects are dropped and rebuilt"
 
 # Four clients walk 200 objects of 8 KiB three times each, in different
 # seeded orders and 1.2 s apart, against 1 MiB of RAM, so whole objects
@@ -35,7 +35,7 @@ server s2 -repeat 100000 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M,evict_attrs=1,stub_reads=${stub_reads}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M" \
 	-arg "-pban_lurker_age=0" \
 	-arg "-pban_lurker_sleep=0.01" \
 	-arg "-pfeature=+esi_disable_xml_check" \

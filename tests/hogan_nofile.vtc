@@ -32,7 +32,7 @@ shell {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,4M,evict_attrs=1,memtable=256k,test_nofile=256" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,4M,memtable=256k,test_nofile=256" \
 	-vcl {
 	backend none none;
 } -start

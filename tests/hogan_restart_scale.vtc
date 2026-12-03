@@ -1,16 +1,13 @@
-vtest "hogan: a restart with a few thousand objects, at evict_attrs=0 and 1"
+vtest "hogan: a restart with a few thousand objects"
 
-# Two caches on their own databases, v0 with evict_attrs=0 and v1 with
-# evict_attrs=1, each filled with 3000 objects of 32 KiB, then restarted.
-# v0's loader reads every object's body value to rebuild its headers; v1's
+# A cache filled with 3000 objects of 32 KiB, then restarted. The loader
 # builds stubs from the meta and fixed records alone. Every object must
-# come back, as a stub at v1 with nothing charged to the RAM size, and then
-# be a hit with the right bytes.
+# come back, as a stub with nothing charged to the RAM size, and then be a
+# hit with the right bytes.
 #
-# Each loader prints its run time ("hogan: restored ... in N s" in the
-# verbose log). The test does not compare them: the reads hit the page
-# cache and RocksDB's memtables, so this is no stand-in for a restart from
-# a cold disk.
+# The loader prints its run time ("hogan: restored ... in N s" in the
+# verbose log). The reads hit the page cache and RocksDB's memtables, so
+# this is no stand-in for a restart from a cold disk.
 
 shell {exec 2>/dev/null; yes 01234567 | tr -d '\n' | head -c 32768 > ${tmpdir}/body.bin}
 
@@ -34,19 +31,9 @@ shell {
 	EOV
 }
 
-vinyl v0 -jail "-jnone" \
-	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan0.db,64M,evict_attrs=0" \
-	-vcl {
-	backend none none;
-} -start
-vinyl v0 -cliok "vcl.load fill ${tmpdir}/fill.vcl"
-vinyl v0 -cliok "vcl.use fill"
-vinyl v0 -cliok "param.set vsl_mask none"
-
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan1.db,64M,evict_attrs=1,stub_reads=${stub_reads}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,64M" \
 	-vcl {
 	backend none none;
 } -start
@@ -55,58 +42,39 @@ vinyl v1 -cliok "vcl.use fill"
 vinyl v1 -cliok "param.set vsl_mask none"
 
 shell -exit 0 -expect " 0 errors" {
-	python3 -I ${testdir}/hogan_churn.py ${v0_addr} ${v0_port} \
-	    ${tmpdir}/body.bin ${tmpdir}/urls0.json fill 8 3000
-}
-shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_churn.py ${v1_addr} ${v1_port} \
-	    ${tmpdir}/body.bin ${tmpdir}/urls1.json fill 8 3000
+	    ${tmpdir}/body.bin ${tmpdir}/urls.json fill 8 3000
 }
-vinyl v0 -expect HOGAN.hogan.c_persist == 3000
 vinyl v1 -expect HOGAN.hogan.c_persist == 3000
 
-vinyl v0 -stop
 vinyl v1 -stop
-vinyl v0 -start
 vinyl v1 -start
-vinyl v0 -cliok "param.set vsl_mask none"
 vinyl v1 -cliok "param.set vsl_mask none"
 
-# Wait for the loaders: an object looked up before it is restored would be
+# Wait for the loader: an object looked up before it is restored would be
 # a miss.
 shell {
-	for n in ${v0_name} ${v1_name}; do
-		for i in $(seq 600); do
-			got=$(vinylstat -n $n -1 -f HOGAN.hogan.c_restored |
-			    awk '{print $2}')
-			test "$got" = 3000 && break
-			sleep 0.1
-		done
-		test "$got" = 3000 || { echo "$n restored $got"; exit 1; }
+	for i in $(seq 600); do
+		got=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.c_restored |
+		    awk '{print $2}')
+		test "$got" = 3000 && exit 0
+		sleep 0.1
 	done
+	echo "restored $got"
+	exit 1
 }
 
 vinyl v1 -expect HOGAN.hogan.g_stub == 3000
 vinyl v1 -expect HOGAN.hogan.g_bytes == 0
-vinyl v0 -expect HOGAN.hogan.g_stub == 0
-vinyl v0 -expect HOGAN.hogan.g_ondisk == 3000
 
-shell -exit 0 -expect " 0 errors" {
-	python3 -I ${testdir}/hogan_churn.py ${v0_addr} ${v0_port} \
-	    ${tmpdir}/body.bin ${tmpdir}/urls0.json check
-}
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_churn.py ${v1_addr} ${v1_port} \
-	    ${tmpdir}/body.bin ${tmpdir}/urls1.json check
+	    ${tmpdir}/body.bin ${tmpdir}/urls.json check
 }
 
-vinyl v0 -expect HOGAN.hogan.c_reload == 3000
 vinyl v1 -expect HOGAN.hogan.c_attr_reload == 3000
-vinyl v0 -expect HOGAN.hogan.c_reload_fail == 0
 vinyl v1 -expect HOGAN.hogan.c_reload_fail == 0
-vinyl v0 -expect HOGAN.hogan.c_fail == 0
 vinyl v1 -expect HOGAN.hogan.c_fail == 0
-vinyl v0 -expect MAIN.backend_req == 0
 vinyl v1 -expect MAIN.backend_req == 0
 
 shell {kill $(cat ${tmpdir}/origin.pid)}

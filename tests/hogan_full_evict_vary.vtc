@@ -1,4 +1,4 @@
-vtest "hogan evict_attrs=1: Vary is matched from the stub, without reading the disk"
+vtest "hogan: Vary is matched from the stub, without reading the disk"
 
 # Four URLs with three X-Variant variants each, and one URL with Vary:
 # Accept-Encoding and gzip, against
@@ -78,7 +78,7 @@ server s2 -repeat 2 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M,evict_attrs=1,stub_reads=${stub_reads}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M" \
 	-vcl+backend {
 	sub vcl_recv {
 		if (req.url ~ "^/push") {

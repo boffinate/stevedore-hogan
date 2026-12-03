@@ -1,4 +1,4 @@
-vtest "hogan evict_attrs=1: a fetch finds room behind objects held by conditional fetches"
+vtest "hogan: a fetch finds room behind objects held by conditional fetches"
 
 # 80 stale stubs are revalidated at once. Each conditional fetch reads its
 # stale object's headers back (an attribute reload, which puts the object
@@ -56,7 +56,7 @@ shell {
 # Room for 80 client sessions and their 80 fetches at once.
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M,evict_attrs=1" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M" \
 	-arg "-p thread_pools=1 -p thread_pool_min=250 -p thread_pool_max=500" \
 	-vcl {
 	backend none none;

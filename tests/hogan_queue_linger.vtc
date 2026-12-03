@@ -29,7 +29,7 @@ shell {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,64M,queue=1k,linger=500000,evict_attrs=${evict_attrs},stub_reads=${stub_reads}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,64M,queue=1k,linger=500000" \
 	-vcl {
 	backend none none;
 } -start

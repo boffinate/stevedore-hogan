@@ -1,6 +1,6 @@
 # hogan
 
-Hogan is a Vinyl stevedore that serves objects from RAM and saves every finished object to RocksDB, with bodies in a BlobDB column family. When RAM is full, the bodies of idle saved objects are dropped and read back from RocksDB on their next delivery. With `evict_attrs=1` their headers go too, and only a 48 B stub stays next to Vinyl's objcore. Objects and bans come back after a restart.
+Hogan is a Vinyl stevedore that serves objects from RAM and saves every finished object to RocksDB, with bodies in a BlobDB column family. When RAM is full, idle saved objects are dropped whole, body, headers and ESI data, and only a 48 B stub stays next to Vinyl's objcore; they are read back from RocksDB when they are next needed. Objects and bans come back after a restart.
 
 It is built as a Vinyl extension (`-E libhogan.so`) and is used with:
 
@@ -19,8 +19,6 @@ vinyld -E /path/to/libhogan.so -s hogan=hogan,/var/lib/hogan,2G[,key=value...]
 | `direct_reads=0\|1` | 0 | Open SST and blob files for reading with O_DIRECT. Flush and compaction writes stay buffered. |
 | `queue=<bytes>` | min(64M, RAM/8) | Most body bytes waiting for the writer. A finished fetch waits for room beyond it. |
 | `linger=<µs>` | 1000 | How long the writer lets a short batch fill, from the arrival of its first record. 0 turns it off. |
-| `evict_attrs=0\|1` | 0 | Drop whole objects (headers, ESI data and body), not only bodies. See [Whole-object eviction](#whole-object-eviction). |
-| `stub_reads=record\|disk` | record | Measurement only, not for production; needs `evict_attrs=1`. See [Measuring a build without the stub's copies](#measuring-a-build-without-the-stubs-copies). |
 | `test_read_fail=<n>` | off | Test builds (`HOGAN_DEBUG=1`) only: the *n*th RocksDB read of a reload, counted from 1, fails as if RocksDB had returned an error. |
 | `test_write_fail=<path>` | off | Test builds only: while the file exists, every batch write fails as if RocksDB had returned an error. |
 | `test_nofile=<n>` | off | Test builds only: set the open file limit to *n* (at least 64) instead of raising it. |
@@ -39,29 +37,25 @@ At the defaults that is 912M at 2G, 128M at 256M and 72M at 128M or less. The ba
 
 ### Per-object memory
 
-With the default `evict_attrs=0`, eviction drops bodies only, so every object keeps its headers in RAM for as long as it is cached. Sizes are jemalloc chunks:
+Sizes are jemalloc chunks:
 
 | What | Per object | When | Counted in the RAM size |
 |---|---|---|---|
-| Object headers (`struct object`, 128 B, plus the stored headers) | about 304 B charged, a 320 B chunk, with typical headers | always | yes |
-| `struct hogan_st` (72 B), one per allocation | 80 B chunk | always one for the headers; one more per body chunk while the body is in RAM | no |
+| Object headers (`struct object`, 128 B, plus the stored headers) | about 304 B charged, a 320 B chunk, with typical headers | while the object is in RAM | yes |
+| `struct hogan_st` (72 B), one per allocation | 80 B chunk | one for the headers and one per body chunk, while they are in RAM | no |
 | `struct hogan_obj` (48 B, plus the Vary string) | 48 B chunk; 80 B with a typical `Vary: Accept-Encoding` | always | no |
-| `struct hogan_res` (48 B) | 48 B chunk | while the body is in RAM | no |
+| `struct hogan_res` (48 B) | 48 B chunk | while the object is in RAM | no |
 | Save record (`struct hogan_rec`, 64 B) | 64 B chunk | while the save is queued | no |
 | Vinyl core: objcore (168 B), objhead (112 B) and the rest | about 408 B | always | no |
 
-An object whose body is on disk therefore takes about 320 + 80 + 48 + 408 = 856 B, or 888 B with a typical Vary. While its body is in RAM it also has a `hogan_res` and one `hogan_st` per body chunk, 128 B more for a body in one chunk. In v1.1 every object had a 192 B `struct hogan_obj`, 144 B more than now. At 3M objects and 1g, worker PSS measured 3.31 GB with volatile tags and 3.06 GB without, 0.43 GB less than v1.1.
+### Eviction
 
-With `evict_attrs=0`, size the RAM so the headers fit with room for bodies: about 304 B × objects is charged against it (about 0.91 GB at 3M objects), and the chunks take about 320 B × objects (0.96 GB). `128m` cannot hold 3M objects; Vinyl LRU-nukes whole objects instead. Hogan's own bookkeeping adds about 128 B per object outside the RAM size, plus the Vary string, and Vinyl's about 408 B.
-
-### Whole-object eviction
-
-With `evict_attrs=1`, eviction drops the whole object: the body, `struct object` with its headers, and the ESI data. What stays is the objcore and `struct hogan_obj` (the stub, 48 B plus the Vary string). The design estimates such an object at 488 B: 48 B of stub, 408 B of Vinyl and about 32 B that could not be attributed, or 520 B with a typical Vary. None of it is charged to the RAM size, so the RAM size only has to hold the objects in use, and a small one such as 128m should be able to serve millions of objects. That is an estimate; it has not been measured on a full-size cache. The loader restores every object as a stub too, so a small RAM size survives a restart with millions of objects.
+Eviction drops the whole object: the body, `struct object` with its headers, and the ESI data. What stays is the objcore and `struct hogan_obj` (the stub, 48 B plus the Vary string). The design estimates such an object at 488 B: 48 B of stub, 408 B of Vinyl and about 32 B that could not be attributed, or 520 B with a typical Vary. None of it is charged to the RAM size, so the RAM size only has to hold the objects in use, and a small one such as 128m should be able to serve millions of objects. That is an estimate; it has not been measured on a full-size cache. The loader restores every object as a stub too, so a small RAM size survives a restart with millions of objects.
 
 The stub answers everything Vinyl asks without a request: the VXID, Vary, body length and object flags (see below). Lookups match Vary against it, and the expiry thread, purges and frees never read the disk. Anything else reads the object back from RocksDB in one Get:
 
-- A delivery (a hit, or a stale object whose body is copied after a backend 304) reads the headers, ESI data and body together, and may drop other objects to make room, as a body reload does.
-- A read of a header without the body, such as `obj.http` in `vcl_hit`, an `obj.http` or `obj.status` ban checked by the lurker or at lookup, or the headers of a stale object for a conditional fetch, reads the headers and ESI data only. These reads may hold the objhead lock, and Vinyl's callers cannot handle a failure, so they never drop anything and never fail for lack of room. They go over the RAM size instead (`c_overcommit`, `g_overcommit_bytes`), and the object goes to the front of the eviction list. The writer thread then drops objects until RAM is back within the RAM size (`c_reclaim`), so the RAM size is a soft limit while bans are being checked.
+- A delivery (a hit, or a stale object whose body is copied after a backend 304) reads the headers, ESI data and body together, and may drop other objects to make room.
+- A read of a header without the body, such as `obj.http` in `vcl_hit`, an `obj.http` or `obj.status` ban checked by the lurker or at lookup, or the headers of a stale object for a conditional fetch, reads the headers and ESI data only. These reads may hold the objhead lock, and Vinyl's callers cannot handle a failure, so they never drop anything and never fail for lack of room. They go over the RAM size instead (`c_overcommit`, `g_overcommit_bytes`), and the object goes to the front of the eviction list. The writer thread then drops objects until RAM is back within the RAM size (`c_reclaim`), so the RAM size is a soft limit while bans are being checked. An object read back this way keeps its headers in RAM; a later delivery reads only its body.
 
 An `obj.http` ban therefore makes the lurker read every evicted object once, and a ban the lurker cannot evaluate (one using `req.*`) makes each lookup read the matching object's headers under the objhead lock, which blocks other lookups of the same URL for one disk read.
 
@@ -73,23 +67,11 @@ At startup the loader brings every saved object back as a stub, from its `meta` 
 
 `struct hogan_obj` also keeps copies of four attributes: VXID, Vary, the body length and the object flags. Vinyl reads these without asking for the body, and the expiry thread reads the VXID with no lock at all, so hogan serves them from its own copy rather than from the headers. Private and hit-for-miss objects get no `struct hogan_obj`, are never saved, and are served entirely by Vinyl's simple storage methods. The same happens to an object whose Vary string is longer than 65535 bytes or whose `struct hogan_obj` cannot be allocated.
 
-### Measuring a build without the stub's copies
-
-`stub_reads=disk` is a measurement option, not for production. It shows what keeping no per-object record would cost, as Fellow does, without building that design. It needs `evict_attrs=1`, and is refused without it.
-
-With `disk`, every read of a stub's Vary, body length or object flags first does the read a build without the stub's copies would need: one Get of the object's `fixed` record, through the same read options as every other read, so `direct_reads` and the block cache apply. Hogan caches nothing of it. The result is checked and thrown away, and the answer still comes from the stub. A stub's VXID reads as 0, as such a build would have to answer; it shows in `Hit` log records and in the expiry and ban logs. `X-Vinyl` still shows the real VXID, because a delivery reads the object back before the response headers are built. Objects in RAM are not affected.
-
-A failed read is counted in `c_stub_read_fail` and the stub still answers. A real build could not: it would need a placeholder, as for a failed attribute read, and keep the Vary bytes valid until Vinyl has matched them.
-
-Counters: `c_stub_read` and `c_stub_read_ns` (nanoseconds, monotonic clock) for every read, so their ratio is the mean read time; `c_stub_read_vary` and `c_stub_read_vary_ns` for the Vary reads alone. At Vinyl 8b4fcbe36 only the lookup reads Vary, under the objhead lock, so these are the reads a lookup waits for. The length and flags reads come from the fetch thread when it revalidates a stale stub (two reads, where a real build would need one).
-
-For a comparison at equal RAM, raise `blockcache=` by the RAM the stubs' copies take: 48 B per stub, 80 B with a typical `Vary: Accept-Encoding` (the jemalloc chunk sizes). The block cache is shared, so the extra room is not reserved for the `fixed` records.
-
 ### Body reloads over the RAM size
 
-A body read back from disk for a delivery is allocated even when dropping other bodies cannot make room for it, because Vinyl has already sent the response headers and a failure would truncate the response. That happens when every body is still waiting to be saved or being delivered, or when other allocations keep taking the room that was freed. Such a reload goes over the RAM size by its body size and counts in `c_overcommit`. `g_overcommit_bytes` shows how far RAM is currently over the RAM size. While it is above 0, every allocation drops enough bodies to cover the overshoot as well as itself, and frees reduce it too. The overshoot is about the bodies being delivered at the time. Ordinary fetch allocations still fail when RAM is full, and Vinyl then LRU-nukes whole objects.
+An object read back from disk for a delivery is allocated even when dropping other objects cannot make room for it, because Vinyl has already sent the response headers and a failure would truncate the response. That happens when every object in RAM is still waiting to be saved or being delivered, or when other allocations keep taking the room that was freed. Such a reload goes over the RAM size by its size and counts in `c_overcommit`. `g_overcommit_bytes` shows how far RAM is currently over the RAM size. While it is above 0, every allocation drops enough objects to cover the overshoot as well as itself, and frees reduce it too. The overshoot is about the objects being delivered at the time. Ordinary fetch allocations still fail when RAM is full, and Vinyl then LRU-nukes objects.
 
-With `evict_attrs=1` a delivery reads the whole object back, and the same rule applies to its headers and body. Attribute reads without the body always go over the RAM size, and the writer thread wins the overshoot back as described above, also when no fetch follows.
+Attribute reads without the body always go over the RAM size, and the writer thread wins the overshoot back as described above, also when no fetch follows.
 
 ## On-disk format
 
@@ -105,7 +87,7 @@ A TTL or ban change rewrites only the 40 B meta record, built from the objcore w
 
 The default column family holds the bans and `id_mark`, a number above every id ever written. Ids are issued from it, so no id that reached disk is issued again, even after the newest objects are deleted, or a database in another format is cleared, and the cache restarts. Each save that reaches the mark moves it 1,048,576 ids ahead in the same batch. At startup the mark is also written if the newest record is above it, which is the case for a database from a build without the mark.
 
-At startup the loader reads `meta` and `fixed` side by side in one pass. With `evict_attrs=1` that is all it reads: each live object comes back as a stub. With `evict_attrs=0` it also reads each live object's `body` value once to rebuild the headers and ESI data in RAM, and stops when RAM is full; the body itself stays on disk. A body reload is one Get of the same value; only the body is copied out of it. The loader logs how long it took: `hogan: restored N objects, skipped M, in S s`.
+At startup the loader reads `meta` and `fixed` side by side in one pass, and that is all it reads: each live object comes back as a stub. A reload is one Get of the `body` value; a reload of the body alone, for an object whose headers are already in RAM, copies only the body out of it. The loader logs how long it took: `hogan: restored N objects, skipped M, in S s`.
 
 A database written in another format is cleared at the first start: the first record whose magic or version does not match triggers one range delete of every object record, and the bans are kept. `c_restore_skip` counts the records dropped. Hogan keeps no other compatibility with earlier formats.
 
@@ -113,7 +95,7 @@ A database written in another format is cleared at the first start: the first re
 
 Everything is built and tested inside Docker:
 
-- `scripts/docker-test.sh` builds Vinyl and hogan and runs the VTCs in `tests/`. `HOGAN_EVICT_ATTRS=1` runs the VTCs that do not set `evict_attrs` themselves with whole-object eviction; the `hogan_full_evict_*` VTCs always use it. `HOGAN_STUB_READS=disk` (with `HOGAN_EVICT_ATTRS=1`) runs every VTC with `stub_reads=disk`. With `HOGAN_DEBUG=0` the VTCs that use a `test_*` option are skipped, and the script says so.
+- `scripts/docker-test.sh` builds Vinyl and hogan and runs the VTCs in `tests/`. With `HOGAN_DEBUG=0` the VTCs that use a `test_*` option are skipped, and the script says so.
 - `scripts/docker-mixed-load.sh` runs a mixed read, insert and purge load outside vtest and prints counters every second.
 
 ## Writes and durability
@@ -148,7 +130,7 @@ At startup hogan raises the soft open file limit to the hard one and sets RocksD
 
 ## Counters
 
-The `HOGAN.<name>.*` counters are described in `src/VSC_hogan.vsc`. The write-behind ones are `g_queue_items`, `g_queue_bytes`, `c_queue_wait` (saves that waited for room), `c_cancel`, `c_copy_wait` (frees that waited while the writer copied the body), `c_batch`, and for linger `c_batch_full`, `c_linger_timeout` and `c_linger_cut`, which say how each lingering batch ended. `c_overcommit` counts body reloads that went over the RAM size, and `g_overcommit_bytes` is how far over it RAM is now. `c_persist_fail` counts saves, metadata updates and deletes that were never written: saves whose record could not be allocated or that found the queue full while writes failed, and batches given up at stop. `c_write_fail` counts failed batch writes, every try; `c_write_recover` counts batches written after failing; `g_write_failing` is 1 while the writer is trying a failed batch again.
+The `HOGAN.<name>.*` counters are described in `src/VSC_hogan.vsc`. The write-behind ones are `g_queue_items`, `g_queue_bytes`, `c_queue_wait` (saves that waited for room), `c_cancel`, `c_copy_wait` (frees that waited while the writer copied the body), `c_batch`, and for linger `c_batch_full`, `c_linger_timeout` and `c_linger_cut`, which say how each lingering batch ended. `c_overcommit` counts reloads that went over the RAM size, and `g_overcommit_bytes` is how far over it RAM is now. `c_persist_fail` counts saves, metadata updates and deletes that were never written: saves whose record could not be allocated or that found the queue full while writes failed, and batches given up at stop. `c_write_fail` counts failed batch writes, every try; `c_write_recover` counts batches written after failing; `g_write_failing` is 1 while the writer is trying a failed batch again.
 
 `c_fail` counts every allocation hogan refused. Two counters split it by cause: `c_fail_tries` when the eviction passes together freed less than the allocation needed and the retries ran out, and `c_fail_nofree` when the eviction passes freed nothing. A pass looks at 64 objects and moves those it cannot drop, because they are in use or not yet on disk, to the back of the list; an allocation makes up to 16 passes that free nothing, 1,024 objects, before it gives up. Objects in use gather at the front: a conditional fetch holds the stale object whose headers it read back until the origin answers. What is left of `c_fail` is malloc failures.
 
@@ -156,4 +138,4 @@ A fetch whose own evictions freed at least its size takes that room even if othe
 
 `c_persist_bytes`, `c_reload_bytes` and `g_queue_bytes` count body bytes only, without the attribute block in front of the body.
 
-For `evict_attrs=1`: `g_stub` is the number of stubs, objects with nothing in RAM but the stub (they are also in `g_ondisk`). `c_attr_evict` counts objects dropped whole and `c_attr_reload` objects read back from a stub; `c_attr_reload_body` is the part of those that read the body in the same Get, and they are in `c_reload` as well. `c_reclaim` counts the times the writer thread dropped objects to bring RAM back within the RAM size. `c_stub_slim` counts slims of objects that were already stubs. `c_placeholder` counts objects turned into placeholders after a failed read; they are in `c_reload_fail` too. `c_overcommit` counts every reload, of attributes or body, that went over the RAM size. The `c_stub_read*` counters belong to `stub_reads=disk` (above).
+`g_stub` is the number of stubs, objects with nothing in RAM but the stub (they are also in `g_ondisk`). `c_attr_evict` counts objects dropped whole and `c_attr_reload` objects read back from a stub; `c_attr_reload_body` is the part of those that read the body in the same Get, and they are in `c_reload` as well. `c_reclaim` counts the times the writer thread dropped objects to bring RAM back within the RAM size. `c_stub_slim` counts slims of objects that were already stubs. `c_placeholder` counts objects turned into placeholders after a failed read; they are in `c_reload_fail` too. `c_overcommit` counts every reload, of attributes or body, that went over the RAM size.

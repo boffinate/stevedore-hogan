@@ -1,4 +1,4 @@
-vtest "hogan evict_attrs=1: a failed read under oh->mtx, while a lookup checks a ban against one of several variants"
+vtest "hogan: a failed read under oh->mtx, while a lookup checks a ban against one of several variants"
 
 # /v has three variants (Vary: X-Variant), all pushed out whole. A ban that
 # the lurker cannot evaluate (it uses req.url) makes every lookup read the
@@ -36,7 +36,7 @@ server s2 -repeat 2 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M,evict_attrs=1,stub_reads=${stub_reads},test_read_fail=1" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M,test_read_fail=1" \
 	-vcl+backend {
 	sub vcl_recv {
 		if (req.url ~ "^/push") {
