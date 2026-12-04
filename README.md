@@ -16,12 +16,16 @@ vinyld -E /path/to/libhogan.so -s hogan=hogan,/var/lib/hogan,2G[,key=value...]
 | `blockcache=<bytes>` | 16M | RocksDB block cache, one LRU shared by every column family. It holds data blocks of the `meta`, `fixed` and `body` SST files, and their index and filter blocks too. Hogan sets no blob cache, so blob reads do not go through it. |
 | `min_blob=<bytes>` | 0 | Smallest body column family value stored as a blob. The value is the attribute block (56 bytes, plus the headers and any ESI data) followed by the body. |
 | `sync=0\|1` | 0 | fsync the WAL on every batch. |
-| `direct_reads=0\|1` | 0 | Open SST and blob files for reading with O_DIRECT. Flush and compaction writes stay buffered. |
+| `direct_reads=0\|1` | 1 | Open SST and blob files for reading with O_DIRECT. It is on by default because buffered reads make the page cache a second cache outside the RAM size, so the RAM size no longer describes the memory hogan uses. Fellow reads with direct I/O too, and every 3M-object benchmark ran with direct reads. The cost: when the whole data set fits in the page cache, buffered reads are faster. At 100k objects and a 256M RAM size, buffered reads gave 117,214 warm-hit RPS against 111,662, and 21,963 mixed-read RPS against 20,459. |
+| `direct_writes=0\|1` | 1 | Write the SST and blob files of flushes and compactions with O_DIRECT, bypassing the page cache. The WAL stays buffered. It is on by default because buffered writes filled about 12 GiB of page cache after a fill of 3M objects, and direct writes cost nothing measurable in throughput, CPU or latency. |
+| `blob_gc=0\|1` | 1 | Blob garbage collection. With 0, the bodies of deleted and replaced objects are never reclaimed and the database only grows, so it is for diagnosis, not for production. |
 | `queue=<bytes>` | min(64M, RAM/8) | Most body bytes waiting for the writer. A finished fetch waits for room beyond it. |
 | `linger=<µs>` | 1000 | How long the writer lets a short batch fill, from the arrival of its first record. 0 turns it off. |
 | `test_read_fail=<n>` | off | Test builds (`HOGAN_DEBUG=1`) only: the *n*th RocksDB read of a reload, counted from 1, fails as if RocksDB had returned an error. |
 | `test_write_fail=<path>` | off | Test builds only: while the file exists, every batch write fails as if RocksDB had returned an error. |
 | `test_nofile=<n>` | off | Test builds only: set the open file limit to *n* (at least 64) instead of raising it. |
+
+A filesystem without O_DIRECT, such as ramfs, or tmpfs on older kernels, needs `direct_reads=0,direct_writes=0`. With either of them on, RocksDB refuses to open the database and vinyld does not start; the error names the options that are on.
 
 The memtable default scales with the RAM size: 2G gets 256M, 256M gets 32M, and anything up to 128M gets 16M. An explicit `memtable=` wins.
 
@@ -135,6 +139,8 @@ The `HOGAN.<name>.*` counters are described in `src/VSC_hogan.vsc`. The write-be
 `c_fail` counts every allocation hogan refused. Two counters split it by cause: `c_fail_tries` when the eviction passes together freed less than the allocation needed and the retries ran out, and `c_fail_nofree` when the eviction passes freed nothing. A pass looks at 64 objects and moves those it cannot drop, because they are in use or not yet on disk, to the back of the list; an allocation makes up to 16 passes that free nothing, 1,024 objects, before it gives up. Objects in use gather at the front: a conditional fetch holds the stale object whose headers it read back until the origin answers. What is left of `c_fail` is malloc failures.
 
 A fetch whose own evictions freed at least its size takes that room even if other allocations used it first, going over the RAM size by up to its own size (`c_fetch_over`). Without that, at a small RAM size, where every fetch has to evict, concurrent fetches take each other's room until one runs out of retries, and Vinyl then nukes a whole object that only needed to leave RAM. Later allocations drop the overshoot again.
+
+Five gauges show what RocksDB is doing in the background: `g_rocksdb_compactions` and `g_rocksdb_flushes` (jobs running), `g_rocksdb_pending_bytes` (RocksDB's estimate of the bytes compaction still has to rewrite, summed over the column families), and `g_rocksdb_write_delayed` and `g_rocksdb_write_stopped` (1 while RocksDB slows writes down or takes none). A thread of their own reads them from RocksDB's properties about once a second, so request threads never wait for them, and a job shorter than a second may not show; RocksDB's `LOG` has the exact times of every flush and compaction.
 
 `c_persist_bytes`, `c_reload_bytes` and `g_queue_bytes` count body bytes only, without the attribute block in front of the body.
 

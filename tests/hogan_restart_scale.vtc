@@ -6,8 +6,8 @@ vtest "hogan: a restart with a few thousand objects"
 # hit with the right bytes.
 #
 # The loader prints its run time ("hogan: restored ... in N s" in the
-# verbose log). The reads hit the page cache and RocksDB's memtables, so
-# this is no stand-in for a restart from a cold disk.
+# verbose log). The database is small and was just written, so this is no
+# stand-in for a restart from a cold disk.
 
 shell {exec 2>/dev/null; yes 01234567 | tr -d '\n' | head -c 32768 > ${tmpdir}/body.bin}
 

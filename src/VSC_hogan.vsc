@@ -152,6 +152,44 @@
 	it stay in RAM, and a save that finds the queue full is not made
 	(c_persist_fail). Objects saved earlier are still dropped as usual.
 
+.. vinyl_vsc:: g_rocksdb_compactions
+	:type:	gauge
+	:level:	info
+	:oneliner:	RocksDB compactions running
+
+	Read from RocksDB about once a second, like the other g_rocksdb_*
+	gauges, so a flush or compaction shorter than that may never show.
+	RocksDB's LOG has the exact start and end of every job.
+
+.. vinyl_vsc:: g_rocksdb_flushes
+	:type:	gauge
+	:level:	info
+	:oneliner:	RocksDB memtable flushes running
+
+.. vinyl_vsc:: g_rocksdb_pending_bytes
+	:type:	gauge
+	:level:	info
+	:format: bytes
+	:oneliner:	RocksDB's estimate of the bytes compaction still has to rewrite
+
+	Summed over every column family. Blob bytes that blob garbage
+	collection will move are not part of it.
+
+.. vinyl_vsc:: g_rocksdb_write_delayed
+	:type:	gauge
+	:level:	info
+	:oneliner:	1 while RocksDB slows writes down
+
+	RocksDB delays writes when too many memtables or L0 files wait to be
+	flushed or compacted, or too many bytes wait for compaction.
+
+.. vinyl_vsc:: g_rocksdb_write_stopped
+	:type:	gauge
+	:level:	info
+	:oneliner:	1 while RocksDB takes no writes at all
+
+	The writer's batch waits inside RocksDB until the stall ends.
+
 .. vinyl_vsc:: c_meta_update
 	:type:	counter
 	:level:	info

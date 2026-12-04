@@ -48,8 +48,19 @@
  *			body (default 0)
  *   sync=0|1		fsync the WAL on every batch (default 0)
  *   direct_reads=0|1	open SST and blob files for reading with O_DIRECT,
- *			bypassing the page cache (default 0). Flush and
- *			compaction writes stay buffered.
+ *			bypassing the page cache (default 1). Buffered, the
+ *			page cache becomes a second cache outside the RAM
+ *			size, which then no longer describes the memory hogan
+ *			uses. Fellow reads with direct I/O too
+ *   direct_writes=0|1	write SST and blob files from flushes and
+ *			compactions with O_DIRECT (default 1); the WAL stays
+ *			buffered. Buffered, these writes filled about 12G of
+ *			page cache after a 3M-object fill. On a filesystem
+ *			without O_DIRECT, RocksDB will not open unless both
+ *			direct options are 0
+ *   blob_gc=0|1		blob garbage collection (default 1). With 0, the
+ *			bodies of deleted and replaced objects are never
+ *			reclaimed: for diagnosis only
  *   queue=<bytes>	most body bytes waiting for the writer; a finished
  *			fetch waits for room beyond it (default the smaller
  *			of 64M and an eighth of the RAM size)
@@ -248,6 +259,8 @@ struct hogan_sc {
 	uint64_t		min_blob;
 	int			sync;
 	int			direct_reads;
+	int			direct_writes;
+	int			blob_gc;
 	int			max_open_files;
 #ifdef HOGAN_DEBUG
 	uint64_t		test_read_fail;
@@ -321,6 +334,14 @@ struct hogan_sc {
 	int			q_running;
 	pthread_t		writer;
 	uint64_t		batch_seq;	/* writer thread only */
+
+	/* The RocksDB gauges get a thread of their own: the writer blocks
+	 * inside rocksdb_write() during a write stall, which is when they
+	 * matter most. */
+	pthread_t		gauges;
+	pthread_mutex_t		g_mtx;
+	pthread_cond_t		g_cond;
+	int			g_stop;
 	/* Every batch up to this one is on disk. Atomic. */
 	uint64_t		written_seq;
 
@@ -2970,6 +2991,32 @@ hogan_open_files(struct hogan_sc *sc)
 		    sc->max_open_files);
 }
 
+/* RocksDB refuses to open with direct I/O on a filesystem without O_DIRECT,
+ * and its message does not say which of hogan's options asked for it.
+ * Matching its text can break with a RocksDB upgrade; the hint is then
+ * left out, which is better than a wrong one. */
+static void
+hogan_open_error(const struct hogan_sc *sc, const char *err)
+{
+	int both = sc->direct_reads && sc->direct_writes;
+	size_t l;
+
+	if ((!sc->direct_reads && !sc->direct_writes) ||
+	    strstr(err, "Direct I/O") == NULL) {
+		fprintf(stderr, "hogan: rocksdb_open(%s): %s\n", sc->path, err);
+		return;
+	}
+	l = strlen(err);
+	if (l > 0 && err[l - 1] == '.')
+		l--;
+	fprintf(stderr, "hogan: rocksdb_open(%s): %.*s (%s: this filesystem "
+	    "needs %s)\n", sc->path, (int)l, err,
+	    both ? "direct_reads=1, direct_writes=1" :
+	    sc->direct_reads ? "direct_reads=1" : "direct_writes=1",
+	    both ? "direct_reads=0,direct_writes=0" :
+	    sc->direct_reads ? "direct_reads=0" : "direct_writes=0");
+}
+
 static void
 hogan_db_open(struct hogan_sc *sc)
 {
@@ -3002,6 +3049,8 @@ hogan_db_open(struct hogan_sc *sc)
 	 * before meta and body are copied so their options agree. */
 	rocksdb_options_set_use_direct_reads(sc->dbopt,
 	    (unsigned char)sc->direct_reads);
+	rocksdb_options_set_use_direct_io_for_flush_and_compaction(sc->dbopt,
+	    (unsigned char)sc->direct_writes);
 
 	/* Meta and fixed records are 40 and 60 bytes plus Vary, so an
 	 * eighth of the body's write buffer each is plenty. */
@@ -3021,7 +3070,8 @@ hogan_db_open(struct hogan_sc *sc)
 	rocksdb_options_set_blob_file_size(sc->bodyopt, 256 << 20);
 	rocksdb_options_set_blob_compression_type(sc->bodyopt,
 	    rocksdb_no_compression);
-	rocksdb_options_set_enable_blob_gc(sc->bodyopt, 1);
+	rocksdb_options_set_enable_blob_gc(sc->bodyopt,
+	    (unsigned char)sc->blob_gc);
 	rocksdb_options_set_blob_gc_age_cutoff(sc->bodyopt, 0.25);
 	rocksdb_options_set_blob_gc_force_threshold(sc->bodyopt, 0.5);
 
@@ -3036,7 +3086,7 @@ hogan_db_open(struct hogan_sc *sc)
 	sc->db = rocksdb_open_column_families(sc->dbopt, sc->path, 4, cf_names,
 	    cf_opts, cfh, &err);
 	if (err != NULL) {
-		fprintf(stderr, "hogan: rocksdb_open(%s): %s\n", sc->path, err);
+		hogan_open_error(sc, err);
 		WRONG("hogan: cannot open RocksDB");
 	}
 	sc->cf_default = cfh[0];
@@ -3099,6 +3149,71 @@ hogan_db_open(struct hogan_sc *sc)
 	sc->id_mark_written = sc->next_id;
 }
 
+/* What RocksDB is doing in the background, published once a second so a
+ * benchmark can line up slow requests with flushes, compactions and write
+ * stalls. Each property read takes RocksDB's DB mutex for a moment; no
+ * request thread ever waits for this thread. */
+static uint64_t
+hogan_prop(const struct hogan_sc *sc, rocksdb_column_family_handle_t *cf,
+    const char *name)
+{
+	uint64_t v = 0;
+
+	if (cf != NULL)
+		(void)rocksdb_property_int_cf(sc->db, cf, name, &v);
+	else
+		(void)rocksdb_property_int(sc->db, name, &v);
+	return (v);
+}
+
+static void *
+hogan_gauges(void *priv)
+{
+	struct hogan_sc *sc;
+	struct timespec dl;
+	uint64_t pending;
+	int r;
+
+	CAST_OBJ_NOTNULL(sc, priv, HOGAN_SC_MAGIC);
+	(void)pthread_setname_np(pthread_self(), "hogan-gauges");
+	PTOK(pthread_mutex_lock(&sc->g_mtx));
+	while (!sc->g_stop) {
+		PTOK(pthread_mutex_unlock(&sc->g_mtx));
+		/* Running jobs and the stall state are DB-wide; pending
+		 * compaction bytes are per column family. */
+		sc->stats->g_rocksdb_compactions = hogan_prop(sc, NULL,
+		    "rocksdb.num-running-compactions");
+		sc->stats->g_rocksdb_flushes = hogan_prop(sc, NULL,
+		    "rocksdb.num-running-flushes");
+		pending = hogan_prop(sc, sc->cf_default,
+		    "rocksdb.estimate-pending-compaction-bytes");
+		pending += hogan_prop(sc, sc->cf_meta,
+		    "rocksdb.estimate-pending-compaction-bytes");
+		pending += hogan_prop(sc, sc->cf_fixed,
+		    "rocksdb.estimate-pending-compaction-bytes");
+		pending += hogan_prop(sc, sc->cf_body,
+		    "rocksdb.estimate-pending-compaction-bytes");
+		sc->stats->g_rocksdb_pending_bytes = pending;
+		sc->stats->g_rocksdb_write_delayed = hogan_prop(sc, NULL,
+		    "rocksdb.actual-delayed-write-rate") != 0;
+		sc->stats->g_rocksdb_write_stopped = hogan_prop(sc, NULL,
+		    "rocksdb.is-write-stopped") != 0;
+
+		AZ(clock_gettime(CLOCK_MONOTONIC, &dl));
+		dl.tv_sec++;
+		PTOK(pthread_mutex_lock(&sc->g_mtx));
+		while (!sc->g_stop) {
+			r = pthread_cond_timedwait(&sc->g_cond, &sc->g_mtx,
+			    &dl);
+			if (r == ETIMEDOUT)
+				break;
+			PTOK(r);
+		}
+	}
+	PTOK(pthread_mutex_unlock(&sc->g_mtx));
+	return (NULL);
+}
+
 /*--------------------------------------------------------------------
  * Stevedore callbacks
  */
@@ -3117,6 +3232,9 @@ hogan_init(struct stevedore *parent, int ac, char * const *av)
 	AN(sc);
 	sc->blockcache = 16 << 20;
 	sc->linger = 1000;
+	sc->blob_gc = 1;
+	sc->direct_reads = 1;
+	sc->direct_writes = 1;
 	parent->priv = sc;
 
 	AZ(av[ac]);
@@ -3174,6 +3292,18 @@ hogan_init(struct stevedore *parent, int ac, char * const *av)
 			e = NULL;
 		} else if (!strcmp(arg, "direct_reads=0")) {
 			sc->direct_reads = 0;
+			e = NULL;
+		} else if (!strcmp(arg, "direct_writes=1")) {
+			sc->direct_writes = 1;
+			e = NULL;
+		} else if (!strcmp(arg, "direct_writes=0")) {
+			sc->direct_writes = 0;
+			e = NULL;
+		} else if (!strcmp(arg, "blob_gc=1")) {
+			sc->blob_gc = 1;
+			e = NULL;
+		} else if (!strcmp(arg, "blob_gc=0")) {
+			sc->blob_gc = 0;
 			e = NULL;
 #ifdef HOGAN_DEBUG
 		} else if (!strncmp(arg, "test_read_fail=", 15)) {
@@ -3245,12 +3375,14 @@ hogan_open(struct stevedore *st)
 	}
 	VTAILQ_INIT(&sc->res_list);
 	PTOK(pthread_mutex_init(&sc->q_mtx, NULL));
-	/* The linger deadline is monotonic: a wall-clock step must not stall
-	 * the writer. */
+	/* The linger and gauge deadlines are monotonic: a wall-clock step
+	 * must not stall the writer or the gauges. */
 	PTOK(pthread_condattr_init(&ca));
 	PTOK(pthread_condattr_setclock(&ca, CLOCK_MONOTONIC));
 	PTOK(pthread_cond_init(&sc->q_work, &ca));
+	PTOK(pthread_cond_init(&sc->g_cond, &ca));
 	PTOK(pthread_condattr_destroy(&ca));
+	PTOK(pthread_mutex_init(&sc->g_mtx, NULL));
 	PTOK(pthread_cond_init(&sc->q_done, NULL));
 	VTAILQ_INIT(&sc->queue);
 	sc->stats = VSC_hogan_New(NULL, NULL, "%s", st->ident);
@@ -3261,6 +3393,7 @@ hogan_open(struct stevedore *st)
 	hogan_load_bans(sc);
 	sc->q_running = 1;
 	PTOK(pthread_create(&sc->writer, NULL, hogan_writer, sc));
+	PTOK(pthread_create(&sc->gauges, NULL, hogan_gauges, sc));
 
 	/* Holding the ban list keeps every reloaded ban alive until each
 	 * restored object has been attached to its own. */
@@ -3289,6 +3422,13 @@ hogan_close(const struct stevedore *st, int warn)
 	PTOK(pthread_join(sc->loader, NULL));
 	if (sc->db == NULL)
 		return;
+	/* Stopped like the writer, so that no hogan thread is inside
+	 * RocksDB while the child exits. */
+	PTOK(pthread_mutex_lock(&sc->g_mtx));
+	sc->g_stop = 1;
+	PTOK(pthread_cond_signal(&sc->g_cond));
+	PTOK(pthread_mutex_unlock(&sc->g_mtx));
+	PTOK(pthread_join(sc->gauges, NULL));
 	/* The writer drains the queue before it exits. Anything freed later
 	 * is written by its caller (hogan_enqueue() returns 0). */
 	PTOK(pthread_mutex_lock(&sc->q_mtx));
