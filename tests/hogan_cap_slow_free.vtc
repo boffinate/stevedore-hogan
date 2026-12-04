@@ -1,0 +1,45 @@
+vtest "hogan: slow frees do not make the object cap nuke more"
+
+# test_free_delay holds every free back by 1 s, so nuked objects wait to
+# be freed. They stop counting against objects= when they are nuked, so
+# each new object still nukes only one, and g_nuked_pending drains to 0 once
+# the frees are done. How many are still pending at any given moment
+# depends on load: a nuked object is freed by whichever thread drops the
+# last reference, the expiry thread or the fetch itself, so it is not
+# checked.
+
+server s1 -repeat 20 {
+	rxreq
+	txresp -bodylen 1000
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,objects=5,test_free_delay=1000000" \
+	-vcl+backend {
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+		set beresp.http.X-Obj = bereq.url;
+	}
+} -start
+
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} o 0 14 1000 miss
+}
+vinyl v1 -expect HOGAN.hogan.c_cap_nuke_objects == 10
+vinyl v1 -expect HOGAN.hogan.g_objects == 5
+vinyl v1 -expect HOGAN.hogan.c_cap_over == 0
+
+shell {
+	for i in $(seq 200); do
+		p=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_nuked_pending |
+		    awk '{print $2}')
+		test "$p" = 0 && exit 0
+		sleep 0.1
+	done
+	echo "pending $p"
+	exit 1
+}
+vinyl v1 -expect MAIN.n_object == 5
+vinyl v1 -expect HOGAN.hogan.c_cap_nuke_objects == 10
+vinyl v1 -expect HOGAN.hogan.g_objects == 5

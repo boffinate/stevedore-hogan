@@ -133,7 +133,7 @@ if [ "$HOGAN_DEBUG" = 0 ]; then
 	# refuse them.
 	KEEP=
 	for t in $TESTS; do
-		if grep -qE "test_(read_fail|write_fail|nofile)=" "$t"; then
+		if grep -qE "test_[a-z_]+=" "$t"; then
 			echo "=== skipping $t: its test_* options need HOGAN_DEBUG=1"
 		else
 			KEEP="$KEEP $t"

@@ -304,7 +304,9 @@
 	:level:	info
 	:oneliner:	Slims of stubs
 
-	Mostly Vinyl's LRU nuke picking a stub, which wins back no RAM size.
+	Vinyl's LRU nuke picking a stub. It wins back no RAM size, but with
+	objects= or disk= it is how the caps remove objects that are only on
+	disk.
 
 .. vinyl_vsc:: c_placeholder
 	:type:	counter
@@ -346,5 +348,120 @@
 	Expired, unreadable, tied to a ban that no longer exists, or written
 	in another on-disk format. A database in another format is cleared
 	whole, and every record in it counts here.
+
+.. vinyl_vsc:: g_objects
+	:type:	gauge
+	:level:	info
+	:oneliner:	Objects counted against objects=
+
+	Objects in RAM, stubs and objects waiting to be saved, less those
+	already nuked. Private and hit-for-miss objects are not counted.
+	Counted with or without the caps.
+
+.. vinyl_vsc:: g_live_bytes
+	:type:	gauge
+	:level:	info
+	:format: bytes
+	:oneliner:	Key and value bytes of the objects' records
+
+	Counted when a save is queued, and from the expected size when a new
+	object is created, until its save is queued or it is known not to be
+	saved. disk= keeps this at or under half of disk= by nuking objects.
+
+.. vinyl_vsc:: g_disk_bytes
+	:type:	gauge
+	:level:	info
+	:format: bytes
+	:oneliner:	Blocks allocated to the database directory
+
+	From a scan about once a second, with disk= only.
+
+.. vinyl_vsc:: g_disk_reserve
+	:type:	gauge
+	:level:	info
+	:format: bytes
+	:oneliner:	Room kept for what RocksDB can write on its own
+
+	With disk= only. Saves stop while g_disk_bytes, the bytes written
+	since the scan and this reach disk=.
+
+.. vinyl_vsc:: g_gc_cutoff
+	:type:	gauge
+	:level:	info
+	:oneliner:	Blob garbage collection age cutoff, times 1000
+
+	0 with blob_gc=0.
+
+.. vinyl_vsc:: c_cap_nuke_objects
+	:type:	counter
+	:level:	info
+	:oneliner:	Objects nuked to keep within objects=
+
+	Also in Vinyl's MAIN.n_lru_nuked, which counts these with the nukes
+	for RAM.
+
+.. vinyl_vsc:: c_cap_nuke_disk
+	:type:	counter
+	:level:	info
+	:oneliner:	Objects nuked to keep live bytes within half of disk=
+
+	Also in MAIN.n_lru_nuked.
+
+.. vinyl_vsc:: c_cap_over
+	:type:	counter
+	:level:	info
+	:oneliner:	New objects created over a cap
+
+	Nothing could be nuked: every candidate was in use, or the fetch had
+	used its nuke_limit. Later new objects nuke the overshoot.
+
+.. vinyl_vsc:: g_cap_over_objects
+	:type:	gauge
+	:level:	info
+	:oneliner:	Objects over objects= now
+
+.. vinyl_vsc:: g_cap_over_bytes
+	:type:	gauge
+	:level:	info
+	:format: bytes
+	:oneliner:	Live bytes over half of disk= now
+
+.. vinyl_vsc:: g_nuked_pending
+	:type:	gauge
+	:level:	info
+	:oneliner:	Objects nuked that the expiry thread has not freed yet
+
+	They no longer count against the caps but still take memory.
+
+.. vinyl_vsc:: c_disk_full
+	:type:	counter
+	:level:	info
+	:oneliner:	Saves skipped because the disk was nearly full
+
+	The blocks of the database directory plus the reserve reached
+	disk=. The object stays in RAM unsaved until Vinyl nukes it.
+
+.. vinyl_vsc:: c_too_big
+	:type:	counter
+	:level:	info
+	:oneliner:	Objects not saved because they were too big for disk=
+
+	Their records would have taken more than an eighth of half of
+	disk=. They stay in RAM unsaved.
+
+.. vinyl_vsc:: c_disk_compact
+	:type:	counter
+	:level:	info
+	:oneliner:	Flush and compaction requests made to free disk space
+
+	Made while saves are stopped, or while the directory holds more than
+	half of disk= plus the reserve, at least 5 s apart.
+
+.. vinyl_vsc:: c_restore_capped
+	:type:	counter
+	:level:	info
+	:oneliner:	Objects dropped at startup to fit the caps
+
+	The oldest, by creation, of the live objects on disk.
 
 .. vinyl_vsc_end::	hogan

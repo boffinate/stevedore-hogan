@@ -1,0 +1,111 @@
+vtest "hogan: with disk=, an object too big to keep is served but not saved"
+
+# disk=24M keeps live bytes to 12 MiB, so an object whose records take
+# more than 1.5 MiB is not saved. /big has a Content-Length, so it is known
+# to be too big before it is created and evicts nothing for disk room.
+# /bigc is chunked, so it is found too big only when its save would be
+# queued, and its expected size is taken off live bytes again. Both stay in
+# RAM unsaved and are hits there; after a restart only /small comes back.
+
+server s1 {
+	rxreq
+	expect req.url == "/small"
+	txresp -bodylen 100000
+
+	rxreq
+	expect req.url == "/big"
+	txresp -bodylen 1800000
+
+	rxreq
+	expect req.url == "/bigc"
+	txresp -nolen -hdr "Transfer-Encoding: chunked"
+	chunkedlen 600000
+	chunkedlen 600000
+	chunkedlen 600000
+	chunkedlen 0
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=24M,memtable=512K,queue=512K" \
+	-vcl+backend {
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+		set beresp.http.X-Obj = bereq.url;
+	}
+} -start
+
+client c1 {
+	txreq -url "/small"
+	rxresp
+	expect resp.http.X-Obj == "/small"
+	expect resp.bodylen == 100000
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+
+client c1 {
+	txreq -url "/big"
+	rxresp
+	expect resp.http.X-Obj == "/big"
+	expect resp.bodylen == 1800000
+	txreq -url "/bigc"
+	rxresp
+	expect resp.http.X-Obj == "/bigc"
+	expect resp.bodylen == 1800000
+} -run
+server s1 -wait
+
+vinyl v1 -expect HOGAN.hogan.c_too_big == 2
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vinyl v1 -expect HOGAN.hogan.c_cap_nuke_disk == 0
+vinyl v1 -expect HOGAN.hogan.c_disk_full == 0
+vinyl v1 -expect HOGAN.hogan.g_objects == 3
+# Only /small's records: its body and about 300 bytes of keys, headers
+# and fixed parts.
+shell {
+	b=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_live_bytes |
+	    awk '{print $2}')
+	echo "live $b"
+	test "$b" -gt 100000 && test "$b" -lt 101000
+}
+
+# Served from RAM.
+client c1 {
+	txreq -url "/big"
+	rxresp
+	expect resp.http.X-Obj == "/big"
+	expect resp.bodylen == 1800000
+	expect resp.http.X-Vinyl ~ " "
+	txreq -url "/bigc"
+	rxresp
+	expect resp.http.X-Obj == "/bigc"
+	expect resp.bodylen == 1800000
+	expect resp.http.X-Vinyl ~ " "
+} -run
+vinyl v1 -expect MAIN.backend_req == 3
+
+vinyl v1 -stop
+
+server s1 {
+	rxreq
+	expect req.url == "/big"
+	txresp -bodylen 1800000
+} -start
+
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.c_restored == 1
+
+client c1 {
+	txreq -url "/small"
+	rxresp
+	expect resp.http.X-Obj == "/small"
+	expect resp.bodylen == 100000
+	expect resp.http.X-Vinyl ~ " "
+	txreq -url "/big"
+	rxresp
+	expect resp.http.X-Obj == "/big"
+	expect resp.bodylen == 1800000
+	expect resp.http.X-Vinyl !~ " "
+} -run
+vinyl v1 -expect HOGAN.hogan.c_too_big == 1
+vinyl v1 -expect MAIN.backend_req == 1

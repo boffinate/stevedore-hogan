@@ -1,0 +1,47 @@
+vtest "hogan: gc_cutoff= and its default, in g_gc_cutoff and in RocksDB's options"
+
+# Without disk= the cutoff stays 0.25. With disk= it defaults to four
+# memtables over the live target (half of disk=), at most 0.25: at the
+# 16M memtable of a 16M RAM size, 64M / 512M = 0.125 for disk=1G, and
+# 64M / 128M, capped to 0.25, for disk=256M. An explicit gc_cutoff= wins.
+# g_gc_cutoff is the cutoff times 1000, and 0 with blob_gc=0; the body
+# column family's section of the newest OPTIONS file shows what RocksDB
+# was given. gc_cutoff= with blob_gc=0 is refused.
+
+vinyl v1 -jail "-jnone" -arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/h1,16M" -vcl { backend none none; } -start
+vinyl v1 -expect HOGAN.hogan.g_gc_cutoff == 250
+
+vinyl v2 -jail "-jnone" -arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/h2,16M,disk=1G" -vcl { backend none none; } -start
+vinyl v2 -expect HOGAN.hogan.g_gc_cutoff == 125
+
+vinyl v3 -jail "-jnone" -arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/h3,16M,disk=1G,gc_cutoff=0.02" -vcl { backend none none; } -start
+vinyl v3 -expect HOGAN.hogan.g_gc_cutoff == 20
+
+vinyl v4 -jail "-jnone" -arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/h4,16M,disk=256M" -vcl { backend none none; } -start
+vinyl v4 -expect HOGAN.hogan.g_gc_cutoff == 250
+
+vinyl v5 -jail "-jnone" -arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/h5,16M,blob_gc=0" -vcl { backend none none; } -start
+vinyl v5 -expect HOGAN.hogan.g_gc_cutoff == 0
+
+shell {
+	cutoff() {
+		awk '/^\[CFOptions "body"\]/ { b = 1 }
+		    b && /blob_garbage_collection_age_cutoff=/ {
+			sub(/.*=/, ""); print; exit }' \
+		    $(ls ${tmpdir}/$1/OPTIONS-* | tail -1)
+	}
+	test "$(cutoff h1)" = 0.250000
+	test "$(cutoff h2)" = 0.125000
+	test "$(cutoff h3)" = 0.020000
+	test "$(cutoff h4)" = 0.250000
+}
+
+shell -err -expect "gc_cutoff= needs blob_gc=1" {
+	exec timeout 20 vinyld -F -n ${tmpdir}/v6 -a 127.0.0.1:0 -b none \
+	    -E ${libhogan} -s hogan=hogan,${tmpdir}/h6,16M,blob_gc=0,gc_cutoff=0.1
+}

@@ -1,6 +1,6 @@
 # hogan
 
-Hogan is a Vinyl stevedore that serves objects from RAM and saves every finished object to RocksDB, with bodies in a BlobDB column family. When RAM is full, idle saved objects are dropped whole, body, headers and ESI data, and only a 48 B stub stays next to Vinyl's objcore; they are read back from RocksDB when they are next needed. Objects and bans come back after a restart.
+Hogan is a Vinyl stevedore that serves objects from RAM and saves every finished object to RocksDB, with bodies in a BlobDB column family. When RAM is full, idle saved objects are dropped whole, body, headers and ESI data, and only a 56 B stub stays next to Vinyl's objcore; they are read back from RocksDB when they are next needed. Objects and bans come back after a restart.
 
 It is built as a Vinyl extension (`-E libhogan.so`) and is used with:
 
@@ -19,11 +19,17 @@ vinyld -E /path/to/libhogan.so -s hogan=hogan,/var/lib/hogan,2G[,key=value...]
 | `direct_reads=0\|1` | 1 | Open SST and blob files for reading with O_DIRECT. It is on by default because buffered reads make the page cache a second cache outside the RAM size, so the RAM size no longer describes the memory hogan uses. Fellow reads with direct I/O too, and every 3M-object benchmark ran with direct reads. The cost: when the whole data set fits in the page cache, buffered reads are faster. At 100k objects and a 256M RAM size, buffered reads gave 117,214 warm-hit RPS against 111,662, and 21,963 mixed-read RPS against 20,459. |
 | `direct_writes=0\|1` | 1 | Write the SST and blob files of flushes and compactions with O_DIRECT, bypassing the page cache. The WAL stays buffered. It is on by default because buffered writes filled about 12 GiB of page cache after a fill of 3M objects, and direct writes cost nothing measurable in throughput, CPU or latency. |
 | `blob_gc=0\|1` | 1 | Blob garbage collection. With 0, the bodies of deleted and replaced objects are never reclaimed and the database only grows, so it is for diagnosis, not for production. |
+| `gc_cutoff=<fraction>` | 0.25; with `disk=`, 4 × `memtable=` ÷ (`disk=` ÷ 2), at most 0.25 | Blob garbage collection age cutoff: a compaction moves the live bodies out of this share of the oldest blob files. See "Blob garbage collection" below. Refused with `blob_gc=0`. |
+| `objects=<n>` | off | Target for the number of objects hogan serves, in RAM and on disk together. See "Caps" below. |
+| `disk=<bytes>` | off | Target for the space the database directory takes, at least 1M. See "Caps" below. |
 | `queue=<bytes>` | min(64M, RAM/8) | Most body bytes waiting for the writer. A finished fetch waits for room beyond it. |
 | `linger=<µs>` | 1000 | How long the writer lets a short batch fill, from the arrival of its first record. 0 turns it off. |
 | `test_read_fail=<n>` | off | Test builds (`HOGAN_DEBUG=1`) only: the *n*th RocksDB read of a reload, counted from 1, fails as if RocksDB had returned an error. |
 | `test_write_fail=<path>` | off | Test builds only: while the file exists, every batch write fails as if RocksDB had returned an error. |
 | `test_nofile=<n>` | off | Test builds only: set the open file limit to *n* (at least 64) instead of raising it. |
+| `test_write_delay=<µs>` | off | Test builds only: sleep this long before every batch write, so the queue fills. |
+| `test_free_delay=<µs>` | off | Test builds only: sleep this long in every free of an object. Frees mostly run on Vinyl's expiry thread, so this holds it back. |
+| `test_compact_idle=<s>` | 30 | Test builds only: how long no object must have been saved before deletes alone ask for a flush and compaction (see "Freeing space after deletes"). |
 
 A filesystem without O_DIRECT, such as ramfs, or tmpfs on older kernels, needs `direct_reads=0,direct_writes=0`. With either of them on, RocksDB refuses to open the database and vinyld does not start; the error names the options that are on.
 
@@ -47,14 +53,14 @@ Sizes are jemalloc chunks:
 |---|---|---|---|
 | Object headers (`struct object`, 128 B, plus the stored headers) | about 304 B charged, a 320 B chunk, with typical headers | while the object is in RAM | yes |
 | `struct hogan_st` (72 B), one per allocation | 80 B chunk | one for the headers and one per body chunk, while they are in RAM | no |
-| `struct hogan_obj` (48 B, plus the Vary string) | 48 B chunk; 80 B with a typical `Vary: Accept-Encoding` | always | no |
+| `struct hogan_obj` (56 B, plus the Vary string) | 64 B chunk; 80 or 96 B with a typical `Vary: Accept-Encoding` | always | no |
 | `struct hogan_res` (48 B) | 48 B chunk | while the object is in RAM | no |
 | Save record (`struct hogan_rec`, 64 B) | 64 B chunk | while the save is queued | no |
 | Vinyl core: objcore (168 B), objhead (112 B) and the rest | about 408 B | always | no |
 
 ### Eviction
 
-Eviction drops the whole object: the body, `struct object` with its headers, and the ESI data. What stays is the objcore and `struct hogan_obj` (the stub, 48 B plus the Vary string). The design estimates such an object at 488 B: 48 B of stub, 408 B of Vinyl and about 32 B that could not be attributed, or 520 B with a typical Vary. None of it is charged to the RAM size, so the RAM size only has to hold the objects in use, and a small one such as 128m should be able to serve millions of objects. That is an estimate; it has not been measured on a full-size cache. The loader restores every object as a stub too, so a small RAM size survives a restart with millions of objects.
+Eviction drops the whole object: the body, `struct object` with its headers, and the ESI data. What stays is the objcore and `struct hogan_obj` (the stub, 56 B plus the Vary string). The design estimates such an object at 504 B: a 64 B chunk for the stub, 408 B of Vinyl and about 32 B that could not be attributed, or 520 to 536 B with a typical Vary. None of it is charged to the RAM size, so the RAM size only has to hold the objects in use, and a small one such as 128m should be able to serve millions of objects. That is an estimate; it has not been measured on a full-size cache. The loader restores every object as a stub too, so a small RAM size survives a restart with millions of objects.
 
 The stub answers everything Vinyl asks without a request: the VXID, Vary, body length and object flags (see below). Lookups match Vary against it, and the expiry thread, purges and frees never read the disk. Anything else reads the object back from RocksDB in one Get:
 
@@ -77,15 +83,91 @@ An object read back from disk for a delivery is allocated even when dropping oth
 
 Attribute reads without the body always go over the RAM size, and the writer thread wins the overshoot back as described above, also when no fetch follows.
 
+## Caps: `objects=` and `disk=`
+
+Both are off by default. Without them hogan keeps every object until it expires or is purged, so the number of objects grows without a limit, and with it the memory outside the RAM size and the space on disk.
+
+### How objects are removed
+
+When a cap needs room, hogan removes whole objects through Vinyl's LRU nuke, least recently used first. It does this when a new object is created, in the fetch, before the body arrives. Removing an object frees its objcore, its stub, any body in RAM, and its records on disk, which the writer deletes. Vinyl's LRU order is approximate: an object moves to the back only when it was last moved more than `lru_interval` ago.
+
+- One fetch nukes at most `nuke_limit` objects (Vinyl's parameter, default 50), counting the nukes Vinyl makes for RAM.
+- A nuked object stops counting against the caps at once, but the expiry thread frees it later. `g_nuked_pending` shows how many are waiting.
+- When nothing can be nuked, because every candidate is in use or the fetch has used up its `nuke_limit`, the new object is still created and `c_cap_over` counts it. Failing the fetch would turn a cache full of busy objects into errors for clients. Later new objects remove the overshoot as well as making their own room. A cache that gets no new objects stays over; `g_cap_over_objects` and `g_cap_over_bytes` show by how much.
+- Cap nukes count in Vinyl's `MAIN.n_lru_nuked` along with the nukes for RAM. `c_cap_nuke_objects` and `c_cap_nuke_disk` count the cap nukes, so `n_lru_nuked` minus those two is the nukes for RAM, which mean the RAM size is too small for the objects in use.
+
+### `objects=`
+
+`objects=` is a target for the number of objects: those in RAM, stubs, and those waiting to be saved. Private and hit-for-miss objects never reach hogan's storage and are not counted. `g_objects` is the count, kept with or without the cap.
+
+It is a count, not bytes, because most of an object's memory belongs to Vinyl, which hogan cannot measure. To turn a memory budget into a count, use the per-object figures above: about 504 B for an object that is only on disk, or 520 to 536 B with a typical Vary. A hogan container with 3M objects held about 1.7 GiB, so a 1 GiB server holds about 1.5M objects whatever the disk size. On top of `objects=` times the per-object figure come:
+
+- objects already nuked that the expiry thread has not freed yet (`g_nuked_pending`);
+- new objects created while nothing could be nuked (`g_cap_over_objects`), which stay until later new objects remove them, so a quiet cache can stay over its cap after a burst;
+- the RAM size, RocksDB's write buffers and block cache (see "Memory outside the RAM size"), and Vinyl's own fixed memory.
+
+### `disk=`
+
+`disk=` is a target for the space the database directory takes: SST files, blob files, the WAL, the MANIFEST and RocksDB's info logs. It is not a guarantee. Nothing in RocksDB bounds the output of a single compaction in bytes, so hogan keeps headroom instead, sized from its settings and from compaction sizes measured under churn. In those measurements, with the blob garbage collection cutoff at 0.05, the directory peaked at 87% of the `disk=` that would hold those live bytes at half of it with this reserve. The caps themselves have only been tested at small scale so far.
+
+Deleting an object does not free its space at once. Its SST entries go at the next compaction, and its body only when blob garbage collection rewrites its blob file. So `disk=` is kept with two separate limits.
+
+**Live bytes, kept by nuking.** Live bytes (`g_live_bytes`) are hogan's count of the key and value bytes of its objects' records in the three column families. Hogan keeps them at or under half of `disk=`, called the live target below. The other half is room for garbage not yet collected and for compaction output.
+
+- A new object counts its expected size at once, so concurrent fetches see each other's room. The expected size is the Content-Length when the response has one (Vinyl removes it when gzip, gunzip or ESI change the length), and otherwise a running average of recent saves.
+- When the save is queued, the real size replaces the expected one. The queue's own limit, `queue=`, bounds how many bytes are counted before they are written.
+- An object stops counting when it is nuked, when it is freed, or when it turns out not to be saved.
+- A new object that takes live bytes over the live target nukes until they are back under. A cache that is filling, or one emptied by expiry and purges, nukes nothing.
+
+**Objects too big to keep.** An object whose records would take more than an eighth of the live target is not saved, since one object could otherwise push out much of the cache. It is served and kept in RAM like any other, until Vinyl nukes it for RAM, and `c_too_big` counts it. With a Content-Length this is known before the object is created, so it nukes nothing for disk room.
+
+**Physical bytes, kept by stopping saves.** About once a second hogan adds up the blocks allocated to the files in the directory (`g_disk_bytes`), not their sizes, because RocksDB preallocates the WAL and the MANIFEST. When that figure, plus what the writer has written since, plus a reserve (`g_disk_reserve`), reaches `disk=`, new objects are not saved (`c_disk_full`). They stay in RAM unsaved, as when the writer cannot write, and Vinyl nukes them when RAM needs the room. Saving resumes when the directory shrinks again. The aim is that RocksDB never runs out of space, because that leaves it refusing writes until it is reopened. If the directory cannot be read, hogan logs it once and treats the disk as full, so saves stop until a scan succeeds; `g_disk_bytes` keeps the last figure read.
+
+The reserve covers what RocksDB can still write after hogan stops saving:
+
+- one body compaction, a tenth of the live target. Only one, because body compactions cannot run in parallel: every L0 file of the body column family spans the whole key range, with new ids at the top and deletes at the bottom;
+- one memtable flush;
+- the meta and fixed compactions, about 75 bytes per object;
+- every memtable: three of `memtable=` and four of an eighth of it;
+- twice `queue=`: the queue, and the batch being written;
+- the WAL growing to its limit of 4 × `memtable=`, plus half a memtable.
+
+At RAM 128m (16M memtable, 16M queue) the fixed part of the reserve is 176 MiB, before the tenth of the live target and the per-object part. Just after a fill, the directory has reached 1.74 times live bytes in tests, which leaves room for a reserve of about an eighth of `disk=`. So `disk=` should be at least about 12 times the fixed part: about 2.2G at RAM 128m. Below that, saves stop more often. Hogan warns at startup when the live target and the reserve alone reach `disk=`.
+
+**Freeing space after deletes.** RocksDB compacts the body column family after four memtable flushes, and deletes alone barely fill a memtable. After a burst of expiries or purges, nothing would be compacted and the space would stay taken. So hogan flushes the body column family and asks RocksDB to compact all of it, which also runs blob garbage collection over the oldest blob files (`c_disk_compact`), in two cases:
+
+- While saves are stopped. The bottom level is compacted even if the flush wrote nothing, so that each request frees some garbage.
+- While saves go on, only when deletes have nothing behind them: objects have been deleted since the last request, no object has been saved for 30 s, the last request was at least 30 s ago, and the directory holds more than live bytes plus the reserve. While objects are being saved, RocksDB's own compactions free the space. A full cache under churn stays over the live target plus the reserve, so asking whenever the directory was over that would rewrite the body column family every few seconds. The line is live bytes rather than the live target because a purge empties the cache without shrinking the directory.
+
+There is one request at a time, at least 5 s apart.
+
+With `disk=`, RocksDB keeps four info logs of at most `disk=` ÷ 256 each (between 1M and 64M), and the MANIFEST starts a new file at the same size. An empty database already takes about 6 MB: 4 MB preallocated for the MANIFEST, and 2 MB for the WAL with small memtables.
+
+`blob_gc=0` with `disk=` is allowed, with a warning: a blob file is then reclaimed only when every body in it is deleted, which a cache that keeps some objects for a long time may never reach.
+
+### Blob garbage collection
+
+A compaction of the body column family moves the live bodies out of the oldest `gc_cutoff=` share of blob files, so those files can be deleted. At RocksDB's default of 0.25, that moves about a fifth of live bytes at every body compaction, so the bytes written per object grow with the size of the cache. With 4.4 KB objects at 1 GB of live data, the process wrote 23.0 KB per object at 0.25, WAL included; at 0.05 it wrote 5.3 KB per object at 1.1 GB and 10.3 KB at 2.3 GB.
+
+Collection stays cheap while the cutoff covers no more blob files than one body compaction adds, which is four memtable flushes. So with `disk=` the default is 4 × `memtable=` over the live target, at most 0.25: 0.0625 at `disk=2G` with a 16M memtable, and about 0.005 at `disk=26G`. Without `disk=` the default stays 0.25. That rule rests on a few runs up to 2.3 GB of live data, in which objects left in the order they arrived; cutoffs below 0.05 have not been measured. `g_gc_cutoff` shows the cutoff in use, times 1000.
+
+The cutoff also sets the size of the largest compaction, as a share of live bytes: 0.25 to 0.35 at 0.25, 0.1 to 0.15 at 0.1, and 0.02 to 0.075 at 0.05, measured under churn. A `gc_cutoff=` above the default can make one compaction larger than the reserve's tenth of the live target.
+
+### Restart with caps
+
+The loader restores every saved object as a stub. If the database holds more than the caps allow, for example after a cap was lowered, the loader keeps the newest objects by creation and deletes the rest, with one range delete per column family, before it restores anything. It logs how many it dropped, and `c_restore_capped` counts them. LRU order does not survive a restart, so creation order is the best one available. Finding where to cut means reading the meta and fixed records newest first, once, before the usual pass, so with a cap set, startup reads them twice.
+
+The first directory scan runs before any fetch can save, so if the files are still over `disk=`, saving starts stopped and the flush and compaction requests begin. Dropping the oldest objects usually brings the files back under, because their bodies sit in the oldest blob files, which then become garbage whole. If the files stay over while live bytes are within the live target, the garbage is in blob files that also hold live bodies. Hogan then keeps saves stopped and keeps asking for compactions, each of which moves the live bodies out of the oldest `gc_cutoff=` share of blob files, so the space comes back over several requests. Meanwhile new objects are served from RAM unsaved. Hogan does not nuke objects to bring physical bytes down, and it does not raise the cutoff to collect everything at once, because that compaction would first write up to all the live bytes again, on a disk that is already full.
+
 ## On-disk format
 
-This is format 2. Every object has one record in each of three column families, all keyed by the object's id as 8 bytes, big-endian. The three are written in one batch when the object is saved and deleted in one batch when it is freed. Records are in host byte order.
+This is format 3. Every object has one record in each of three column families, all keyed by the object's id as 8 bytes, big-endian. The three are written in one batch when the object is saved and deleted in one batch when it is freed. Records are in host byte order.
 
 | Column family | Record | Size | Written |
 |---|---|---|---|
-| `meta` | magic `HGM2`, version, `t_origin`, `ttl`, `grace`, `keep`, ban time | 40 B | at the save, and again on every TTL or ban change that alters them |
-| `fixed` | magic `HGF2`, version, `oa_present`, digest, body length (OA_LEN), VXID, Vary length, object flags (OA_FLAGS), one byte reserved for hogan's own flags (0), then the Vary string | 60 B plus Vary | once, at the save |
-| `body` | magic `HGA2`, version, headers length, ESI data length, gzip bits, last-modified time (56 B), then the stored headers, the ESI data and the body | 56 B plus headers, ESI data and body | once, at the save |
+| `meta` | magic `HGM3`, version, `t_origin`, `ttl`, `grace`, `keep`, ban time | 40 B | at the save, and again on every TTL or ban change that alters them |
+| `fixed` | magic `HGF3`, version, `oa_present`, digest, body length (OA_LEN), VXID, Vary length, object flags (OA_FLAGS), one byte reserved for hogan's own flags (0), the length of the headers and ESI data in the body record, then the Vary string | 64 B plus Vary | once, at the save |
+| `body` | magic `HGA3`, version, headers length, ESI data length, gzip bits, last-modified time (56 B), then the stored headers, the ESI data and the body | 56 B plus headers, ESI data and body | once, at the save |
 
 A TTL or ban change rewrites only the 40 B meta record, built from the objcore without touching the object's headers. `meta` and `fixed` keep their records in SST files, and only `body` uses BlobDB, so the Vary string can be read without touching a blob.
 
@@ -145,3 +227,5 @@ Five gauges show what RocksDB is doing in the background: `g_rocksdb_compactions
 `c_persist_bytes`, `c_reload_bytes` and `g_queue_bytes` count body bytes only, without the attribute block in front of the body.
 
 `g_stub` is the number of stubs, objects with nothing in RAM but the stub (they are also in `g_ondisk`). `c_attr_evict` counts objects dropped whole and `c_attr_reload` objects read back from a stub; `c_attr_reload_body` is the part of those that read the body in the same Get, and they are in `c_reload` as well. `c_reclaim` counts the times the writer thread dropped objects to bring RAM back within the RAM size. `c_stub_slim` counts slims of objects that were already stubs. `c_placeholder` counts objects turned into placeholders after a failed read; they are in `c_reload_fail` too. `c_overcommit` counts every reload, of attributes or body, that went over the RAM size.
+
+The caps' counters are described under "Caps" above: `g_objects`, `g_live_bytes`, `c_cap_nuke_objects`, `c_cap_nuke_disk`, `c_cap_over`, `g_cap_over_objects`, `g_cap_over_bytes` and `g_nuked_pending`; with `disk=`, `g_disk_bytes`, `g_disk_reserve`, `c_disk_full`, `c_too_big` and `c_disk_compact`; and `g_gc_cutoff` and `c_restore_capped`. `g_objects` and `g_live_bytes` are kept with the caps off too.

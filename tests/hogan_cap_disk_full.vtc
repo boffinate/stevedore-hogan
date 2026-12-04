@@ -1,0 +1,121 @@
+vtest "hogan: with disk=, saves stop when the directory is nearly full and resume"
+
+# The directory scan counts every file in the database directory, so a
+# 24 MiB file put there by the test takes the directory, plus the reserve,
+# past disk=32M. Saves stop: /b is served and kept in RAM, but not saved,
+# and hogan asks RocksDB to flush and compact the body column family to
+# free space. Once the file is gone saves resume, with no RocksDB write
+# error on the way. After a restart /a and /c come back and /b does not.
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -bodylen 10000
+
+	rxreq
+	expect req.url == "/b"
+	txresp -bodylen 10000
+
+	rxreq
+	expect req.url == "/c"
+	txresp -bodylen 10000
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=32M,memtable=512K,queue=512K" \
+	-vcl+backend {
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+		set beresp.http.X-Obj = bereq.url;
+	}
+} -start
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.http.X-Obj == "/a"
+	expect resp.bodylen == 10000
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vinyl v1 -expect HOGAN.hogan.c_disk_compact == 0
+
+shell {
+	head -c 25165824 /dev/urandom > ${tmpdir}/hogan.db/filler
+	for i in $(seq 50); do
+		b=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes |
+		    awk '{print $2}')
+		test "$b" -gt 30000000 && exit 0
+		sleep 0.1
+	done
+	echo "disk bytes $b"
+	exit 1
+}
+
+client c1 {
+	txreq -url "/b"
+	rxresp
+	expect resp.http.X-Obj == "/b"
+	expect resp.bodylen == 10000
+	txreq -url "/b"
+	rxresp
+	expect resp.http.X-Obj == "/b"
+	expect resp.bodylen == 10000
+	expect resp.http.X-Vinyl ~ " "
+} -run
+vinyl v1 -expect HOGAN.hogan.c_disk_full == 1
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vinyl v1 -expect HOGAN.hogan.g_objects == 2
+vinyl v1 -expect HOGAN.hogan.c_disk_compact > 0
+
+shell {
+	rm ${tmpdir}/hogan.db/filler
+	for i in $(seq 50); do
+		b=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes |
+		    awk '{print $2}')
+		test "$b" -lt 20000000 && exit 0
+		sleep 0.1
+	done
+	echo "disk bytes $b"
+	exit 1
+}
+
+client c1 {
+	txreq -url "/c"
+	rxresp
+	expect resp.http.X-Obj == "/c"
+	expect resp.bodylen == 10000
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 2
+vinyl v1 -expect HOGAN.hogan.c_disk_full == 1
+vinyl v1 -expect HOGAN.hogan.c_write_fail == 0
+vinyl v1 -expect HOGAN.hogan.c_persist_fail == 0
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+vinyl v1 -stop
+
+server s1 {
+	rxreq
+	expect req.url == "/b"
+	txresp -bodylen 10000
+} -start
+
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.c_restored == 2
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.http.X-Obj == "/a"
+	expect resp.http.X-Vinyl ~ " "
+	txreq -url "/c"
+	rxresp
+	expect resp.http.X-Obj == "/c"
+	expect resp.http.X-Vinyl ~ " "
+	txreq -url "/b"
+	rxresp
+	expect resp.http.X-Obj == "/b"
+	expect resp.bodylen == 10000
+	expect resp.http.X-Vinyl !~ " "
+} -run
+vinyl v1 -expect MAIN.backend_req == 1

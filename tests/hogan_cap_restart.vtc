@@ -1,0 +1,103 @@
+vtest "hogan: a restart with lower caps keeps the newest objects"
+
+# v1 saves 20 objects of 100000 bytes with no caps. The database is then
+# opened twice more, each time from a copy of it:
+#  - v2 with objects=12 keeps /r8 to /r19, the newest by creation, and
+#    deletes the 8 older ones at load;
+#  - v3 with disk=2M keeps live bytes to 1 MiB: about 100300 bytes per
+#    object, so 10 fit and /r10 to /r19 stay. The directory is still over
+#    disk= after the load, so saves start stopped.
+# The objects kept are hits read back from disk; the ones dropped are
+# misses.
+
+server s1 -repeat 20 {
+	rxreq
+	txresp -bodylen 100000
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M" \
+	-vcl+backend {
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+		set beresp.http.X-Obj = bereq.url;
+	}
+} -start
+
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} r 0 19 100000 miss
+}
+vinyl v1 -expect HOGAN.hogan.c_persist == 20
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.g_objects == 20
+vinyl v1 -stop
+
+shell {cp -a ${tmpdir}/hogan.db ${tmpdir}/hogan2.db}
+
+server s1 -repeat 1 {
+	rxreq
+	expect req.url == "/r0"
+	txresp -bodylen 100000
+} -start
+
+vinyl v2 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,objects=12" \
+	-vcl+backend {
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+		set beresp.http.X-Obj = bereq.url;
+	}
+} -start
+vinyl v2 -expect HOGAN.hogan.c_restored == 12
+vinyl v2 -expect HOGAN.hogan.c_restore_capped == 8
+vinyl v2 -expect HOGAN.hogan.c_restore_skip == 0
+vinyl v2 -expect HOGAN.hogan.g_objects == 12
+
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_get.py ${v2_addr} ${v2_port} r 8 19 100000 hit
+}
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_get.py ${v2_addr} ${v2_port} r 0 0 100000 miss
+}
+vinyl v2 -expect MAIN.backend_req == 1
+vinyl v2 -expect HOGAN.hogan.c_cap_nuke_objects == 1
+vinyl v2 -expect HOGAN.hogan.g_objects == 12
+vinyl v2 -expect HOGAN.hogan.c_reload_fail == 0
+vinyl v2 -stop
+
+server s1 -repeat 1 {
+	rxreq
+	expect req.url == "/r9"
+	txresp -bodylen 100000
+} -start
+
+vinyl v3 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan2.db,16M,disk=2M,memtable=512K,queue=512K" \
+	-vcl+backend {
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+		set beresp.http.X-Obj = bereq.url;
+	}
+} -start
+vinyl v3 -expect HOGAN.hogan.c_restored == 10
+vinyl v3 -expect HOGAN.hogan.c_restore_capped == 10
+vinyl v3 -expect HOGAN.hogan.g_objects == 10
+shell {
+	b=$(vinylstat -n ${v3_name} -1 -f HOGAN.hogan.g_live_bytes |
+	    awk '{print $2}')
+	echo "live $b"
+	test "$b" -gt 1000000 && test "$b" -le 1048576
+}
+
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_get.py ${v3_addr} ${v3_port} r 10 19 100000 hit
+}
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_get.py ${v3_addr} ${v3_port} r 9 9 100000 miss
+}
+vinyl v3 -expect MAIN.backend_req == 1
+vinyl v3 -expect HOGAN.hogan.c_disk_full == 1
+vinyl v3 -expect HOGAN.hogan.c_reload_fail == 0

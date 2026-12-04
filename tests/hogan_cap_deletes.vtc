@@ -1,0 +1,95 @@
+vtest "hogan: deletes with no saves behind them free space under disk="
+
+# 220 objects of 200000 bytes fill disk=64M: live bytes are kept to 32 MiB
+# and the directory reaches about 42 MB. A ban then kills 200 of them with
+# no new objects behind it. The deletes alone barely fill a memtable, so
+# RocksDB compacts nothing by itself: in a run without the request below,
+# the directory still held 40 MB for 4 MB live 8 s later. Once no object
+# has been saved for test_compact_idle seconds, hogan asks for a flush and
+# a compaction of the body column family, which drops the deleted bodies'
+# blob files, and the directory falls back towards live bytes.
+
+shell {exec 2>/dev/null; yes 01234567 | tr -d '\n' | head -c 200000 > ${tmpdir}/body.bin}
+
+shell {
+	python3 -I ${testdir}/hogan_backend.py ${tmpdir}/origin.port \
+	    ${tmpdir}/body.bin keepalive </dev/null >/dev/null 2>&1 &
+	echo $! > ${tmpdir}/origin.pid
+	for i in $(seq 50); do
+		test -f ${tmpdir}/origin.port && break
+		sleep 0.1
+	done
+	cat > ${tmpdir}/fill.vcl <<-EOV
+	vcl 4.1;
+	backend origin {
+		.host = "127.0.0.1";
+		.port = "$(cat ${tmpdir}/origin.port)";
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+		set beresp.http.X-Obj = bereq.url;
+		if (bereq.url ~ "^/d2[01]") {
+			set beresp.http.X-Tag = "keep";
+		} else {
+			set beresp.http.X-Tag = "go";
+		}
+	}
+	EOV
+}
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-pban_lurker_age=0" \
+	-arg "-pban_lurker_sleep=0.01" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,4M,disk=64M,memtable=512K,queue=512K,test_compact_idle=3" \
+	-vcl {
+	backend none none;
+} -start
+vinyl v1 -cliok "vcl.load fill ${tmpdir}/fill.vcl"
+vinyl v1 -cliok "vcl.use fill"
+vinyl v1 -cliok "param.set vsl_mask none"
+
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} d 0 219 200000 miss
+}
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.c_disk_full == 0
+shell {
+	vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes \
+	    -f HOGAN.hogan.c_disk_compact | awk '{ v[$1] = $2 } END {
+		print v["HOGAN.hogan.g_disk_bytes"],
+		    v["HOGAN.hogan.c_disk_compact"] }' > ${tmpdir}/before
+	read b0 r0 < ${tmpdir}/before
+	echo "disk bytes $b0, requests $r0"
+	test "$b0" -gt 30000000
+}
+
+vinyl v1 -cliok "ban obj.http.X-Tag == go"
+vinyl v1 -expect MAIN.bans_lurker_obj_killed == 147
+vinyl v1 -expect HOGAN.hogan.g_objects == 20
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+shell {
+	read b0 r0 < ${tmpdir}/before
+	for i in $(seq 300); do
+		set -- $(vinylstat -n ${v1_name} -1 \
+		    -f HOGAN.hogan.g_disk_bytes -f HOGAN.hogan.c_disk_compact |
+		    awk '{ v[$1] = $2 } END {
+			print v["HOGAN.hogan.g_disk_bytes"],
+			    v["HOGAN.hogan.c_disk_compact"] }')
+		b=$1 r=$2
+		test "$r" -gt "$r0" && test "$b" -lt $((b0 / 2)) && break
+		sleep 0.1
+	done
+	echo "disk bytes $b0 -> $b, requests $r0 -> $r"
+	test "$r" -gt "$r0" && test "$b" -lt $((b0 / 2))
+}
+vinyl v1 -expect HOGAN.hogan.c_disk_full == 0
+vinyl v1 -expect HOGAN.hogan.c_write_fail == 0
+
+# The 20 kept are still there.
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} d 200 219 200000 hit
+}
+
+shell {kill $(cat ${tmpdir}/origin.pid)}
