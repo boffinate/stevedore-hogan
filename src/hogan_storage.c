@@ -101,6 +101,9 @@
  *			HOGAN_DEBUG builds only: the keep budget for objects
  *			not saved (default an eighth of the RAM size); the
  *			hard limit is twice it
+ *   test_esi_nuke=1	HOGAN_DEBUG builds only: ESI data for an object
+ *			created while saves are stopped gets no RAM until
+ *			nukes are allowed, as if RAM were full
  *
  * The caps. objects= and disk= are kept by removing whole objects through
  * Vinyl's LRU nuke when a new object is created (hogan_allocobj()), least
@@ -426,6 +429,7 @@ struct hogan_sc {
 	unsigned		test_nofile;
 	unsigned		test_write_delay;	/* µs */
 	unsigned		test_free_delay;	/* µs */
+	unsigned		test_esi_nuke;
 #endif
 
 	const struct stevedore	*stv;
@@ -2692,6 +2696,8 @@ hogan_getspace(struct worker *wrk, struct objcore *oc, ssize_t *sz,
 		hogan_grow.ram = o->objstore->space;
 		VTAILQ_FOREACH(st2, &o->list, list)
 			hogan_grow.ram += st2->space;
+		if (o->aa_esidata != NULL)
+			hogan_grow.ram += o->aa_esidata->space;
 	}
 	need = hogan_grow.ram + want;
 
@@ -2728,23 +2734,71 @@ hogan_getspace(struct worker *wrk, struct objcore *oc, ssize_t *sz,
 	return (r);
 }
 
+/* ESI data for an object created while saves are stopped. It is the one
+ * attribute SML allocates storage for, with nukes allowed.
+ *
+ * It is tried first with no nukes, for the reason given at
+ * hogan_allocobj_unsaved(), and then once with them: a 304 copies the
+ * stale object's ESI data and asserts that the copy succeeds, so failing
+ * it would panic the child, where stock Vinyl nukes for it. ESI data is
+ * small and few objects have it, so this does not let bodies not saved
+ * push out saved objects.
+ *
+ * It is charged once allocated, without the hard limit check, like an
+ * object found unsaved at the end of its fetch: refusing it would fail the
+ * fetch or the 304 for a few bytes. The charge goes into ho->charged, so
+ * whatever gives back the reservation gives it back too, and into
+ * hogan_grow, so that a later chunk is not reserved against it. */
+static void *
+hogan_setattr_esi_unsaved(struct worker *wrk, struct hogan_sc *sc,
+    struct objcore *oc, ssize_t len, const void *ptr)
+{
+	struct hogan_obj *ho;
+	struct object *o;
+	void *r;
+	uint64_t add;
+	int sl, had;
+
+	ho = hogan_ho(oc);
+	CAST_OBJ_NOTNULL(o, oc->stobj->priv, OBJECT_MAGIC);
+	had = o->aa_esidata != NULL;
+	sl = wrk->strangelove;
+	wrk->strangelove = 0;
+#ifdef HOGAN_DEBUG
+	if (sc->test_esi_nuke && !had)
+		r = NULL;
+	else
+#endif
+		r = SML_methods.objsetattr(wrk, oc, OA_ESIDATA, len, ptr);
+	wrk->strangelove = sl;
+	if (r == NULL)
+		r = SML_methods.objsetattr(wrk, oc, OA_ESIDATA, len, ptr);
+	if (r == NULL || had)
+		return (r);
+	CHECK_OBJ_NOTNULL(o->aa_esidata, STORAGE_MAGIC);
+	add = o->aa_esidata->space;
+	if (hogan_grow.oc == oc)
+		hogan_grow.ram += add;
+	PTOK(pthread_mutex_lock(&sc->q_mtx));
+	sc->u_fetch += add;
+	ho->charged += add;
+	hogan_unsaved_gauges_locked(sc);
+	PTOK(pthread_mutex_unlock(&sc->q_mtx));
+	return (r);
+}
+
 /* Only called during the fetch: ObjSetAttr() asserts a boc. */
 static void * v_matchproto_(objsetattr_f)
 hogan_setattr(struct worker *wrk, struct objcore *oc, enum obj_attr attr,
     ssize_t len, const void *ptr)
 {
 	void *r;
-	int sl;
 
-	/* ESI data is the attribute SML allocates with nukes allowed; see
-	 * hogan_allocobj_unsaved() for why an object not saved must not. */
-	if (oc->stobj->priv2 != 0 &&
-	    (hogan_flags(hogan_ho(oc)) & HO_F_REFUSED)) {
-		sl = wrk->strangelove;
-		wrk->strangelove = 0;
-		r = SML_methods.objsetattr(wrk, oc, attr, len, ptr);
-		wrk->strangelove = sl;
-	} else
+	if (attr == OA_ESIDATA && oc->stobj->priv2 != 0 &&
+	    (hogan_flags(hogan_ho(oc)) & HO_F_REFUSED))
+		r = hogan_setattr_esi_unsaved(wrk, hogan_sc_of(oc), oc, len,
+		    ptr);
+	else
 		r = SML_methods.objsetattr(wrk, oc, attr, len, ptr);
 	if (oc->stobj->priv2 != 0) {
 		/* The stub's copies would go stale. */
@@ -4873,6 +4927,8 @@ hogan_init(struct stevedore *parent, int ac, char * const *av)
 				e = "test_free_delay must be 0 to 10000000 (µs)";
 			else
 				sc->test_free_delay = (unsigned)lu;
+		} else if (!strcmp(arg, "test_esi_nuke=1")) {
+			sc->test_esi_nuke = 1;
 		} else if (!strncmp(arg, "test_unsaved=", 13)) {
 			e = VNUM_2bytes(arg + 13, &u, 0);
 			if (e == NULL && u == 0)
