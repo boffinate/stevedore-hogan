@@ -546,6 +546,16 @@
 	counts the refusal in MAIN.n_lru_limited, because hogan lets it nuke
 	nothing for these objects.
 
+.. vinyl_vsc:: c_unsaved_recut
+	:type:	counter
+	:level:	diag
+	:oneliner:	TTL cuts of kept objects mailed to the expiry thread again
+
+	The cut can race the expiry thread's first time for the object, and
+	be lost. Hogan checks for that on both sides and mails the move again
+	when the stored time is later than the cut. The two checks can both
+	fire for one object, so this is an upper bound on cuts saved.
+
 .. vinyl_vsc:: c_unsaved_at_end
 	:type:	counter
 	:level:	info

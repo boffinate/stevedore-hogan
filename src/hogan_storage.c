@@ -155,6 +155,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2901,6 +2902,32 @@ hogan_obj_ram(const struct object *o)
 	return (ram);
 }
 
+/*--------------------------------------------------------------------
+ * A TTL cut can be lost to the expiry thread. exp_inbox() reads the
+ * timers and stores timer_when outside any lock, and EXP_Rearm() writes
+ * the timers and then mails a move only if timer_when is already stored
+ * and later than the new time. If the expiry thread reads the old TTL
+ * before the cut is written, and EXP_Rearm() reads timer_when before the
+ * expiry thread stores it, the object keeps its old time. Neither side
+ * orders its write before its read, so each needs a full fence before it
+ * checks: then at least one of hogan_unsaved_cut() and the OEV_TTLCHG
+ * that follows the store sees the other's write, and mails the move. Both
+ * seeing it only mails twice. EXP_Rearm() with NAN timers changes nothing
+ * and mails a move when the stored time is too late.
+ */
+static void
+hogan_recut(struct hogan_sc *sc, struct objcore *oc)
+{
+	vtim_real stored;
+
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	__atomic_load(&oc->timer_when, &stored, __ATOMIC_RELAXED);
+	if (stored == 0 || !(EXP_WHEN(oc) < stored))
+		return;
+	EXP_Rearm(oc, VTIM_real(), NAN, NAN, NAN);
+	HSTAT_ADD(sc, c_unsaved_recut, 1);
+}
+
 /* A finished object hogan does not save, within the keep budget. It is in
  * hogan's RAM, where hogan's eviction cannot drop it, so its life is cut to
  * shortlived from now, with no grace or keep. Measured from now rather than
@@ -2912,11 +2939,16 @@ hogan_obj_ram(const struct object *o)
  * reference and has dropped oh->mtx, which EXP_Rearm() may take. The
  * writer, which finds out that a batch cannot be written, holds neither a
  * reference to the objcore nor a safe way to get one, so objects in a
- * failing batch stay until it is written; they are at most queue= bytes. */
+ * failing batch stay until it is written; they are at most queue= bytes.
+ *
+ * The cut usually comes just after the fetch's EXP_Insert(), and can race
+ * the expiry thread's first time for the object; hogan_recut() is the
+ * other half of the remedy. If the time was already stored before the
+ * cut, EXP_Rearm() compared against it and mailed a move itself. */
 static int
 hogan_unsaved_cut(struct objcore *oc)
 {
-	vtim_real now;
+	vtim_real now, stored;
 	vtim_dur ttl;
 
 	now = VTIM_real();
@@ -2925,7 +2957,10 @@ hogan_unsaved_cut(struct objcore *oc)
 		return (0);
 	if (ttl > cache_param->shortlived)
 		ttl = cache_param->shortlived;
+	__atomic_load(&oc->timer_when, &stored, __ATOMIC_RELAXED);
 	EXP_Rearm(oc, now, ttl, 0, 0);
+	if (stored == 0)
+		hogan_recut(hogan_sc_of(oc), oc);
 	return (1);
 }
 
@@ -3346,7 +3381,6 @@ hogan_oc_event(struct worker *wrk, void *priv, struct objcore *oc,
 	vtim_real ban_t;
 
 	(void)wrk;
-	(void)ev;
 	CAST_OBJ_NOTNULL(sc, priv, HOGAN_SC_MAGIC);
 	CHECK_OBJ_NOTNULL(oc, OBJCORE_MAGIC);
 	if (oc->stobj->stevedore != sc->stv || oc->stobj->priv2 == 0)
@@ -3354,6 +3388,14 @@ hogan_oc_event(struct worker *wrk, void *priv, struct objcore *oc,
 	ho = hogan_ho(oc);
 	if (oc->objhead == NULL)
 		return;
+	/* OEV_BANCHG can come under oh->mtx, which EXP_Rearm() may take. The
+	 * flag is set before the cut, so after the fence it is seen whenever
+	 * the cut is. */
+	if (ev == OEV_TTLCHG) {
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+		if (hogan_flags(ho) & HO_F_UNSAVED)
+			hogan_recut(sc, oc);
+	}
 	mstripe = &sc->meta_stripes[ho->id % HOGAN_STRIPES];
 	PTOK(pthread_mutex_lock(mstripe));
 	/* Not saved, or saved but not yet copied: the writer reads the
