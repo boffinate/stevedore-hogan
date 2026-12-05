@@ -256,7 +256,10 @@
 	:type:	gauge
 	:level:	info
 	:format: bytes
-	:oneliner:	Body bytes waiting for the writer thread
+	:oneliner:	Record bytes of saves waiting for the writer thread
+
+	The body, headers and metadata of each save queued, as queue=
+	counts them.
 
 .. vinyl_vsc:: c_delete
 	:type:	counter
@@ -407,6 +410,16 @@
 
 	Also in MAIN.n_lru_nuked.
 
+.. vinyl_vsc:: c_cap_nuke_stuck
+	:type:	counter
+	:level:	info
+	:oneliner:	Objects nuked because saves were stuck stopped
+
+	While saves are stopped for disk= and compaction frees nothing, one
+	object is nuked for each new object refused, so that the cache turns
+	over and leaves garbage for the next compaction. Also in
+	MAIN.n_lru_nuked.
+
 .. vinyl_vsc:: c_cap_over
 	:type:	counter
 	:level:	info
@@ -463,7 +476,13 @@
 	:oneliner:	Flush and compaction requests made to free disk space
 
 	Made while saves are stopped, and after deletes once no object has
-	been saved for 30 s. See g_disk_compact_gap.
+	been saved for 30 s. See g_disk_compact_gap. While the filesystem
+	is too short of space for a compaction, a request is a flush only.
+
+.. vinyl_vsc:: c_disk_compact_stopped
+	:type:	counter
+	:level:	info
+	:oneliner:	Requests in c_disk_compact made while saves were stopped
 
 .. vinyl_vsc:: g_disk_compact_gap
 	:type:	gauge

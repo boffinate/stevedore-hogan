@@ -1,7 +1,7 @@
 vtest "hogan: objects dropped at a restart are compacted away once the cache is quiet"
 
-# v1 saves 40 objects of 200000 bytes with no caps. Reopened with
-# objects=10 and disk=64M, the load drops the 30 oldest in a range delete.
+# v1 saves 80 objects of 200000 bytes with no caps. Reopened with
+# objects=10 and disk=64M, the load drops the 70 oldest in a range delete.
 # Saves are not stopped, and nothing new is saved, so only the request
 # made after deletes in a quiet cache frees their space: the drops must
 # count as deletes for it. test_compact_idle=3 shortens the quiet time.
@@ -39,9 +39,9 @@ vinyl v1 -cliok "vcl.load fill ${tmpdir}/fill.vcl"
 vinyl v1 -cliok "vcl.use fill"
 
 shell -exit 0 -expect " 0 errors" {
-	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} p 0 39 200000 miss
+	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} p 0 79 200000 miss
 }
-vinyl v1 -expect HOGAN.hogan.c_persist == 40
+vinyl v1 -expect HOGAN.hogan.c_persist == 80
 vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
 vinyl v1 -stop
 
@@ -51,7 +51,7 @@ vinyl v2 -jail "-jnone" \
 	-vcl {
 	backend none none;
 } -start
-vinyl v2 -expect HOGAN.hogan.c_restore_capped == 30
+vinyl v2 -expect HOGAN.hogan.c_restore_capped == 70
 vinyl v2 -expect HOGAN.hogan.g_objects == 10
 vinyl v2 -expect HOGAN.hogan.c_disk_full == 0
 
@@ -72,5 +72,10 @@ shell {
 	echo "compactions $1, disk bytes $b0 then $2"
 	exit 1
 }
+
+# Saves never stopped, so the request was the one for deletes in a quiet
+# cache, not a forced one.
+vinyl v2 -expect HOGAN.hogan.c_disk_compact_stopped == 0
+vinyl v2 -expect HOGAN.hogan.c_disk_full == 0
 
 shell {kill $(cat ${tmpdir}/origin.pid)}

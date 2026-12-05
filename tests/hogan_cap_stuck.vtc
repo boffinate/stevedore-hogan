@@ -1,0 +1,142 @@
+vtest "hogan: saves stopped with no garbage to collect resume"
+
+# A full cache with no garbage at all can be over the line where saves
+# stop, and then no compaction frees anything: nothing is nuked while new
+# objects are refused, so nothing becomes garbage. disk= sizes where a
+# full cache does that are refused at startup, so here a file put in the
+# directory stands in for that overhead, beside 100 saved objects
+# of 200000 bytes and no garbage. Forced compactions free less than a
+# memtable each and back off. Once two have in a row, every new object
+# refused also nukes the least recently used one (c_cap_nuke_stuck). Its
+# blob files become garbage, the compactions free them, and saves resume
+# with the file still there. The last resort then stops.
+
+shell {exec 2>/dev/null; yes 01234567 | tr -d '\n' | head -c 200000 > ${tmpdir}/body.bin}
+
+shell {
+	python3 -I ${testdir}/hogan_backend.py ${tmpdir}/origin.port \
+	    ${tmpdir}/body.bin keepalive </dev/null >/dev/null 2>&1 &
+	echo $! > ${tmpdir}/origin.pid
+	for i in $(seq 50); do
+		test -f ${tmpdir}/origin.port && break
+		sleep 0.1
+	done
+	cat > ${tmpdir}/fill.vcl <<-EOV
+	vcl 4.1;
+	backend origin {
+		.host = "127.0.0.1";
+		.port = "$(cat ${tmpdir}/origin.port)";
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+		set beresp.http.X-Obj = bereq.url;
+	}
+	EOV
+}
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,4M,disk=64M,memtable=512K,queue=512K" \
+	-vcl {
+	backend none none;
+} -start
+vinyl v1 -cliok "vcl.load fill ${tmpdir}/fill.vcl"
+vinyl v1 -cliok "vcl.use fill"
+vinyl v1 -cliok "param.set vsl_mask none"
+
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} p 0 99 200000 miss
+}
+vinyl v1 -expect HOGAN.hogan.c_persist == 100
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.c_disk_full == 0
+
+# A file sized from the gauges, read after the scans have caught up, takes
+# the directory 4 MB past the line.
+shell {
+	cat > ${tmpdir}/fill.sh <<-'EOS'
+	name=$1 file=$2
+	set -- $(vinylstat -n $name -1 -f HOGAN.hogan.g_disk_bytes \
+	    -f HOGAN.hogan.g_disk_reserve |
+	    awk '{ v[$1] = $2 } END { print v["HOGAN.hogan.g_disk_bytes"],
+		v["HOGAN.hogan.g_disk_reserve"] }')
+	f=$((67108864 - $1 - $2 + 4000000))
+	echo "disk bytes $1, reserve $2, file $f"
+	head -c $f /dev/urandom > $file
+	EOS
+	cat > ${tmpdir}/stats.sh <<-'EOS'
+	vinylstat -n $1 -1 -f HOGAN.hogan.c_persist \
+	    -f HOGAN.hogan.c_disk_full -f HOGAN.hogan.c_cap_nuke_stuck \
+	    -f HOGAN.hogan.g_disk_bytes -f HOGAN.hogan.g_disk_compact_gap |
+	    awk '{ v[$1] = $2 } END { print v["HOGAN.hogan.c_persist"],
+		v["HOGAN.hogan.c_disk_full"],
+		v["HOGAN.hogan.c_cap_nuke_stuck"],
+		v["HOGAN.hogan.g_disk_bytes"],
+		v["HOGAN.hogan.g_disk_compact_gap"] }'
+	EOS
+	cat > ${tmpdir}/get.sh <<-'EOS'
+	python3 -I $1/hogan_get.py $2 $3 q $4 $4 200000 miss > $5/get.out
+	grep -q " 0 errors" $5/get.out || { cat $5/get.out; exit 1; }
+	EOS
+}
+delay 3
+shell {sh ${tmpdir}/fill.sh ${v1_name} ${tmpdir}/hogan.db/filler}
+delay 3
+
+# New objects, one every 0.2 s: the first is refused, and saves stay
+# stopped until the nukes have made room. On the way the gap backs off to
+# 20 s or more, and goes back to 5 s once the nukes have left a memtable
+# of garbage, before saves resume.
+shell {
+	get() { sh ${tmpdir}/get.sh ${testdir} ${v1_addr} ${v1_port} $1 ${tmpdir} || exit 1; }
+	get 0
+	set -- $(sh ${tmpdir}/stats.sh ${v1_name})
+	echo "first: saved $1, refused $2"
+	test "$1" -eq 100 && test "$2" -eq 1
+	backed=0 reset=0
+	i=1
+	while [ $i -lt 500 ]; do
+		get $i
+		set -- $(sh ${tmpdir}/stats.sh ${v1_name})
+		if [ "$1" -gt 100 ]; then
+			echo "after $i: saved $1, refused $2, stuck nukes $3, disk bytes $4, gap $5, backed off $backed, reset $reset"
+			echo "$2 $3" > ${tmpdir}/phase1
+			# One nuke for each refusal at most, and far from
+			# the whole cache.
+			test "$3" -gt 0 && test "$3" -le "$2" &&
+			    test "$3" -le 70 && test "$4" -lt 67108864 &&
+			    test "$reset" = 1
+			exit
+		fi
+		[ "$5" -ge 20 ] && backed=1
+		[ "$backed" = 1 ] && [ "$5" -eq 5 ] && [ "$3" -gt 0 ] && reset=1
+		i=$((i + 1))
+		sleep 0.2
+	done
+	echo "after $i: saved $1, refused $2, stuck nukes $3, disk bytes $4, gap $5"
+	exit 1
+}
+
+# Once saves resume, the last resort is off: with the file gone and a new
+# one taking the directory past the line again, the next refusals nuke
+# nothing, since the gap cannot have backed off to 20 s yet.
+shell {rm ${tmpdir}/hogan.db/filler}
+delay 3
+shell {sh ${tmpdir}/fill.sh ${v1_name} ${tmpdir}/hogan.db/filler}
+delay 2
+shell {
+	get() { sh ${tmpdir}/get.sh ${testdir} ${v1_addr} ${v1_port} $1 ${tmpdir} || exit 1; }
+	read r0 n0 < ${tmpdir}/phase1
+	set -- $(sh ${tmpdir}/stats.sh ${v1_name})
+	a0=$2
+	get 1000
+	get 1001
+	get 1002
+	set -- $(sh ${tmpdir}/stats.sh ${v1_name})
+	echo "refused $a0 then $2, stuck nukes $n0 then $3, gap $5"
+	test "$2" -eq $((a0 + 3)) && test "$3" -eq "$n0"
+}
+vinyl v1 -expect MAIN.fetch_failed == 0
+vinyl v1 -expect HOGAN.hogan.c_write_fail == 0
+
+shell {kill $(cat ${tmpdir}/origin.pid)}

@@ -60,8 +60,9 @@
  *			direct options are 0
  *   blob_gc=0|1		blob garbage collection (default 1). With 0, the
  *			bodies of deleted and replaced objects are never
- *			reclaimed: for diagnosis only
- *   queue=<bytes>	most body bytes waiting for the writer; a finished
+ *			reclaimed: for diagnosis only. Refused with disk=
+ *   queue=<bytes>	most record bytes of saves waiting for the writer
+ *			(body, headers and metadata); a finished
  *			fetch waits for room beyond it (default the smaller
  *			of 64M and an eighth of the RAM size). With disk=,
  *			also the largest object saved
@@ -80,8 +81,9 @@
  *			in RAM and on disk together (default off)
  *   disk=<bytes>	target for the space the database directory takes
  *			(default off); live bytes are kept to half of it.
- *			Refused if it leaves no room for garbage, with
- *			min_blob= above 0, or with memtable=0
+ *			Refused if it leaves no room for garbage, if it
+ *			does not fit on the filesystem, or with min_blob=
+ *			above 0, memtable=0 or blob_gc=0
  *   gc_cutoff=<fraction>
  *			blob garbage collection age cutoff (default 0.25;
  *			with disk=, 4 x memtable over the live target, at
@@ -189,6 +191,18 @@
 /* The longest gap that forced requests back off to while they free
  * nothing. */
 #define HOGAN_COMPACT_GAP_MAX	320
+/* The gap at which saves count as stuck: two forced requests in a row
+ * freed less than a memtable each. */
+#define HOGAN_COMPACT_STUCK	20
+/* disk=: what a full cache with no garbage at all takes in the directory,
+ * as a share of live bytes: the blob files, plus the SST files and the
+ * WAL beside them. Measured up to 1.17 under churn at 2G, and 1.20 at 768M
+ * with the WAL held by unflushed meta records. */
+#define HOGAN_FULL_RATIO	1.17
+/* The reserve's body compaction, as a multiple of gc_cutoff= x the live
+ * target. At a cutoff of 0.25 the largest jobs in three runs were 0.36,
+ * 0.41 and 0.544 x live bytes, the last 2.18 x the cutoff. */
+#define HOGAN_JOB_FACTOR	2.25
 /* Seconds with no object saved before deletes alone ask for a flush and
  * compaction while saves go on. */
 #define HOGAN_COMPACT_IDLE	30
@@ -221,6 +235,7 @@ struct hogan_rec {
 	uint64_t		id;
 	struct hogan_obj	*ho;		/* HR_SAVE */
 	int			copied;		/* HR_SAVE, writer only */
+	uint64_t		qbytes;		/* HR_SAVE, in q_bytes */
 	void			*meta;		/* HR_META */
 	size_t			metalen;
 	VTAILQ_ENTRY(hogan_rec)	list;
@@ -354,6 +369,12 @@ struct hogan_sc {
 	/* Atomic: the filesystem has less free space than one body
 	 * compaction needs, so saves stop whatever disk= says. */
 	int			fs_short;
+	/* Atomic: an object was refused for disk= since the gauges thread
+	 * last looked. The refusals count the object's own size and the
+	 * scan does not, so without this every new object could be refused
+	 * while the scan said saves go on, and no forced compaction or last
+	 * resort would follow. */
+	int			refused;
 	/* The gauges thread's own: when a shortage was last logged, and
 	 * whether its end is still to be logged. */
 	vtim_mono		fs_logged;
@@ -431,7 +452,8 @@ struct hogan_sc {
 	 * overshoot before it waits again. */
 	int			q_reclaim;
 	size_t			q_cap;
-	size_t			q_bytes;	/* bodies queued, not copied */
+	size_t			q_bytes;	/* record bytes of saves queued,
+						 * not copied */
 	unsigned		q_items;	/* queued or not yet written */
 	int			q_stop;
 	int			q_running;
@@ -450,7 +472,10 @@ struct hogan_sc {
 	 * g_mtx. */
 	pthread_t		compactor;
 	pthread_cond_t		c_cond;
-	int			c_want;		/* 1, or 2 to force */
+	int			c_want;
+#define HC_IDLE			1	/* deletes in a quiet cache */
+#define HC_FORCE		2	/* saves stopped */
+#define HC_FLUSH		3	/* saves stopped, filesystem short */
 	int			c_busy;
 	vtim_mono		c_done;
 	uint64_t		c_del_seen;	/* del_seq at the last request */
@@ -459,6 +484,12 @@ struct hogan_sc {
 	double			c_gap;
 	uint64_t		c_forced_from;
 	int			c_forced_judge;
+	/* stuck_bytes when the last request was made. */
+	uint64_t		c_stuck_seen;
+	/* Atomic: saves are stopped and compaction is not freeing anything
+	 * (hogan_compact_maybe()), and the bytes allocobj has nuked for it. */
+	int			stuck;
+	uint64_t		stuck_bytes;
 	unsigned		compact_idle;	/* s */
 	/* Atomic, set by the writer: when it last saved an object, in ms of
 	 * VTIM_mono(), and how many deletes it has written. */
@@ -1223,6 +1254,10 @@ hogan_db_delete(struct hogan_sc *sc, uint64_t id)
 	hogan_wb_delete(sc, wb, id);
 	rocksdb_write(sc->db, sc->wopt, wb, &err);
 	rocksdb_writebatch_destroy(wb);
+	/* For the compaction request in a quiet cache, like the writer's
+	 * deletes: the loader's deletes have no saves behind them. */
+	if (err == NULL)
+		__atomic_add_fetch(&sc->del_seq, 1, __ATOMIC_RELAXED);
 	if (err != NULL) {
 		HSTAT_ADD(sc, c_persist_fail, 1);
 		rocksdb_free(err);
@@ -1720,7 +1755,7 @@ hogan_writer(void *priv)
 			switch (r->kind) {
 			case HR_SAVE:
 				ho = r->ho;
-				queued_bytes += hogan_body_len(ho);
+				queued_bytes += r->qbytes;
 				len = hogan_batch_save(sc, wb, ho);
 				r->copied = len >= 0;
 				if (len < 0) {
@@ -1856,7 +1891,7 @@ hogan_q_detach(struct hogan_sc *sc, struct hogan_obj *ho, int nuked)
 		sc->q_len--;
 		sc->q_items--;
 		sc->stats->g_queue_items = sc->q_items;
-		len = hogan_body_len(ho);
+		len = r->qbytes;
 		assert(sc->q_bytes >= len);
 		sc->q_bytes -= len;
 		sc->stats->g_queue_bytes = sc->q_bytes;
@@ -2325,6 +2360,32 @@ hogan_allocobj(struct worker *wrk, const struct stevedore *stv,
 	}
 	if (hogan_disk_full(sc, bytes)) {
 		HSTAT_ADD(sc, c_disk_full, 1);
+		__atomic_store_n(&sc->refused, 1, __ATOMIC_RELAXED);
+		/* The last resort. While saves are stopped no object is
+		 * created, so none is nuked and nothing makes garbage; if
+		 * the directory is over the line with little garbage in it,
+		 * compaction frees nothing and saves would stay stopped for
+		 * good. One old object nuked for each one refused turns the
+		 * cache over, slowly and only while new objects come, and
+		 * the next compaction collects what they leave. Vinyl's LRU
+		 * order is close to creation order, so their bodies are
+		 * mostly in the oldest blob files, the ones blob garbage
+		 * collection reaches. */
+		/* nuke_limit=0 says no nukes at all: Vinyl would refuse
+		 * each one and log it. Progress is counted in the bytes of
+		 * an average object, live bytes over objects, which a
+		 * restart knows too; an unsaved object nuked counts though
+		 * it leaves no garbage. */
+		n = __atomic_load_n(&sc->stats->g_objects, __ATOMIC_RELAXED);
+		live = __atomic_load_n(&sc->stats->g_live_bytes,
+		    __ATOMIC_RELAXED);
+		if (__atomic_load_n(&sc->stuck, __ATOMIC_RELAXED) &&
+		    cache_param->nuke_limit > 0 && n > 0 &&
+		    LRU_NukeOne(wrk, stv->lru)) {
+			HSTAT_ADD(sc, c_cap_nuke_stuck, 1);
+			__atomic_add_fetch(&sc->stuck_bytes, live / n,
+			    __ATOMIC_RELAXED);
+		}
 		return (0);
 	}
 	if (!SML_allocobj(wrk, stv, oc, wsl))
@@ -2655,6 +2716,7 @@ hogan_bocdone(struct worker *wrk, struct objcore *oc, struct boc *boc)
 	    avg == 0 ? bytes : avg - avg / 16 + bytes / 16, __ATOMIC_RELAXED);
 	if (hogan_disk_full(sc, bytes)) {
 		HSTAT_ADD(sc, c_disk_full, 1);
+		__atomic_store_n(&sc->refused, 1, __ATOMIC_RELAXED);
 		unsaved = 1;
 		goto nosave;
 	}
@@ -2682,9 +2744,12 @@ hogan_bocdone(struct worker *wrk, struct objcore *oc, struct boc *boc)
 	 * OA_LEN, so the two must agree. */
 	assert(len == hogan_body_len(ho));
 	/* Wait rather than drop the save: a dropped save would quietly turn
-	 * into an object that does not survive a restart. One body larger
-	 * than the cap goes in alone. */
-	while (sc->q_bytes > 0 && sc->q_bytes + len > sc->q_cap &&
+	 * into an object that does not survive a restart. One save larger
+	 * than the cap goes in alone. The record bytes are counted, not the
+	 * body alone: with disk= the reserve's two queue= are meant to cover
+	 * every save in flight, and saves of headers only would otherwise
+	 * never wait. */
+	while (sc->q_bytes > 0 && sc->q_bytes + bytes > sc->q_cap &&
 	    sc->q_running && !sc->q_failing) {
 		if (!waited++)
 			sc->stats->c_queue_wait++;
@@ -2705,13 +2770,15 @@ hogan_bocdone(struct worker *wrk, struct objcore *oc, struct boc *boc)
 		PTOK(pthread_mutex_unlock(&sc->q_mtx));
 		FREE_OBJ(r);
 		HSTAT_ADD(sc, c_disk_full, 1);
+		__atomic_store_n(&sc->refused, 1, __ATOMIC_RELAXED);
 		unsaved = 1;
 		goto nosave;
 	}
 	/* The writer cannot write. Waiting would hold this thread, and every
 	 * fetch that finishes after it, for as long as RocksDB refuses. The
 	 * object is not saved instead, and leaves RAM when it expires. */
-	if (sc->q_failing && sc->q_bytes > 0 && sc->q_bytes + len > sc->q_cap) {
+	if (sc->q_failing && sc->q_bytes > 0 &&
+	    sc->q_bytes + bytes > sc->q_cap) {
 		PTOK(pthread_mutex_unlock(&sc->q_mtx));
 		FREE_OBJ(r);
 		HSTAT_ADD(sc, c_persist_fail, 1);
@@ -2722,7 +2789,8 @@ hogan_bocdone(struct worker *wrk, struct objcore *oc, struct boc *boc)
 	AZ(ho->res->save);
 	ho->res->save = r;
 	ho->qstate = HQ_QUEUED;
-	sc->q_bytes += len;
+	r->qbytes = bytes;
+	sc->q_bytes += bytes;
 	sc->stats->g_queue_bytes = sc->q_bytes;
 	/* Counted at the queue, not at the write: the bytes are known now,
 	 * and queue= bounds how far ahead of the disk this runs. */
@@ -3156,6 +3224,7 @@ hogan_db_clear(struct hogan_sc *sc, uint64_t lo, uint64_t hi, const char *why)
 	}
 	fprintf(stderr, "hogan: %s, deleted ids %ju to %ju\n", why,
 	    (uintmax_t)lo, (uintmax_t)(hi - 1));
+	__atomic_add_fetch(&sc->del_seq, 1, __ATOMIC_RELAXED);
 	return (1);
 }
 
@@ -3357,14 +3426,10 @@ hogan_loader(struct worker *wrk, void *priv)
 
 	/* The oldest go in one range delete per column family, rather than
 	 * being restored and nuked one by one. From 0, so that records with
-	 * no meta record below the first one go too. They count as deletes
-	 * for the compaction request that frees their space once the cache
-	 * is quiet: without new objects, nothing else would compact them. */
+	 * no meta record below the first one go too. */
 	cut = hogan_load_cut(sc, t_now, &capped);
 	if (cut > 0) {
 		if (hogan_db_clear(sc, 0, cut, "over objects= or disk=")) {
-			__atomic_add_fetch(&sc->del_seq, capped,
-			    __ATOMIC_RELAXED);
 			HSTAT_ADD(sc, c_restore_capped, capped);
 			fprintf(stderr, "hogan: dropped the %ju oldest objects "
 			    "to fit objects=%ju and disk=%ju (0 is off)\n",
@@ -3584,6 +3649,11 @@ hogan_logsz(uint64_t disk)
  * max_total_wal_size (4 x memtable), and the default column family keeps
  * RocksDB's 64 MiB write buffer, so this is 64 MiB at a 16M memtable and
  * 256K at 64K; the info LOG, OPTIONS, CURRENT and IDENTITY took about 100K.
+ * The WAL is also in HOGAN_FULL_RATIO, which was measured with it, and in
+ * the reserve's WAL part, so the minimum counts it more than once. That
+ * margin is kept: the ratio was measured with 200K objects, and a cache of
+ * small objects has more SST bytes per live byte.
+ *
  * The info LOGs grow later, to the files keep_log_file_num keeps, of
  * hogan_logsz() each. That is left out, since at 4M or more it would
  * refuse small disk= sizes that run. The scans count it once it is there,
@@ -3799,23 +3869,23 @@ hogan_disk_scan(const struct hogan_sc *sc, uint64_t *sump)
 	return (0);
 }
 
-/* The part of the reserve for one body compaction: 1.5 x gc_cutoff= x the
+/* The part of the reserve for one body compaction: 2.25 x gc_cutoff= x the
  * live target, and at least a tenth of it. A compaction's output has no
  * bound in bytes in RocksDB; the blob garbage collection cutoff sets it as
- * a share of live bytes. The largest body compaction measured under churn
- * was 0.36 x live bytes at a cutoff of 0.25, 0.048 at 0.0625 and 0.017 at
- * 0.02, and 0.10 to 0.15 at 0.1. Only one is counted because body
- * compactions cannot run in parallel: new ids go in at the top of the key
- * range and deletes land at the bottom, so every L0 file of the body column
- * family spans the whole range, and each compaction takes all of L0 and
- * the one L6 file. */
+ * a share of live bytes. The largest body compactions measured under
+ * churn were 0.36, 0.41 and 0.544 x live bytes in three runs at a cutoff
+ * of 0.25, 0.048 at 0.0625, 0.017 at 0.02, and 0.10 to 0.15 at 0.1. Only
+ * one is counted because body compactions cannot run in parallel: new ids
+ * go in at the top of the key range and deletes land at the bottom, so
+ * every L0 file of the body column family spans the whole range, and each
+ * compaction takes all of L0 and the one L6 file. */
 static uint64_t
 hogan_reserve_job(uint64_t live_target, double cutoff)
 {
 	uint64_t a, b;
 
 	a = live_target / 10;
-	b = (uint64_t)(1.5 * cutoff * (double)live_target);
+	b = (uint64_t)(HOGAN_JOB_FACTOR * cutoff * (double)live_target);
 	return (a > b ? a : b);
 }
 
@@ -3966,20 +4036,25 @@ hogan_disk_update(struct hogan_sc *sc)
  *
  * One request at a time, and at least c_gap seconds apart, so they
  * never queue up behind each other. A directory that cannot be read gets
- * no requests, since nothing says whether they would help, and neither
- * does a filesystem with less free space than one body compaction needs,
- * since RocksDB could not finish it. */
+ * no requests, since nothing says whether they would help. A filesystem
+ * with less free space than one body compaction needs gets flushes only,
+ * since RocksDB could not finish the compaction. */
 static void *
 hogan_compactor(void *priv)
 {
 	struct hogan_sc *sc;
 	rocksdb_flushoptions_t *fo;
 	rocksdb_compactoptions_t *co, *co_force;
+	rocksdb_column_family_handle_t *cfs[4];
 	char *err = NULL;
-	int force;
+	int want, i;
 
 	CAST_OBJ_NOTNULL(sc, priv, HOGAN_SC_MAGIC);
 	(void)pthread_setname_np(pthread_self(), "hogan-compact");
+	cfs[0] = sc->cf_default;
+	cfs[1] = sc->cf_meta;
+	cfs[2] = sc->cf_fixed;
+	cfs[3] = sc->cf_body;
 	fo = rocksdb_flushoptions_create();
 	rocksdb_flushoptions_set_wait(fo, 1);
 	/* Automatic compactions of the other column families go on. */
@@ -3996,24 +4071,34 @@ hogan_compactor(void *priv)
 			PTOK(pthread_cond_wait(&sc->c_cond, &sc->g_mtx));
 			continue;
 		}
-		force = sc->c_want == 2;
+		want = sc->c_want;
 		sc->c_want = 0;
 		sc->c_busy = 1;
 		PTOK(pthread_mutex_unlock(&sc->g_mtx));
 		HSTAT_ADD(sc, c_disk_compact, 1);
-		rocksdb_flush_cf(sc->db, fo, sc->cf_body, &err);
-		if (err != NULL) {
-			fprintf(stderr, "hogan: flush to free space: %s\n",
-			    err);
-			rocksdb_free(err);
-			err = NULL;
+		if (want != HC_IDLE)
+			HSTAT_ADD(sc, c_disk_compact_stopped, 1);
+		/* Every column family: a WAL file goes only once every
+		 * memtable with records in it is flushed. Flushing the body
+		 * alone left the meta, fixed and default memtables holding
+		 * the WAL when no writes came to fill them: 66 MB of it at
+		 * disk=768M, with saves stopped for good. */
+		for (i = 0; i < 4; i++) {
+			rocksdb_flush_cf(sc->db, fo, cfs[i], &err);
+			if (err != NULL) {
+				fprintf(stderr, "hogan: flush to free space: "
+				    "%s\n", err);
+				rocksdb_free(err);
+				err = NULL;
+			}
 		}
-		rocksdb_compact_range_cf_opt(sc->db, sc->cf_body,
-		    force ? co_force : co, NULL, 0, NULL, 0);
+		if (want != HC_FLUSH)
+			rocksdb_compact_range_cf_opt(sc->db, sc->cf_body,
+			    want == HC_FORCE ? co_force : co, NULL, 0, NULL, 0);
 		PTOK(pthread_mutex_lock(&sc->g_mtx));
 		sc->c_busy = 0;
 		sc->c_done = VTIM_mono();
-		sc->c_forced_judge = force;
+		sc->c_forced_judge = want != HC_IDLE;
 	}
 	PTOK(pthread_mutex_unlock(&sc->g_mtx));
 	rocksdb_compactoptions_destroy(co_force);
@@ -4030,8 +4115,21 @@ hogan_compact_maybe(struct hogan_sc *sc, int stopped)
 	int64_t idle_ms;
 	vtim_mono now;
 
-	if (sc->cap_disk == 0 || sc->scan_failed || sc->fs_short ||
-	    sc->c_want || sc->c_busy)
+	if (sc->cap_disk == 0)
+		return;
+	if (!stopped) {
+		sc->c_gap = HOGAN_COMPACT_GAP;
+		sc->c_forced_judge = 0;
+	}
+	/* The last resort (hogan_allocobj()) nukes only while a compaction
+	 * can follow to collect what it leaves: not once saves run again,
+	 * however busy the compactor, and not while the directory cannot be
+	 * read or the filesystem is too short for a compaction. Otherwise
+	 * every refusal would nuke, and the cache would drain for nothing. */
+	if (!stopped || sc->scan_failed || sc->fs_short)
+		__atomic_store_n(&sc->stuck, 0, __ATOMIC_RELAXED);
+	sc->stats->g_disk_compact_gap = (uint64_t)sc->c_gap;
+	if (sc->scan_failed || sc->c_want || sc->c_busy)
 		return;
 	phys = __atomic_load_n(&sc->disk_scanned, __ATOMIC_ACQUIRE);
 	/* A forced request that freed less than a memtable will most
@@ -4039,10 +4137,7 @@ hogan_compact_maybe(struct hogan_sc *sc, int stopped)
 	 * younger than the cutoff, and each request rewrote the same live
 	 * bodies. Back off, up to HOGAN_COMPACT_GAP_MAX, until a request
 	 * frees space or saves resume. */
-	if (!stopped) {
-		sc->c_gap = HOGAN_COMPACT_GAP;
-		sc->c_forced_judge = 0;
-	} else if (sc->c_forced_judge && sc->scan_t > sc->c_done) {
+	if (stopped && sc->c_forced_judge && sc->scan_t > sc->c_done) {
 		if (phys + sc->memtable > sc->c_forced_from) {
 			sc->c_gap *= 2;
 			if (sc->c_gap > HOGAN_COMPACT_GAP_MAX)
@@ -4051,6 +4146,15 @@ hogan_compact_maybe(struct hogan_sc *sc, int stopped)
 			sc->c_gap = HOGAN_COMPACT_GAP;
 		sc->c_forced_judge = 0;
 	}
+	/* Stuck: kept until saves resume, since the nukes are what will
+	 * end the stop. Once they have left about a memtable of garbage,
+	 * the next request need not wait out the back-off. */
+	if (stopped && !sc->fs_short && sc->c_gap >= HOGAN_COMPACT_STUCK)
+		__atomic_store_n(&sc->stuck, 1, __ATOMIC_RELAXED);
+	if (__atomic_load_n(&sc->stuck, __ATOMIC_RELAXED) &&
+	    __atomic_load_n(&sc->stuck_bytes, __ATOMIC_RELAXED) -
+	    sc->c_stuck_seen >= sc->memtable)
+		sc->c_gap = HOGAN_COMPACT_GAP;
 	sc->stats->g_disk_compact_gap = (uint64_t)sc->c_gap;
 	now = VTIM_mono();
 	if (now - sc->c_done < sc->c_gap)
@@ -4073,7 +4177,11 @@ hogan_compact_maybe(struct hogan_sc *sc, int stopped)
 			return;
 	}
 	sc->c_del_seen = del;
-	sc->c_want = stopped ? 2 : 1;
+	sc->c_stuck_seen = __atomic_load_n(&sc->stuck_bytes, __ATOMIC_RELAXED);
+	/* With the filesystem too short for a compaction, a flush alone:
+	 * it writes little, and it lets RocksDB drop WAL files, which may be
+	 * what brings the free space back. */
+	sc->c_want = !stopped ? HC_IDLE : sc->fs_short ? HC_FLUSH : HC_FORCE;
 	sc->c_forced_from = phys;
 	PTOK(pthread_cond_signal(&sc->c_cond));
 }
@@ -4091,8 +4199,12 @@ hogan_gauges(void *priv)
 	PTOK(pthread_mutex_lock(&sc->g_mtx));
 	while (!sc->g_stop) {
 		PTOK(pthread_mutex_unlock(&sc->g_mtx));
-		if (sc->cap_disk > 0)
+		if (sc->cap_disk > 0) {
 			stopped = hogan_disk_update(sc);
+			if (__atomic_exchange_n(&sc->refused, 0,
+			    __ATOMIC_RELAXED))
+				stopped = 1;
+		}
 		v = __atomic_load_n(&sc->stats->g_objects, __ATOMIC_RELAXED);
 		sc->stats->g_cap_over_objects = sc->cap_objects > 0 &&
 		    v > sc->cap_objects ? v - sc->cap_objects : 0;
@@ -4157,9 +4269,12 @@ hogan_cutoff_default(uint64_t memtable, uint64_t live_target)
 	return (d < HOGAN_CUTOFF_MAX_DISK ? d : HOGAN_CUTOFF_MAX_DISK);
 }
 
-/* Whether disk= leaves any room for garbage beside the live target and the
- * reserve for an empty cache. Below that, saves stop as soon as the cache
- * is full and no compaction can start them again. */
+/* Whether disk= leaves any room for garbage beside a full cache, the
+ * reserve for an empty cache and an empty database. Below that, saves stop
+ * as soon as the cache is full, with no garbage for a compaction to free.
+ * A full cache is the live target times HOGAN_FULL_RATIO, not the live
+ * target: counting the live target alone let disk= sizes start at which a
+ * full cache with no garbage was already over the line. */
 static int
 hogan_disk_fits(const struct hogan_sc *sc, uint64_t disk, int cutoff_set)
 {
@@ -4169,7 +4284,8 @@ hogan_disk_fits(const struct hogan_sc *sc, uint64_t disk, int cutoff_set)
 	lt = (uint64_t)((double)disk * HOGAN_FILL);
 	cutoff = cutoff_set ? sc->gc_cutoff :
 	    hogan_cutoff_default(sc->memtable, lt);
-	return (lt + hogan_reserve_job(lt, cutoff) +
+	return ((uint64_t)((double)lt * HOGAN_FULL_RATIO) +
+	    hogan_reserve_job(lt, cutoff) +
 	    hogan_reserve_fixed(sc->memtable, sc->q_cap) +
 	    hogan_disk_floor(sc->memtable) < disk);
 }
@@ -4192,6 +4308,44 @@ hogan_disk_min(const struct hogan_sc *sc, int cutoff_set)
 	return (lo);
 }
 
+/* The room disk= can have on the filesystem of the directory: what the
+ * database already takes there, and the free space. The directory may not
+ * exist yet; its parent then says where it will be. */
+static int
+hogan_fs_room(const struct hogan_sc *sc, uint64_t *roomp, uint64_t *havep)
+{
+	struct statvfs fs;
+	char *dir, *slash;
+	uint64_t have = 0;
+	int e;
+
+	e = hogan_disk_scan(sc, &have);
+	if (e == ENOENT)
+		have = 0;
+	else if (e != 0)
+		return (e);
+	dir = strdup(sc->path);
+	AN(dir);
+	while (statvfs(dir, &fs) != 0) {
+		e = errno;
+		slash = strrchr(dir, '/');
+		if (e != ENOENT || !strcmp(dir, ".")) {
+			free(dir);
+			return (e);
+		}
+		if (slash == NULL)
+			strcpy(dir, ".");
+		else if (slash == dir)
+			slash[1] = '\0';
+		else
+			*slash = '\0';
+	}
+	free(dir);
+	*havep = have;
+	*roomp = have + (uint64_t)fs.f_bavail * fs.f_frsize;
+	return (0);
+}
+
 /* strtoul() and strtoumax() take a sign and wrap a negative number to a
  * large one, so a count must start with a digit. */
 static int
@@ -4208,7 +4362,8 @@ hogan_init(struct stevedore *parent, int ac, char * const *av)
 	const char *e, *arg;
 	unsigned long lu;
 	uintmax_t u;
-	uint64_t min;
+	uint64_t min, lt, room = 0, have = 0;
+	int fe;
 	double d;
 	char *p;
 	int i, memtable_set = 0, gc_cutoff_set = 0;
@@ -4390,6 +4545,14 @@ hogan_init(struct stevedore *parent, int ac, char * const *av)
 	if (gc_cutoff_set && !sc->blob_gc)
 		ARGV_ERR("(-s%s) gc_cutoff= needs blob_gc=1\n", parent->name);
 	if (sc->cap_disk > 0) {
+		/* Without blob garbage collection a blob file comes back
+		 * only once every body in it is deleted, so saves can stop
+		 * for good, and the last resort could nuke the whole cache
+		 * trying to empty one. */
+		if (!sc->blob_gc)
+			ARGV_ERR("(-s%s) disk= needs blob_gc=1: without blob "
+			    "garbage collection a blob file is reclaimed only "
+			    "once every body in it is deleted\n", parent->name);
 		/* The cutoff's default divides by it, and RocksDB would turn
 		 * 0 into its own default behind the reserve's back. */
 		if (sc->memtable == 0)
@@ -4424,19 +4587,41 @@ hogan_init(struct stevedore *parent, int ac, char * const *av)
 			    "disk=: one body compaction would take more room "
 			    "than half of disk= leaves\n", parent->name,
 			    sc->gc_cutoff);
-		ARGV_ERR("(-s%s) disk=%ju is too small: the live target "
-		    "(half of disk=), the reserve for what RocksDB writes on "
-		    "its own (%ju bytes at memtable=%ju and queue=%ju) and an "
-		    "empty database (%ju bytes) leave no room for garbage, so "
-		    "saves would stop for good. The smallest disk= these "
-		    "settings allow is %juM\n",
+		lt = (uint64_t)((double)sc->cap_disk * HOGAN_FILL);
+		ARGV_ERR("(-s%s) disk=%ju is too small for these settings. "
+		    "It must hold a full cache, %ju bytes (the live target, "
+		    "half of disk=, x %g for the SST files and WAL beside the "
+		    "blob files); one body compaction, %ju (%g x gc_cutoff=%g "
+		    "x the live target, at least a tenth of it); the "
+		    "memtables, two queue= and the WAL, %ju (at memtable=%ju "
+		    "and queue=%ju); and an empty database, %ju; and still "
+		    "leave room for garbage, or saves would stop for good. "
+		    "The smallest disk= these settings allow is %juM\n",
 		    parent->name, (uintmax_t)sc->cap_disk,
-		    (uintmax_t)(hogan_reserve_job(sc->live_target,
-		    sc->gc_cutoff) + hogan_reserve_fixed(sc->memtable,
-		    sc->q_cap)), (uintmax_t)sc->memtable,
-		    (uintmax_t)sc->q_cap,
+		    (uintmax_t)((double)lt * HOGAN_FULL_RATIO),
+		    HOGAN_FULL_RATIO,
+		    (uintmax_t)hogan_reserve_job(lt, sc->gc_cutoff),
+		    HOGAN_JOB_FACTOR, sc->gc_cutoff,
+		    (uintmax_t)hogan_reserve_fixed(sc->memtable, sc->q_cap),
+		    (uintmax_t)sc->memtable, (uintmax_t)sc->q_cap,
 		    (uintmax_t)hogan_disk_floor(sc->memtable),
 		    (uintmax_t)((min + (1 << 20) - 1) >> 20));
+	}
+	/* Free space short of one compaction stops saves for good when
+	 * nothing else on the filesystem will free any, so disk= must fit
+	 * on it. On ext4 f_bavail leaves out the blocks kept for root. */
+	if (sc->cap_disk > 0) {
+		fe = hogan_fs_room(sc, &room, &have);
+		if (fe != 0)
+			ARGV_ERR("(-s%s) cannot measure the filesystem of %s: "
+			    "%s\n", parent->name, sc->path, strerror(fe));
+		if (sc->cap_disk > room)
+			ARGV_ERR("(-s%s) disk=%ju is more than the filesystem "
+			    "of %s has room for: the database takes %ju bytes "
+			    "and %ju more are free, so the largest disk= that "
+			    "fits is %juM\n", parent->name,
+			    (uintmax_t)sc->cap_disk, sc->path, (uintmax_t)have,
+			    (uintmax_t)(room - have), (uintmax_t)(room >> 20));
 	}
 }
 
@@ -4493,10 +4678,6 @@ hogan_open(struct stevedore *st)
 		    (uintmax_t)sc->cap_disk, (uintmax_t)sc->live_target,
 		    (uintmax_t)sc->too_big, (uintmax_t)sc->disk_reserve,
 		    (uintmax_t)sc->disk_scanned, sc->gc_cutoff);
-		if (!sc->blob_gc)
-			fprintf(stderr, "hogan: warning: disk= with blob_gc=0: "
-			    "a blob file is reclaimed only once every body in "
-			    "it is deleted, so saves may stop for good\n");
 		PTOK(pthread_create(&sc->compactor, NULL, hogan_compactor,
 		    sc));
 	}

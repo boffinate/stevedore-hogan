@@ -30,7 +30,7 @@ server s1 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=40M,memtable=512K,queue=512K" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=48M,memtable=512K,queue=512K" \
 	-vcl+backend {
 	sub vcl_backend_response {
 		set beresp.ttl = 1h;
