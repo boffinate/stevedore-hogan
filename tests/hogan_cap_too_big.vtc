@@ -1,11 +1,14 @@
 vtest "hogan: with disk=, an object too big to keep is served but not saved"
 
-# disk=24M keeps live bytes to 12 MiB, so an object whose records take
-# more than 1.5 MiB is not saved. /big has a Content-Length, so it is known
-# to be too big before it is created and evicts nothing for disk room.
-# /bigc is chunked, so it is found too big only when its save would be
-# queued, and its expected size is taken off live bytes again. Both stay in
-# RAM unsaved and are hits there; after a restart only /small comes back.
+# With disk=, the largest object saved is an eighth of the live target
+# (half of disk=) or queue=, whichever is smaller: 512K here, so an object
+# whose records take more than that is not saved. /big has a Content-Length, so it is known
+# to be too big before it is created: hogan refuses it, and Vinyl stores it
+# in Transient storage with its TTL cut to shortlived (10 s). /bigc is
+# chunked, so it is found too big only when its save would be queued: it
+# stays in hogan's RAM, its expected size is taken off live bytes again,
+# and its TTL is cut to shortlived too. Both are hits for those seconds;
+# after a restart only /small comes back.
 
 server s1 {
 	rxreq
@@ -27,11 +30,21 @@ server s1 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=24M,memtable=512K,queue=512K" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=40M,memtable=512K,queue=512K" \
 	-vcl+backend {
 	sub vcl_backend_response {
 		set beresp.ttl = 1h;
 		set beresp.http.X-Obj = bereq.url;
+	}
+	sub vcl_hit {
+		if (obj.ttl <= 10s && obj.grace == 0s) {
+			set req.http.X-Short = "yes";
+		}
+	}
+	sub vcl_deliver {
+		if (req.http.X-Short) {
+			set resp.http.X-Short = req.http.X-Short;
+		}
 	}
 } -start
 
@@ -59,7 +72,8 @@ vinyl v1 -expect HOGAN.hogan.c_too_big == 2
 vinyl v1 -expect HOGAN.hogan.c_persist == 1
 vinyl v1 -expect HOGAN.hogan.c_cap_nuke_disk == 0
 vinyl v1 -expect HOGAN.hogan.c_disk_full == 0
-vinyl v1 -expect HOGAN.hogan.g_objects == 3
+vinyl v1 -expect HOGAN.hogan.g_objects == 2
+vinyl v1 -expect SMA.Transient.g_bytes > 1800000
 # Only /small's records: its body and about 300 bytes of keys, headers
 # and fixed parts.
 shell {
@@ -69,18 +83,25 @@ shell {
 	test "$b" -gt 100000 && test "$b" -lt 101000
 }
 
-# Served from RAM.
+# Served from RAM, with their lives cut short; /small keeps its hour.
 client c1 {
 	txreq -url "/big"
 	rxresp
 	expect resp.http.X-Obj == "/big"
 	expect resp.bodylen == 1800000
 	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.X-Short == "yes"
 	txreq -url "/bigc"
 	rxresp
 	expect resp.http.X-Obj == "/bigc"
 	expect resp.bodylen == 1800000
 	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.X-Short == "yes"
+	txreq -url "/small"
+	rxresp
+	expect resp.http.X-Obj == "/small"
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.X-Short == <undef>
 } -run
 vinyl v1 -expect MAIN.backend_req == 3
 

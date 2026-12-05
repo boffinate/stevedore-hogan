@@ -1,0 +1,76 @@
+vtest "hogan: objects dropped at a restart are compacted away once the cache is quiet"
+
+# v1 saves 40 objects of 200000 bytes with no caps. Reopened with
+# objects=10 and disk=64M, the load drops the 30 oldest in a range delete.
+# Saves are not stopped, and nothing new is saved, so only the request
+# made after deletes in a quiet cache frees their space: the drops must
+# count as deletes for it. test_compact_idle=3 shortens the quiet time.
+
+shell {exec 2>/dev/null; yes 01234567 | tr -d '\n' | head -c 200000 > ${tmpdir}/body.bin}
+
+shell {
+	python3 -I ${testdir}/hogan_backend.py ${tmpdir}/origin.port \
+	    ${tmpdir}/body.bin keepalive </dev/null >/dev/null 2>&1 &
+	echo $! > ${tmpdir}/origin.pid
+	for i in $(seq 50); do
+		test -f ${tmpdir}/origin.port && break
+		sleep 0.1
+	done
+	cat > ${tmpdir}/fill.vcl <<-EOV
+	vcl 4.1;
+	backend origin {
+		.host = "127.0.0.1";
+		.port = "$(cat ${tmpdir}/origin.port)";
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+		set beresp.http.X-Obj = bereq.url;
+	}
+	EOV
+}
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,memtable=512K,queue=512K" \
+	-vcl {
+	backend none none;
+} -start
+vinyl v1 -cliok "vcl.load fill ${tmpdir}/fill.vcl"
+vinyl v1 -cliok "vcl.use fill"
+
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} p 0 39 200000 miss
+}
+vinyl v1 -expect HOGAN.hogan.c_persist == 40
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -stop
+
+vinyl v2 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,objects=10,disk=64M,memtable=512K,queue=512K,test_compact_idle=3" \
+	-vcl {
+	backend none none;
+} -start
+vinyl v2 -expect HOGAN.hogan.c_restore_capped == 30
+vinyl v2 -expect HOGAN.hogan.g_objects == 10
+vinyl v2 -expect HOGAN.hogan.c_disk_full == 0
+
+shell {
+	b0=$(vinylstat -n ${v2_name} -1 -f HOGAN.hogan.g_disk_bytes |
+	    awk '{print $2}')
+	for i in $(seq 300); do
+		set -- $(vinylstat -n ${v2_name} -1 -f HOGAN.hogan.c_disk_compact \
+		    -f HOGAN.hogan.g_disk_bytes |
+		    awk '{ v[$1] = $2 } END { print v["HOGAN.hogan.c_disk_compact"],
+			v["HOGAN.hogan.g_disk_bytes"] }')
+		if [ "$1" -ge 1 ] && [ "$2" -lt $((b0 - 4000000)) ]; then
+			echo "compactions $1, disk bytes $b0 then $2"
+			exit 0
+		fi
+		sleep 0.1
+	done
+	echo "compactions $1, disk bytes $b0 then $2"
+	exit 1
+}
+
+shell {kill $(cat ${tmpdir}/origin.pid)}

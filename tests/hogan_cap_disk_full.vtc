@@ -2,10 +2,13 @@ vtest "hogan: with disk=, saves stop when the directory is nearly full and resum
 
 # The directory scan counts every file in the database directory, so a
 # 24 MiB file put there by the test takes the directory, plus the reserve,
-# past disk=32M. Saves stop: /b is served and kept in RAM, but not saved,
-# and hogan asks RocksDB to flush and compact the body column family to
-# free space. Once the file is gone saves resume, with no RocksDB write
-# error on the way. After a restart /a and /c come back and /b does not.
+# past disk=32M. Saves stop: hogan refuses /b, which Vinyl serves from
+# Transient storage for shortlived seconds, and hogan asks RocksDB to
+# flush and compact the body column family to free space. The file cannot
+# be compacted away, so each request frees nothing and the gap between
+# requests doubles. Once the file is gone saves resume, the gap is back to
+# 5 s, and no RocksDB write fails on the way. After a restart /a and /c
+# come back and /b does not.
 
 server s1 {
 	rxreq
@@ -23,7 +26,7 @@ server s1 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=32M,memtable=512K,queue=512K" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=32M,memtable=256K,queue=256K" \
 	-vcl+backend {
 	sub vcl_backend_response {
 		set beresp.ttl = 1h;
@@ -65,8 +68,20 @@ client c1 {
 } -run
 vinyl v1 -expect HOGAN.hogan.c_disk_full == 1
 vinyl v1 -expect HOGAN.hogan.c_persist == 1
-vinyl v1 -expect HOGAN.hogan.g_objects == 2
+vinyl v1 -expect HOGAN.hogan.g_objects == 1
 vinyl v1 -expect HOGAN.hogan.c_disk_compact > 0
+# The first request may free the WAL that its flush emptied; the next
+# frees nothing.
+shell {
+	for i in $(seq 300); do
+		g=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_disk_compact_gap |
+		    awk '{print $2}')
+		test "$g" -ge 10 && exit 0
+		sleep 0.1
+	done
+	echo "gap $g"
+	exit 1
+}
 
 shell {
 	rm ${tmpdir}/hogan.db/filler
@@ -88,6 +103,7 @@ client c1 {
 } -run
 vinyl v1 -expect HOGAN.hogan.c_persist == 2
 vinyl v1 -expect HOGAN.hogan.c_disk_full == 1
+vinyl v1 -expect HOGAN.hogan.g_disk_compact_gap == 5
 vinyl v1 -expect HOGAN.hogan.c_write_fail == 0
 vinyl v1 -expect HOGAN.hogan.c_persist_fail == 0
 vinyl v1 -expect HOGAN.hogan.g_queue_items == 0

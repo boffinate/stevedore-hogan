@@ -1,0 +1,100 @@
+vtest "hogan: saves waiting behind a slow writer check the disk again"
+
+# test_write_delay holds every batch write for 8 s, and queue=512K holds
+# two bodies of 200000 bytes. Of 10 new objects fetched at once, the first
+# goes into the first batch, the next one or two queue, and the rest wait
+# for room in the queue. They are fetched by separate clients: the thread
+# that drops the last reference to a fetch waits for the room, and that
+# can be the client's, which would hold back its next request. A 52 MiB file then takes the directory past the point where
+# saves stop. When the writer takes the next batch, the waiting saves get
+# room, find saves stopped, and are not made (c_disk_full), rather than
+# all being queued and written past that point. The directory stays
+# under disk=.
+
+shell {exec 2>/dev/null; yes 01234567 | tr -d '\n' | head -c 200000 > ${tmpdir}/body.bin}
+
+shell {
+	python3 -I ${testdir}/hogan_backend.py ${tmpdir}/origin.port \
+	    ${tmpdir}/body.bin keepalive </dev/null >/dev/null 2>&1 &
+	echo $! > ${tmpdir}/origin.pid
+	for i in $(seq 50); do
+		test -f ${tmpdir}/origin.port && break
+		sleep 0.1
+	done
+	cat > ${tmpdir}/fill.vcl <<-EOV
+	vcl 4.1;
+	backend origin {
+		.host = "127.0.0.1";
+		.port = "$(cat ${tmpdir}/origin.port)";
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+		set beresp.http.X-Obj = bereq.url;
+	}
+	EOV
+}
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=64M,memtable=512K,queue=512K,test_write_delay=8000000" \
+	-vcl {
+	backend none none;
+} -start
+vinyl v1 -cliok "vcl.load fill ${tmpdir}/fill.vcl"
+vinyl v1 -cliok "vcl.use fill"
+vinyl v1 -cliok "param.set vsl_mask none"
+
+shell {
+	for i in $(seq 0 9); do
+		python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} p \
+		    $i $i 200000 miss > ${tmpdir}/get.$i &
+	done
+	wait
+	cat ${tmpdir}/get.*
+	test $(cat ${tmpdir}/get.* | grep -c " 0 errors") -eq 10
+}
+vinyl v1 -expect HOGAN.hogan.c_queue_wait >= 5
+vinyl v1 -expect HOGAN.hogan.c_persist == 0
+vinyl v1 -expect HOGAN.hogan.c_disk_full == 0
+
+shell {
+	head -c 54525952 /dev/urandom > ${tmpdir}/hogan.db/filler
+	for i in $(seq 100); do
+		b=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes |
+		    awk '{print $2}')
+		test "$b" -gt 60000000 && exit 0
+		sleep 0.05
+	done
+	echo "disk bytes $b"
+	exit 1
+}
+# Still inside the first batch's 8 s.
+vinyl v1 -expect HOGAN.hogan.c_persist == 0
+
+shell {
+	for i in $(seq 300); do
+		set -- $(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.c_persist \
+		    -f HOGAN.hogan.c_disk_full -f HOGAN.hogan.g_disk_bytes |
+		    awk '{ v[$1] = $2 } END { print v["HOGAN.hogan.c_persist"],
+			v["HOGAN.hogan.c_disk_full"],
+			v["HOGAN.hogan.g_disk_bytes"] }')
+		if [ $(($1 + $2)) -eq 10 ]; then
+			echo "saved $1, not saved $2, disk bytes $3"
+			test "$2" -ge 5 && test "$3" -lt 67108864
+			exit
+		fi
+		sleep 0.1
+	done
+	echo "saved $1, not saved $2"
+	exit 1
+}
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.c_write_fail == 0
+shell {
+	b=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes |
+	    awk '{print $2}')
+	echo "disk bytes $b"
+	test "$b" -lt 67108864
+}
+
+shell {kill $(cat ${tmpdir}/origin.pid)}

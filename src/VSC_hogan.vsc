@@ -438,8 +438,13 @@
 	:level:	info
 	:oneliner:	Saves skipped because the disk was nearly full
 
-	The blocks of the database directory plus the reserve reached
-	disk=. The object stays in RAM unsaved until Vinyl nukes it.
+	The blocks of the database directory plus the reserve and the
+	object's own size reached disk=, or the filesystem had less free
+	space than one body compaction needs. Usually known when the object is created: hogan then refuses
+	it, and Vinyl stores it in Transient storage for shortlived seconds.
+	If saves stopped while it was being fetched, or while it waited for
+	room in the queue, it stays in hogan's RAM unsaved, with its life cut
+	to shortlived seconds.
 
 .. vinyl_vsc:: c_too_big
 	:type:	counter
@@ -447,15 +452,27 @@
 	:oneliner:	Objects not saved because they were too big for disk=
 
 	Their records would have taken more than an eighth of half of
-	disk=. They stay in RAM unsaved.
+	disk=, or more than queue=. With a Content-Length, hogan refuses the object when it is
+	created and Vinyl stores it in Transient storage for shortlived
+	seconds. Without one, it stays in hogan's RAM unsaved, with its life
+	cut to shortlived seconds.
 
 .. vinyl_vsc:: c_disk_compact
 	:type:	counter
 	:level:	info
 	:oneliner:	Flush and compaction requests made to free disk space
 
-	Made while saves are stopped, or while the directory holds more than
-	half of disk= plus the reserve, at least 5 s apart.
+	Made while saves are stopped, and after deletes once no object has
+	been saved for 30 s. See g_disk_compact_gap.
+
+.. vinyl_vsc:: g_disk_compact_gap
+	:type:	gauge
+	:level:	info
+	:oneliner:	Seconds between flush and compaction requests
+
+	5, doubling up to 320 while saves stay stopped and each request
+	frees less than a memtable, and back to 5 once one frees more or
+	saves resume.
 
 .. vinyl_vsc:: c_restore_capped
 	:type:	counter

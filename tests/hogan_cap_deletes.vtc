@@ -1,8 +1,9 @@
 vtest "hogan: deletes with no saves behind them free space under disk="
 
-# 220 objects of 200000 bytes fill disk=64M: live bytes are kept to 32 MiB
-# and the directory reaches about 42 MB. A ban then kills 200 of them with
-# no new objects behind it. The deletes alone barely fill a memtable, so
+# 220 objects of 200000 bytes fill disk=64M: live bytes are kept to 32 MiB,
+# so the 53 oldest are dropped for disk= on the way, and the directory
+# reaches about 42 MB. A ban then kills all but the newest 20, the other
+# 147, with no new objects behind it. The deletes alone barely fill a memtable, so
 # RocksDB compacts nothing by itself: in a run without the request below,
 # the directory still held 40 MB for 4 MB live 8 s later. Once no object
 # has been saved for test_compact_idle seconds, hogan asks for a flush and

@@ -1,10 +1,16 @@
 vtest "hogan: disk= nukes the least recently used objects to keep live bytes at half of it"
 
-# disk=64M keeps live bytes to 32 MiB. Objects of 200000 bytes take about
-# 200300 bytes of records each, so about 167 fit, and each of 220 new
-# objects after that nukes the oldest. Nothing is over the object cap, so
-# every nuke is for disk. The directory stays well under disk= with the
-# reserve, so no save is skipped.
+# disk=128M keeps live bytes to 64 MiB. Objects of 200000 bytes take about
+# 200300 bytes of records each, so 335 fit, and each of 380 new objects
+# after that nukes the oldest. Nothing is over the object cap, so every
+# nuke is for disk.
+#
+# 76 MB arrive in a few seconds, and between two directory scans, a second
+# apart or more on a loaded machine, hogan counts what the writer has
+# written on top of the last scan. So a few saves can be stopped
+# (c_disk_full) for a moment, and then hogan refuses those objects, which
+# are served from Transient storage. The checks allow for that; the
+# directory is sized so that it is rare.
 
 shell {exec 2>/dev/null; yes 01234567 | tr -d '\n' | head -c 200000 > ${tmpdir}/body.bin}
 
@@ -31,7 +37,7 @@ shell {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,4M,disk=64M,memtable=512K,queue=512K" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,4M,disk=128M,memtable=512K,queue=512K" \
 	-vcl {
 	backend none none;
 } -start
@@ -40,33 +46,54 @@ vinyl v1 -cliok "vcl.use fill"
 vinyl v1 -cliok "param.set vsl_mask none"
 
 shell -exit 0 -expect " 0 errors" {
-	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} d 0 219 200000 miss
+	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} d 0 379 200000 miss
 }
-vinyl v1 -expect HOGAN.hogan.c_persist == 220
-vinyl v1 -expect HOGAN.hogan.c_disk_full == 0
+# The last fetch's save can be counted just after its response arrives.
+shell {
+	for i in $(seq 100); do
+		set -- $(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.c_persist \
+		    -f HOGAN.hogan.c_disk_full | awk '{ s += $2 } END { print s }')
+		test "$1" -eq 380 && exit 0
+		sleep 0.1
+	done
+	echo "saved or stopped: $1"
+	exit 1
+}
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
 vinyl v1 -expect HOGAN.hogan.c_cap_over == 0
 vinyl v1 -expect HOGAN.hogan.c_cap_nuke_objects == 0
 vinyl v1 -expect HOGAN.hogan.g_cap_over_bytes == 0
 vinyl v1 -expect HOGAN.hogan.g_nuked_pending == 0
+vinyl v1 -expect HOGAN.hogan.c_write_fail == 0
 shell {
-	set -- $(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.c_cap_nuke_disk \
+	vinylstat -n ${v1_name} -1 -f HOGAN.hogan.c_cap_nuke_disk \
 	    -f HOGAN.hogan.g_live_bytes -f HOGAN.hogan.g_objects \
-	    -f MAIN.n_object | awk '{ v[$1] = $2 } END {
+	    -f HOGAN.hogan.c_persist -f HOGAN.hogan.c_disk_full |
+	    awk '{ v[$1] = $2 } END {
 		print v["HOGAN.hogan.c_cap_nuke_disk"],
 		    v["HOGAN.hogan.g_live_bytes"], v["HOGAN.hogan.g_objects"],
-		    v["MAIN.n_object"] }')
-	echo "nuked $1, live $2, objects $3, n_object $4"
-	test "$1" -ge 50 && test "$1" -le 56
-	test "$2" -le 33554432 && test "$2" -gt 33000000
-	test "$3" -eq $((220 - $1))
-	test "$4" -eq "$3"
+		    v["HOGAN.hogan.c_persist"], v["HOGAN.hogan.c_disk_full"] }' \
+	    > ${tmpdir}/counts
+	read nuked live objects persist full < ${tmpdir}/counts
+	echo "nuked $nuked, live $live, objects $objects, saved $persist, stopped $full"
+	test "$full" -le 20
+	test "$persist" -eq $((380 - full))
+	test "$objects" -eq $((380 - full - nuked))
+	test "$objects" -ge 330 && test "$objects" -le 335
+	test "$live" -le 67108864 && test "$live" -gt $((objects * 200000))
 }
 
-# The newest are still there, read back from disk or RAM.
+# The newest are still there, read back from disk or RAM, apart from any
+# that saves stopping sent to Transient storage and that expired there.
 shell -exit 0 -expect " 0 errors" {
-	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} d 200 219 200000 hit
+	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} d 360 379 200000
+}
+shell {
+	read nuked live objects persist full < ${tmpdir}/counts
+	b=$(vinylstat -n ${v1_name} -1 -f MAIN.backend_req | awk '{print $2}')
+	echo "backend requests $b"
+	test "$b" -le $((380 + full))
 }
 vinyl v1 -expect HOGAN.hogan.c_reload_fail == 0
-vinyl v1 -expect HOGAN.hogan.c_write_fail == 0
 
 shell {kill $(cat ${tmpdir}/origin.pid)}
