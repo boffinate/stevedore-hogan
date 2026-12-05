@@ -1,0 +1,82 @@
+vtest "hogan: a refresh while saves are stopped replaces the saved copy with one kept in RAM"
+
+# /x and /y are saved with a TTL of 1 s and a keep of an hour, so once
+# expired they are kept for revalidation. A 26 MiB file stops saves. /x is
+# revalidated with a 304 and /y fetched again with a 200: each new object
+# is created while saves are stopped, so it stays in hogan's RAM unsaved,
+# and it replaces the saved copy, which is deleted. Nothing goes to
+# Transient storage. A long stop shrinks the saved cache this way.
+
+server s1 {
+	rxreq
+	expect req.url == "/x"
+	txresp -hdr "ETag: \"x1\"" -bodylen 10000
+	rxreq
+	expect req.url == "/y"
+	txresp -hdr "ETag: \"y1\"" -bodylen 10000
+
+	rxreq
+	expect req.url == "/x"
+	expect req.http.If-None-Match == "\"x1\""
+	txresp -status 304 -hdr "ETag: \"x1\"" -nolen
+	rxreq
+	expect req.url == "/y"
+	expect req.http.If-None-Match == "\"y1\""
+	txresp -hdr "ETag: \"y2\"" -bodylen 12000
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=32M,memtable=256K,queue=256K" \
+	-vcl+backend {
+	sub vcl_backend_response {
+		set beresp.ttl = 1s;
+		set beresp.grace = 0s;
+		set beresp.keep = 1h;
+		set beresp.http.X-Obj = bereq.url;
+	}
+} -start
+
+client c1 {
+	txreq -url "/x"
+	rxresp
+	expect resp.bodylen == 10000
+	txreq -url "/y"
+	rxresp
+	expect resp.bodylen == 10000
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 2
+vinyl v1 -expect HOGAN.hogan.g_objects == 2
+
+shell {
+	head -c 27262976 /dev/urandom > ${tmpdir}/hogan.db/filler
+	for i in $(seq 50); do
+		b=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes |
+		    awk '{print $2}')
+		test "$b" -gt 30000000 && exit 0
+		sleep 0.1
+	done
+	echo "disk bytes $b"
+	exit 1
+}
+delay 1.5
+
+client c1 {
+	txreq -url "/x"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 10000
+	txreq -url "/y"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 12000
+} -run
+vinyl v1 -expect MAIN.backend_req == 4
+vinyl v1 -expect HOGAN.hogan.c_disk_full == 2
+vinyl v1 -expect HOGAN.hogan.c_unsaved_kept == 2
+vinyl v1 -expect SMA.Transient.c_req == 0
+vinyl v1 -expect HOGAN.hogan.c_delete == 2
+vinyl v1 -expect HOGAN.hogan.g_objects == 0
+vinyl v1 -expect HOGAN.hogan.c_persist == 2
+vinyl v1 -expect MAIN.n_lru_nuked == 0
+shell {sh ${testdir}/hogan_unsaved_check.sh ${v1_name} wait}

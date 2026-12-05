@@ -1,0 +1,130 @@
+vtest "hogan: an object created while saves are stopped is saved if they resume during its fetch"
+
+# Saves are stopped by a 26 MiB file when /r is created, so it holds a
+# reservation for objects not saved and does not count in g_objects. The
+# origin holds the rest of its body while the file is removed and saves
+# resume; when the fetch ends, /r is saved after all (c_unsaved_resumed),
+# counts in g_objects and comes back after a restart. /k goes the same way
+# with the file left in place, and is kept in RAM unsaved.
+
+barrier b1 cond 2
+barrier b2 cond 2
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -bodylen 10000
+
+	rxreq
+	expect req.url == "/r"
+	txresp -nolen -hdr "Transfer-Encoding: chunked"
+	chunkedlen 5000
+	barrier b1 sync
+	chunkedlen 5000
+	chunkedlen 0
+
+	rxreq
+	expect req.url == "/k"
+	txresp -nolen -hdr "Transfer-Encoding: chunked"
+	chunkedlen 5000
+	barrier b2 sync
+	chunkedlen 5000
+	chunkedlen 0
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=32M,memtable=256K,queue=256K" \
+	-vcl+backend {
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+		set beresp.http.X-Obj = bereq.url;
+	}
+} -start
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.bodylen == 10000
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+
+shell {
+	head -c 27262976 /dev/urandom > ${tmpdir}/hogan.db/filler
+	for i in $(seq 50); do
+		b=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes |
+		    awk '{print $2}')
+		test "$b" -gt 30000000 && exit 0
+		sleep 0.1
+	done
+	echo "disk bytes $b"
+	exit 1
+}
+
+client c2 {
+	txreq -url "/r"
+	rxresp
+	expect resp.bodylen == 10000
+} -start
+vinyl v1 -expect HOGAN.hogan.c_disk_full == 1
+vinyl v1 -expect HOGAN.hogan.g_unsaved_fetch_bytes > 5000
+vinyl v1 -expect HOGAN.hogan.g_objects == 1
+
+shell {
+	rm ${tmpdir}/hogan.db/filler
+	for i in $(seq 50); do
+		b=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes |
+		    awk '{print $2}')
+		test "$b" -lt 20000000 && exit 0
+		sleep 0.1
+	done
+	echo "disk bytes $b"
+	exit 1
+}
+barrier b1 sync
+client c2 -wait
+
+vinyl v1 -expect HOGAN.hogan.c_unsaved_resumed == 1
+vinyl v1 -expect HOGAN.hogan.c_persist == 2
+vinyl v1 -expect HOGAN.hogan.g_objects == 2
+vinyl v1 -expect HOGAN.hogan.g_unsaved_fetch_bytes == 0
+vinyl v1 -expect HOGAN.hogan.g_unsaved_bytes == 0
+
+shell {
+	head -c 27262976 /dev/urandom > ${tmpdir}/hogan.db/filler
+	for i in $(seq 50); do
+		b=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes |
+		    awk '{print $2}')
+		test "$b" -gt 30000000 && exit 0
+		sleep 0.1
+	done
+	echo "disk bytes $b"
+	exit 1
+}
+client c3 {
+	txreq -url "/k"
+	rxresp
+	expect resp.bodylen == 10000
+} -start
+vinyl v1 -expect HOGAN.hogan.c_disk_full == 2
+barrier b2 sync
+client c3 -wait
+vinyl v1 -expect HOGAN.hogan.c_unsaved_kept == 1
+vinyl v1 -expect HOGAN.hogan.c_unsaved_resumed == 1
+vinyl v1 -expect HOGAN.hogan.c_persist == 2
+vinyl v1 -expect HOGAN.hogan.g_objects == 2
+shell {sh ${testdir}/hogan_unsaved_check.sh ${v1_name} wait}
+
+shell {rm ${tmpdir}/hogan.db/filler}
+vinyl v1 -stop
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.c_restored == 2
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.http.X-Vinyl ~ " "
+	txreq -url "/r"
+	rxresp
+	expect resp.bodylen == 10000
+	expect resp.http.X-Vinyl ~ " "
+} -run

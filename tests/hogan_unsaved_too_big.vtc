@@ -1,0 +1,84 @@
+vtest "hogan: a body without a Content-Length that outgrows the hard limit while saves are stopped fails its fetch, and nukes nothing"
+
+# RAM 4M, so the hard limit for objects not saved is 1M. Ten saved objects
+# of 100000 bytes are in RAM. A 56 MiB file stops saves, and /big arrives
+# chunked, 2000000 bytes. Its reservation grows with its body and reaches
+# the hard limit at about 1M: the next chunk is refused (c_unsaved_fail),
+# and the fetch fails. Growing on would have taken RAM that saved objects'
+# fetches need, and a body hogan will not save may not make Vinyl nuke
+# saved objects. Nothing is nuked, nothing is deleted, and the saved
+# objects are still hits.
+
+server s1 -repeat 10 {
+	rxreq
+	txresp -bodylen 100000
+} -start
+
+server s2 {
+	rxreq
+	txresp -nolen -hdr "Transfer-Encoding: chunked"
+	# Vinyl closes the connection when the fetch fails.
+	non_fatal
+	loop 20 {
+		chunkedlen 100000
+	}
+	chunkedlen 0
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,4M,disk=64M,memtable=512K,queue=512K" \
+	-vcl+backend {
+	sub vcl_recv {
+		if (req.url == "/big") {
+			set req.backend_hint = s2;
+		} else {
+			set req.backend_hint = s1;
+		}
+	}
+	sub vcl_backend_fetch {
+		set bereq.http.Connection = "close";
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+		set beresp.http.X-Obj = bereq.url;
+	}
+} -start
+
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} s 0 9 100000 miss
+}
+vinyl v1 -expect HOGAN.hogan.c_persist == 10
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+shell {
+	head -c 58720256 /dev/urandom > ${tmpdir}/hogan.db/filler
+	for i in $(seq 100); do
+		b=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes |
+		    awk '{print $2}')
+		test "$b" -gt 60000000 && exit 0
+		sleep 0.1
+	done
+	echo "disk bytes $b"
+	exit 1
+}
+
+# The status is 200 if delivery started before the fetch failed, else 503.
+client c1 {
+	txreq -url "/big"
+	rxresphdrs
+	expect resp.status ~ "^(200|503)$"
+} -run
+vinyl v1 -expect HOGAN.hogan.c_disk_full == 1
+vinyl v1 -expect HOGAN.hogan.c_unsaved_fail == 1
+vinyl v1 -expect MAIN.fetch_failed == 1
+vinyl v1 -expect HOGAN.hogan.c_unsaved_dropped == 1
+vinyl v1 -expect HOGAN.hogan.g_unsaved_fetch_bytes == 0
+vinyl v1 -expect HOGAN.hogan.g_unsaved_peak <= 1048576
+vinyl v1 -expect HOGAN.hogan.g_unsaved_peak > 900000
+vinyl v1 -expect MAIN.n_lru_nuked == 0
+vinyl v1 -expect HOGAN.hogan.c_delete == 0
+shell {sh ${testdir}/hogan_unsaved_check.sh ${v1_name} wait}
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} s 0 9 100000 hit
+}

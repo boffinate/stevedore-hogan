@@ -1,0 +1,84 @@
+vtest "hogan: an object whose saves stop during its fetch is kept unsaved, and leaves g_objects"
+
+# /l is created while saves run, so it counts in g_objects and live bytes
+# and holds no reservation for objects not saved. The origin holds the
+# rest of its body while a 26 MiB file stops saves. When the fetch ends it
+# finds saves stopped (c_late_disk_full, c_unsaved_at_end): it leaves
+# g_objects and live bytes at once and is kept unsaved in RAM.
+
+barrier b1 cond 2
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -bodylen 10000
+
+	rxreq
+	expect req.url == "/l"
+	txresp -nolen -hdr "Transfer-Encoding: chunked"
+	chunkedlen 5000
+	barrier b1 sync
+	chunkedlen 5000
+	chunkedlen 0
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=32M,memtable=256K,queue=256K" \
+	-vcl+backend {
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+		set beresp.http.X-Obj = bereq.url;
+	}
+} -start
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.bodylen == 10000
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+
+client c2 {
+	txreq -url "/l"
+	rxresp
+	expect resp.bodylen == 10000
+} -start
+vinyl v1 -expect HOGAN.hogan.g_objects == 2
+vinyl v1 -expect HOGAN.hogan.g_unsaved_fetch_bytes == 0
+
+shell {
+	head -c 27262976 /dev/urandom > ${tmpdir}/hogan.db/filler
+	for i in $(seq 50); do
+		b=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes |
+		    awk '{print $2}')
+		test "$b" -gt 30000000 && exit 0
+		sleep 0.1
+	done
+	echo "disk bytes $b"
+	exit 1
+}
+barrier b1 sync
+client c2 -wait
+
+vinyl v1 -expect HOGAN.hogan.c_late_disk_full == 1
+vinyl v1 -expect HOGAN.hogan.c_unsaved_at_end == 1
+vinyl v1 -expect HOGAN.hogan.c_unsaved_kept == 1
+vinyl v1 -expect HOGAN.hogan.c_disk_full == 0
+vinyl v1 -expect HOGAN.hogan.g_objects == 1
+vinyl v1 -expect HOGAN.hogan.g_unsaved_bytes > 10000
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+shell {
+	b=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_live_bytes |
+	    awk '{print $2}')
+	echo "live $b"
+	test "$b" -gt 10000 && test "$b" -lt 11000
+}
+client c1 {
+	txreq -url "/l"
+	rxresp
+	expect resp.bodylen == 10000
+	expect resp.http.X-Vinyl ~ " "
+} -run
+vinyl v1 -expect SMA.Transient.c_req == 0
+shell {sh ${testdir}/hogan_unsaved_check.sh ${v1_name} wait}

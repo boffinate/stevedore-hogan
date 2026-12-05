@@ -5,9 +5,10 @@ vtest "hogan: with disk=, an object too big to keep is served but not saved"
 # whose records take more than that is not saved. /big has a Content-Length, so it is known
 # to be too big before it is created: hogan refuses it, and Vinyl stores it
 # in Transient storage with its TTL cut to shortlived (10 s). /bigc is
-# chunked, so it is found too big only when its save would be queued: it
-# stays in hogan's RAM, its expected size is taken off live bytes again,
-# and its TTL is cut to shortlived too. Both are hits for those seconds;
+# chunked, so it is found too big only when its save would be queued
+# (c_late_too_big): it stays in hogan's RAM, within the 2M budget for
+# objects not saved, leaves the counts for the caps, and its TTL is cut to
+# shortlived too. Both are hits for those seconds;
 # after a restart only /small comes back.
 
 server s1 {
@@ -68,11 +69,14 @@ client c1 {
 } -run
 server s1 -wait
 
-vinyl v1 -expect HOGAN.hogan.c_too_big == 2
+vinyl v1 -expect HOGAN.hogan.c_too_big == 1
+vinyl v1 -expect HOGAN.hogan.c_late_too_big == 1
+vinyl v1 -expect HOGAN.hogan.c_unsaved_at_end == 1
+vinyl v1 -expect HOGAN.hogan.c_unsaved_kept == 1
 vinyl v1 -expect HOGAN.hogan.c_persist == 1
 vinyl v1 -expect HOGAN.hogan.c_cap_nuke_disk == 0
 vinyl v1 -expect HOGAN.hogan.c_disk_full == 0
-vinyl v1 -expect HOGAN.hogan.g_objects == 2
+vinyl v1 -expect HOGAN.hogan.g_objects == 1
 vinyl v1 -expect SMA.Transient.g_bytes > 1800000
 # Only /small's records: its body and about 300 bytes of keys, headers
 # and fixed parts.
@@ -104,6 +108,7 @@ client c1 {
 	expect resp.http.X-Short == <undef>
 } -run
 vinyl v1 -expect MAIN.backend_req == 3
+shell {sh ${testdir}/hogan_unsaved_check.sh ${v1_name} wait}
 
 vinyl v1 -stop
 

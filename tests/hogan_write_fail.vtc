@@ -6,8 +6,10 @@ vtest "hogan: failed batch writes are written again, and eviction goes on"
 # needs room: /a, saved before the outage, is dropped, while /b and /c,
 # whose only copy is in RAM, stay. The push's own save finds the queue
 # full while writes fail and is not made (c_persist_fail), rather than
-# holding the fetch. /a is read back over the RAM size. Once the file is
-# gone the batch is written, then /c.
+# holding the fetch. test_unsaved= raises the budget for objects not saved
+# so that the push is kept in RAM (hogan_unsaved_outage.vtc has it
+# expired), and then nothing in RAM can be dropped: /a is read back over
+# the RAM size. Once the file is gone the batch is written, then /c.
 #
 # Second outage: /p is purged while its save is in the failing batch. Its
 # delete queues behind the save, so after recovery it is not on disk.
@@ -30,7 +32,7 @@ server s10 -repeat 4 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M,test_write_fail=${tmpdir}/wfail" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M,test_write_fail=${tmpdir}/wfail,test_unsaved=512K" \
 	-vcl+backend {
 	sub vcl_recv {
 		if (req.method == "PURGE") {
@@ -84,6 +86,8 @@ client c4 {
 	expect resp.bodylen == 307200
 } -run
 vinyl v1 -expect HOGAN.hogan.c_persist_fail == 1
+vinyl v1 -expect HOGAN.hogan.c_unsaved_at_end == 1
+vinyl v1 -expect HOGAN.hogan.c_unsaved_kept == 1
 vinyl v1 -expect HOGAN.hogan.c_attr_evict == 1
 vinyl v1 -expect HOGAN.hogan.g_stub == 1
 vinyl v1 -expect HOGAN.hogan.c_fail == 0

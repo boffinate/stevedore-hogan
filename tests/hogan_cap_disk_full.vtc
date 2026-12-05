@@ -2,8 +2,8 @@ vtest "hogan: with disk=, saves stop when the directory is nearly full and resum
 
 # The directory scan counts every file in the database directory, so a
 # 24 MiB file put there by the test takes the directory, plus the reserve,
-# past disk=32M. Saves stop: hogan refuses /b, which Vinyl serves from
-# Transient storage for shortlived seconds, and hogan asks RocksDB to
+# past disk=32M. Saves stop: hogan keeps /b in its RAM without saving it,
+# for shortlived seconds, and hogan asks RocksDB to
 # flush and compact the body column family to free space. The file cannot
 # be compacted away, so each request frees nothing and the gap between
 # requests doubles. Once the file is gone saves resume, the gap is back to
@@ -67,6 +67,9 @@ client c1 {
 	expect resp.http.X-Vinyl ~ " "
 } -run
 vinyl v1 -expect HOGAN.hogan.c_disk_full == 1
+vinyl v1 -expect HOGAN.hogan.c_unsaved_kept == 1
+vinyl v1 -expect HOGAN.hogan.g_unsaved_bytes > 10000
+vinyl v1 -expect SMA.Transient.c_req == 0
 vinyl v1 -expect HOGAN.hogan.c_persist == 1
 vinyl v1 -expect HOGAN.hogan.g_objects == 1
 vinyl v1 -expect HOGAN.hogan.c_disk_compact > 0
@@ -107,6 +110,7 @@ vinyl v1 -expect HOGAN.hogan.g_disk_compact_gap == 5
 vinyl v1 -expect HOGAN.hogan.c_write_fail == 0
 vinyl v1 -expect HOGAN.hogan.c_persist_fail == 0
 vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+shell {sh ${testdir}/hogan_unsaved_check.sh ${v1_name} wait}
 
 vinyl v1 -stop
 

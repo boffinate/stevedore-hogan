@@ -1,0 +1,215 @@
+vtest "hogan: the budget for objects not saved is given back on every way out"
+
+# While a 26 MiB file stops saves, each object here is created unsaved, and
+# what it holds must leave g_unsaved_bytes or g_unsaved_fetch_bytes:
+#
+# - /e when it expires, shortlived (8 s) after its fetch;
+# - /p when it is purged;
+# - /f when its fetch fails mid-body while streamed: the end of the fetch
+#   gives its reservation back without a keep decision;
+# - /n when its fetch fails mid-body without streaming: Vinyl frees the
+#   object while the fetch still holds it, to store the error response,
+#   and the free is what gives the reservation back.
+#
+# v2 has objects=1, test_free_delay=3 s and a shortlived long enough that
+# /u cannot expire before it is nuked. /u is kept unsaved, then saves
+# resume and two saved objects follow. The second takes the cache over the
+# cap, and Vinyl's LRU nuke picks /u, the oldest: the slim frees its body,
+# so only its own storage stays counted, and that goes at the free, 3 s
+# later. As /u does not count against the cap, /s1 is nuked too.
+
+server s1 {
+	rxreq
+	expect req.url == "/e"
+	txresp -bodylen 10000
+	rxreq
+	expect req.url == "/p"
+	txresp -bodylen 10000
+} -start
+
+server s2 {
+	rxreq
+	expect req.url == "/f"
+	txresp -nolen -hdr "Transfer-Encoding: chunked"
+	chunkedlen 5000
+	delay 0.5
+} -start
+
+server s3 {
+	rxreq
+	expect req.url == "/n"
+	txresp -nolen -hdr "Transfer-Encoding: chunked"
+	chunkedlen 5000
+	delay 0.5
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-p shortlived=8" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=32M,memtable=256K,queue=256K" \
+	-vcl+backend {
+	sub vcl_recv {
+		if (req.method == "PURGE") {
+			return (purge);
+		}
+		if (req.url == "/f") {
+			set req.backend_hint = s2;
+		} elsif (req.url == "/n") {
+			set req.backend_hint = s3;
+		} else {
+			set req.backend_hint = s1;
+		}
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+		set beresp.http.X-Obj = bereq.url;
+		if (bereq.url == "/n") {
+			set beresp.do_stream = false;
+		}
+	}
+} -start
+
+shell {
+	head -c 27262976 /dev/urandom > ${tmpdir}/hogan.db/filler
+	for i in $(seq 50); do
+		b=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes |
+		    awk '{print $2}')
+		test "$b" -gt 30000000 && exit 0
+		sleep 0.1
+	done
+	echo "disk bytes $b"
+	exit 1
+}
+
+client c1 {
+	txreq -url "/e"
+	rxresp
+	expect resp.bodylen == 10000
+} -run
+vinyl v1 -expect HOGAN.hogan.c_unsaved_kept == 1
+vinyl v1 -expect HOGAN.hogan.g_unsaved_bytes > 10000
+shell {sh ${testdir}/hogan_unsaved_check.sh ${v1_name} wait}
+
+client c1 {
+	txreq -url "/p"
+	rxresp
+	expect resp.bodylen == 10000
+} -run
+vinyl v1 -expect HOGAN.hogan.c_unsaved_kept == 2
+vinyl v1 -expect HOGAN.hogan.g_unsaved_bytes > 10000
+client c1 {
+	txreq -req PURGE -url "/p"
+	rxresp
+	expect resp.status == 200
+} -run
+vinyl v1 -expect HOGAN.hogan.g_unsaved_bytes == 0
+
+client c1 {
+	txreq -url "/f"
+	rxresphdrs
+	expect resp.status == 200
+} -run
+vinyl v1 -expect MAIN.fetch_failed == 1
+vinyl v1 -expect HOGAN.hogan.c_unsaved_dropped == 1
+vinyl v1 -expect HOGAN.hogan.g_unsaved_fetch_bytes == 0
+
+client c1 {
+	txreq -url "/n"
+	rxresp
+	expect resp.status == 503
+} -run
+vinyl v1 -expect MAIN.fetch_failed == 2
+vinyl v1 -expect HOGAN.hogan.c_unsaved_dropped == 2
+vinyl v1 -expect HOGAN.hogan.c_disk_full == 4
+shell {sh ${testdir}/hogan_unsaved_check.sh ${v1_name} wait}
+
+server s4 {
+	rxreq
+	expect req.url == "/u"
+	txresp -bodylen 10000
+	rxreq
+	expect req.url == "/s1"
+	txresp -bodylen 10000
+	rxreq
+	expect req.url == "/s2"
+	txresp -bodylen 10000
+} -start
+
+vinyl v2 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-p shortlived=60" \
+	-arg "-shogan=hogan,${tmpdir}/hogan2.db,16M,disk=32M,memtable=256K,queue=256K,objects=1,test_free_delay=3000000" \
+	-vcl {
+	backend s4 { .host = "${s4_addr}"; .port = "${s4_port}"; }
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+} -start
+
+shell {
+	head -c 27262976 /dev/urandom > ${tmpdir}/hogan2.db/filler
+	for i in $(seq 50); do
+		b=$(vinylstat -n ${v2_name} -1 -f HOGAN.hogan.g_disk_bytes |
+		    awk '{print $2}')
+		test "$b" -gt 30000000 && exit 0
+		sleep 0.1
+	done
+	echo "disk bytes $b"
+	exit 1
+}
+client c2 -connect ${v2_sock} {
+	txreq -url "/u"
+	rxresp
+	expect resp.bodylen == 10000
+} -run
+vinyl v2 -expect HOGAN.hogan.c_unsaved_kept == 1
+shell {
+	rm ${tmpdir}/hogan2.db/filler
+	for i in $(seq 50); do
+		b=$(vinylstat -n ${v2_name} -1 -f HOGAN.hogan.g_disk_bytes |
+		    awk '{print $2}')
+		test "$b" -lt 20000000 && exit 0
+		sleep 0.1
+	done
+	echo "disk bytes $b"
+	exit 1
+}
+# The free that follows each nuke sleeps on whichever thread drops the
+# last reference, which can be this client's, so the slimmed state is
+# looked for while the requests run rather than after them.
+client c2 -connect ${v2_sock} {
+	txreq -url "/s1"
+	rxresp
+	txreq -url "/s2"
+	rxresp
+} -start
+shell {
+	for i in $(seq 100); do
+		set -- $(vinylstat -n ${v2_name} -1 \
+		    -f HOGAN.hogan.g_unsaved_bytes \
+		    -f HOGAN.hogan.g_nuked_pending | awk '{ v[$1] = $2 } END {
+			print v["HOGAN.hogan.g_unsaved_bytes"],
+			    v["HOGAN.hogan.g_nuked_pending"] }')
+		test "$1" -gt 0 && test "$1" -lt 5000 && test "$2" -ge 1 &&
+		    exit 0
+		sleep 0.1
+	done
+	echo "unsaved bytes $1, nuked pending $2"
+	exit 1
+}
+client c2 -wait
+vinyl v2 -expect HOGAN.hogan.c_cap_nuke_objects == 2
+vinyl v2 -expect MAIN.n_lru_nuked == 2
+shell {
+	for i in $(seq 150); do
+		set -- $(vinylstat -n ${v2_name} -1 \
+		    -f HOGAN.hogan.g_unsaved_bytes \
+		    -f HOGAN.hogan.g_nuked_pending | awk '{ s += $2 }
+			END { print s }')
+		test "$1" -eq 0 && exit 0
+		sleep 0.1
+	done
+	exit 1
+}
+vinyl v2 -expect HOGAN.hogan.g_objects == 1
+shell {sh ${testdir}/hogan_unsaved_check.sh ${v2_name} wait}

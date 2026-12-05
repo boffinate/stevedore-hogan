@@ -445,19 +445,21 @@
 	:oneliner:	Objects nuked that the expiry thread has not freed yet
 
 	They no longer count against the caps but still take memory.
+	Objects not saved count here too once nuked.
 
 .. vinyl_vsc:: c_disk_full
 	:type:	counter
 	:level:	info
-	:oneliner:	Saves skipped because the disk was nearly full
+	:oneliner:	New objects created while saves were stopped
 
 	The blocks of the database directory plus the reserve and the
 	object's own size reached disk=, or the filesystem had less free
-	space than one body compaction needs. Usually known when the object is created: hogan then refuses
-	it, and Vinyl stores it in Transient storage for shortlived seconds.
-	If saves stopped while it was being fetched, or while it waited for
-	room in the queue, it stays in hogan's RAM unsaved, with its life cut
-	to shortlived seconds.
+	space than one body compaction needs, when the object was created.
+	It stays in hogan's RAM unsaved, or goes to Transient storage when
+	unsaved bytes are at the hard limit (c_unsaved_transient); the
+	c_unsaved_* counters say what became of it. Saves stopped by the end
+	of the fetch for an object created while they ran are in
+	c_late_disk_full.
 
 .. vinyl_vsc:: c_too_big
 	:type:	counter
@@ -465,10 +467,105 @@
 	:oneliner:	Objects not saved because they were too big for disk=
 
 	Their records would have taken more than an eighth of half of
-	disk=, or more than queue=. With a Content-Length, hogan refuses the object when it is
-	created and Vinyl stores it in Transient storage for shortlived
-	seconds. Without one, it stays in hogan's RAM unsaved, with its life
-	cut to shortlived seconds.
+	disk=, or more than queue=. Counted when the object is created,
+	from its Content-Length: hogan refuses it, and Vinyl stores it in
+	Transient storage for shortlived seconds. One without a
+	Content-Length is found too big at the end of its fetch
+	(c_late_too_big).
+
+.. vinyl_vsc:: g_unsaved_bytes
+	:type:	gauge
+	:level:	info
+	:format: bytes
+	:oneliner:	RAM of finished objects hogan holds without saving them
+
+	From the end of the fetch until the object is freed; once it is
+	nuked, only its headers. Such an object is kept for shortlived
+	seconds while this stays within the keep budget, an eighth of the
+	RAM size, and expired at once otherwise.
+
+.. vinyl_vsc:: g_unsaved_fetch_bytes
+	:type:	gauge
+	:level:	info
+	:format: bytes
+	:oneliner:	Bytes held for objects created while saves were stopped and still fetched
+
+	The larger of the estimate at creation and the RAM allocated so
+	far, until the fetch and its last streaming client are done. With
+	g_unsaved_bytes, kept within the hard limit, a quarter of the RAM
+	size.
+
+.. vinyl_vsc:: g_unsaved_peak
+	:type:	gauge
+	:level:	info
+	:format: bytes
+	:oneliner:	Highest g_unsaved_bytes plus g_unsaved_fetch_bytes since start
+
+.. vinyl_vsc:: c_unsaved_kept
+	:type:	counter
+	:level:	info
+	:oneliner:	Finished objects not saved, kept for shortlived seconds
+
+.. vinyl_vsc:: c_unsaved_expired
+	:type:	counter
+	:level:	info
+	:oneliner:	Finished objects not saved, expired when their fetch ended
+
+	Over the keep budget, or already expired when they arrived.
+
+.. vinyl_vsc:: c_unsaved_resumed
+	:type:	counter
+	:level:	info
+	:oneliner:	Objects created while saves were stopped and saved after all
+
+	Saves had resumed by the end of the fetch.
+
+.. vinyl_vsc:: c_unsaved_transient
+	:type:	counter
+	:level:	info
+	:oneliner:	Objects created while saves were stopped and sent to Transient
+
+	Unsaved bytes were at the hard limit, or no RAM could be found
+	without nuking. Vinyl stores them for shortlived seconds.
+
+.. vinyl_vsc:: c_unsaved_dropped
+	:type:	counter
+	:level:	info
+	:oneliner:	Objects created while saves were stopped that reached no keep decision
+
+	The fetch failed or was abandoned, the object was killed or freed
+	during it, hogan was stopping, or there was no memory for its stub.
+
+.. vinyl_vsc:: c_unsaved_fail
+	:type:	counter
+	:level:	info
+	:oneliner:	Body allocations refused for objects created while saves were stopped
+
+	The body would have taken unsaved bytes past the hard limit, or no
+	RAM could be found without nuking. Each fails its fetch. Vinyl also
+	counts the refusal in MAIN.n_lru_limited, because hogan lets it nuke
+	nothing for these objects.
+
+.. vinyl_vsc:: c_unsaved_at_end
+	:type:	counter
+	:level:	info
+	:oneliner:	Objects created while saves ran and found unsaved at the end of the fetch
+
+	Saves had stopped (c_late_disk_full), the body was too big
+	(c_late_too_big), or the queue was full while writes failed. With
+	c_disk_full, these are the objects c_unsaved_kept,
+	c_unsaved_expired, c_unsaved_resumed, c_unsaved_transient and
+	c_unsaved_dropped account for.
+
+.. vinyl_vsc:: c_late_disk_full
+	:type:	counter
+	:level:	info
+	:oneliner:	Objects created while saves ran, not saved because saves had stopped by the end of the fetch
+
+.. vinyl_vsc:: c_late_too_big
+	:type:	counter
+	:level:	info
+	:oneliner:	Objects without a Content-Length found too big for disk= at the end of the fetch
 
 .. vinyl_vsc:: c_disk_compact
 	:type:	counter
