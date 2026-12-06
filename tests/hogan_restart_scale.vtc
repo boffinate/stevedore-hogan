@@ -66,6 +66,11 @@ shell {
 
 vinyl v1 -expect HOGAN.hogan.g_stub == 3000
 vinyl v1 -expect HOGAN.hogan.g_bytes == 0
+# The only ban above the saved one is this start's placeholder, so the
+# loader attaches every object to it and rewrites its record once.
+vinyl v1 -expect HOGAN.hogan.c_restore_newest == 3000
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.c_meta_update == 3000
 
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_churn.py ${v1_addr} ${v1_port} \
@@ -73,6 +78,8 @@ shell -exit 0 -expect " 0 errors" {
 }
 
 vinyl v1 -expect HOGAN.hogan.c_attr_reload == 3000
+# The lookups had no ban to test, so they wrote nothing.
+vinyl v1 -expect HOGAN.hogan.c_meta_update == 3000
 vinyl v1 -expect HOGAN.hogan.c_reload_fail == 0
 vinyl v1 -expect HOGAN.hogan.c_fail == 0
 vinyl v1 -expect MAIN.backend_req == 0

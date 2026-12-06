@@ -383,6 +383,16 @@
 	in another on-disk format. A database in another format is cleared
 	whole, and every record in it counts here.
 
+.. vinyl_vsc:: c_restore_newest
+	:type:	counter
+	:level:	info
+	:oneliner:	Restored objects attached to the newest ban
+
+	Objects whose saved ban had only completed bans above it, so that
+	the loader attached them to the newest ban and queued a metadata
+	update naming it. They are part of c_restored, and their updates
+	are counted in c_meta_update once written.
+
 .. vinyl_vsc:: g_objects
 	:type:	gauge
 	:level:	info

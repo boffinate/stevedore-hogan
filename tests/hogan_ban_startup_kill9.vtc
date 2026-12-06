@@ -1,0 +1,94 @@
+vtest "hogan: kill -9 while the loader is attaching objects to the newest ban"
+
+# Three objects are saved under the first start's placeholder ban. At the
+# second start the loader attaches the first to that start's placeholder
+# and rewrites its record, then waits at test_load_gate with the other two
+# not yet restored, and the cache process is killed. The two records it
+# never reached still name the first placeholder, and the one it reached
+# names the second. Both must still be in the saved list at the third
+# start, which restores all three and attaches them to its own
+# placeholder.
+
+server s1 {
+	rxreq
+	txresp -hdr "X-Gen: 1" -body "a-1"
+	rxreq
+	txresp -hdr "X-Gen: 1" -body "b-1"
+	rxreq
+	txresp -hdr "X-Gen: 1" -body "c-1"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,test_load_gate=${tmpdir}/gate" \
+	-arg "-pban_lurker_sleep=0.01" \
+	-arg "-pban_lurker_age=0" \
+	-vcl+backend {
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+} -start
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	txreq -url "/b"
+	rxresp
+	txreq -url "/c"
+	rxresp
+} -run
+
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_persist == 3
+vinyl v1 -stop
+
+shell {touch ${tmpdir}/gate}
+vinyl v1 -start
+
+shell {
+	for i in $(seq 100); do
+		test -f ${tmpdir}/gate.held && exit 0
+		sleep 0.1
+	done
+	exit 1
+}
+
+# The start's ban list and the first object's record are on disk.
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.c_ban_export == 1
+vinyl v1 -expect HOGAN.hogan.c_meta_update == 1
+
+# v1_pid is the manager; its only child is the cache process.
+shell {kill -9 $(pgrep -P ${v1_pid})}
+vinyl v1 -wait-stopped
+shell {rm ${tmpdir}/gate ${tmpdir}/gate.held}
+
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.c_restored == 3
+vinyl v1 -expect HOGAN.hogan.c_restore_newest == 3
+vinyl v1 -expect HOGAN.hogan.c_restore_skip == 0
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.c_meta_update == 3
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.body == "a-1"
+	txreq -url "/b"
+	rxresp
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.body == "b-1"
+	txreq -url "/c"
+	rxresp
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.body == "c-1"
+} -run
+
+vinyl v1 -expect MAIN.backend_req == 0
+vinyl v1 -expect MAIN.bans_tested == 0
+
+vinyl v1 -vsc HOGAN.*
+
+# The manager exits with 0x40 once its child has died abnormally.
+vinyl v1 -expectexit 0x40

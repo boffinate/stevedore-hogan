@@ -1,0 +1,110 @@
+vtest "hogan: a ban with tests above an object's saved ban keeps it there at load"
+
+# The loader attaches a restored object to the newest ban only when every
+# ban above its saved one is completed. Here a req.url ban, which the
+# lurker cannot evaluate, sits above the saved objects at each restart, so
+# nothing is moved, and the reloaded ban kills what it matches at the
+# first lookup. An object moved past it would be served from cache.
+#
+# The second restart adds the same ban twice. Vinyl marks the older copy
+# completed, so only the newer one still has tests, and that one alone
+# must keep the objects below it.
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Gen: 1" -body "a-1"
+	rxreq
+	expect req.url == "/b"
+	txresp -hdr "X-Gen: 1" -body "b-1"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M" \
+	-arg "-pban_lurker_sleep=0.01" \
+	-arg "-pban_lurker_age=0" \
+	-vcl+backend {
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+} -start
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	txreq -url "/b"
+	rxresp
+} -run
+
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_persist == 2
+vinyl v1 -cliok "ban req.url == /b"
+
+vinyl v1 -stop
+
+server s1 {
+	rxreq
+	expect req.url == "/b"
+	txresp -hdr "X-Gen: 2" -body "b-2"
+} -start
+
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.c_restored == 2
+vinyl v1 -expect HOGAN.hogan.c_restore_newest == 0
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.c_meta_update == 0
+vinyl v1 -cliok "ban.list"
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.http.X-Gen == "1"
+	expect resp.http.X-Vinyl ~ " "
+	txreq -url "/b"
+	rxresp
+	expect resp.http.X-Gen == "2"
+	expect resp.body == "b-2"
+} -run
+
+server s1 -wait
+vinyl v1 -expect MAIN.bans_obj_killed == 1
+# /a's lookup moved it past the ban, which writes its record.
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.c_meta_update == 1
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+# The old /b is freed by the expiry thread, and with it its record.
+vinyl v1 -expect HOGAN.hogan.c_delete == 1
+
+vinyl v1 -cliok "ban req.url == /a"
+vinyl v1 -cliok "ban req.url == /a"
+vinyl v1 -cliok "ban.list"
+
+vinyl v1 -stop
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Gen: 2" -body "a-2"
+} -start
+
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.c_restored == 2
+vinyl v1 -expect HOGAN.hogan.c_restore_newest == 0
+vinyl v1 -cliok "ban.list"
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.http.X-Gen == "2"
+	expect resp.body == "a-2"
+	txreq -url "/b"
+	rxresp
+	expect resp.http.X-Gen == "2"
+	expect resp.http.X-Vinyl ~ " "
+} -run
+
+server s1 -wait
+vinyl v1 -expect MAIN.bans_obj_killed == 1
+
+vinyl v1 -vsc HOGAN.*

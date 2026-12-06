@@ -1,0 +1,123 @@
+vtest "hogan: the loader attaches restored objects to the newest ban"
+
+# Five objects are saved under the first start's placeholder ban. At the
+# next start the only ban above it is that start's own placeholder, which
+# has no tests, so the loader attaches every object to it and queues one
+# metadata update each naming it. The first lookups then have nothing to
+# test: they take Vinyl's unlocked path, send no ban event and write
+# nothing.
+#
+# With the lurker running, the old placeholder is retired once nothing
+# points at it, and the stop saves the list without it. The second
+# restart shows that the records no longer name it: an object whose
+# record did would be dropped.
+
+server s1 {
+	rxreq
+	txresp -hdr "X-Gen: 1" -body "a-1"
+	rxreq
+	txresp -hdr "X-Gen: 1" -body "b-1"
+	rxreq
+	txresp -hdr "X-Gen: 1" -body "c-1"
+	rxreq
+	txresp -hdr "X-Gen: 1" -body "d-1"
+	rxreq
+	txresp -hdr "X-Gen: 1" -body "e-1"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M" \
+	-arg "-pban_lurker_sleep=0.01" \
+	-arg "-pban_lurker_age=0" \
+	-vcl+backend {
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+} -start
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	txreq -url "/b"
+	rxresp
+	txreq -url "/c"
+	rxresp
+	txreq -url "/d"
+	rxresp
+	txreq -url "/e"
+	rxresp
+} -run
+
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_persist == 5
+vinyl v1 -expect HOGAN.hogan.c_meta_update == 0
+
+vinyl v1 -stop
+vinyl v1 -start
+
+vinyl v1 -expect HOGAN.hogan.c_restored == 5
+vinyl v1 -expect HOGAN.hogan.c_restore_newest == 5
+vinyl v1 -expect HOGAN.hogan.c_restore_skip == 0
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.c_meta_update == 5
+# The expiry thread's OEV_TTLCHG for each restored object finds the record
+# it already has.
+vinyl v1 -expect HOGAN.hogan.c_meta_skip == 5
+# The old placeholder is retired once the loader lets go of the list.
+vinyl v1 -expect MAIN.bans == 1
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.body == "a-1"
+	txreq -url "/b"
+	rxresp
+	expect resp.http.X-Vinyl ~ " "
+	txreq -url "/c"
+	rxresp
+	expect resp.http.X-Vinyl ~ " "
+	txreq -url "/d"
+	rxresp
+	expect resp.http.X-Vinyl ~ " "
+	txreq -url "/e"
+	rxresp
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.body == "e-1"
+} -run
+
+vinyl v1 -expect MAIN.backend_req == 0
+vinyl v1 -expect MAIN.bans_tested == 0
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.c_meta_update == 5
+vinyl v1 -expect HOGAN.hogan.c_meta_skip == 5
+
+vinyl v1 -stop
+vinyl v1 -start
+
+vinyl v1 -expect HOGAN.hogan.c_restored == 5
+vinyl v1 -expect HOGAN.hogan.c_restore_newest == 5
+vinyl v1 -expect HOGAN.hogan.c_restore_skip == 0
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.c_meta_update == 5
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.body == "a-1"
+	txreq -url "/c"
+	rxresp
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.body == "c-1"
+	txreq -url "/e"
+	rxresp
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.body == "e-1"
+} -run
+
+vinyl v1 -expect MAIN.backend_req == 0
+vinyl v1 -expect HOGAN.hogan.c_meta_update == 5
+
+vinyl v1 -vsc HOGAN.*

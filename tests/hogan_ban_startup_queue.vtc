@@ -1,0 +1,87 @@
+vtest "hogan: the loader waits for queue room while it rewrites records"
+
+# 6000 small objects are saved, then the cache restarts with batch writes
+# held at test_write_gate. The loader attaches every object to the newest
+# ban and queues a metadata update for each. Those records do not count
+# against queue=, so the loader itself stops queueing once more than 4096
+# wait: 4097 queued, beside the batch the writer holds at the gate. The
+# test shows that it stops, not the exact count. With the gate open again
+# it finishes, and every record is written.
+
+shell {exec 2>/dev/null; yes 01234567 | tr -d '\n' | head -c 64 > ${tmpdir}/body.bin}
+
+shell {
+	python3 -I ${testdir}/hogan_backend.py ${tmpdir}/origin.port \
+	    ${tmpdir}/body.bin </dev/null >/dev/null 2>&1 &
+	echo $! > ${tmpdir}/origin.pid
+	for i in $(seq 50); do
+		test -f ${tmpdir}/origin.port && break
+		sleep 0.1
+	done
+	cat > ${tmpdir}/fill.vcl <<-EOV
+	vcl 4.1;
+	backend origin {
+		.host = "127.0.0.1";
+		.port = "$(cat ${tmpdir}/origin.port)";
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+	EOV
+}
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,64M,test_write_gate=${tmpdir}/gate" \
+	-vcl {
+	backend none none;
+} -start
+vinyl v1 -cliok "vcl.load fill ${tmpdir}/fill.vcl"
+vinyl v1 -cliok "vcl.use fill"
+vinyl v1 -cliok "param.set vsl_mask none"
+
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_churn.py ${v1_addr} ${v1_port} \
+	    ${tmpdir}/body.bin ${tmpdir}/urls.json fill 8 6000
+}
+vinyl v1 -expect HOGAN.hogan.c_persist == 6000
+
+vinyl v1 -stop
+shell {touch ${tmpdir}/gate}
+vinyl v1 -start
+
+# The first batch, with the start's ban list, waits at the gate; the
+# loader fills the queue behind it until it is over the limit.
+shell {
+	for i in $(seq 300); do
+		got=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_queue_items |
+		    awk '{print $2}')
+		test "$got" -gt 4096 && exit 0
+		sleep 0.1
+	done
+	echo "queued $got"
+	exit 1
+}
+delay 1
+# Still held: the batch at the gate plus at most 4097 queued.
+vinyl v1 -expect HOGAN.hogan.g_queue_items < 4500
+vinyl v1 -expect HOGAN.hogan.c_restored == 0
+
+shell {rm ${tmpdir}/gate}
+
+vinyl v1 -expect HOGAN.hogan.c_restored == 6000
+vinyl v1 -expect HOGAN.hogan.c_restore_newest == 6000
+vinyl v1 -expect HOGAN.hogan.c_restore_skip == 0
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.c_meta_update == 6000
+vinyl v1 -cliok "param.set vsl_mask none"
+
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_churn.py ${v1_addr} ${v1_port} \
+	    ${tmpdir}/body.bin ${tmpdir}/urls.json check
+}
+
+vinyl v1 -expect MAIN.backend_req == 0
+vinyl v1 -expect HOGAN.hogan.c_meta_update == 6000
+
+shell {kill $(cat ${tmpdir}/origin.pid)}
