@@ -226,9 +226,10 @@
 	:oneliner:	Ban lists not written
 
 	The list on disk was kept: an earlier batch had been given up while
-	stopping, a list from a later snapshot was already written, the
-	list's newest ban was no longer known, or there was no memory to copy
-	it.
+	stopping, a list with a later newest ban had been written already or
+	was waiting in the queue, a list that arrived later replaced it in
+	the queue, the key of the list's newest ban could not be identified,
+	or there was no memory to copy it.
 
 .. vinyl_vsc:: c_cancel
 	:type:	counter

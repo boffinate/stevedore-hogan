@@ -413,6 +413,9 @@ struct hogan_res {
 };
 
 _Static_assert(sizeof(struct hogan_obj) == 56, "hogan_obj grew");
+/* README.md gives this as the cost of each queued delete or metadata
+ * update. */
+_Static_assert(sizeof(struct hogan_rec) == 120, "hogan_rec grew");
 _Static_assert(sizeof(struct hogan_res) == 48, "hogan_res grew");
 
 /* Serialises building and queueing the metadata of one object, so a TTL or
@@ -422,8 +425,9 @@ _Static_assert(sizeof(struct hogan_res) == 48, "hogan_res grew");
  * it. q_mtx nests inside, held briefly; ban_mtx only on the fallback in
  * hogan_meta_lock().
  *
- * gen counts the records built under the stripe, for hogan_meta_lock().
- * Written under mtx, and also read without it. */
+ * gen moves with every record built under the stripe, and with every event
+ * left to the writer's copy, for hogan_meta_lock(). Written under mtx, and
+ * also read without it. */
 struct hogan_mstripe {
 	pthread_mutex_t		mtx;
 	uint64_t		gen;
@@ -532,11 +536,13 @@ struct hogan_sc {
 	 * order of the bans in Vinyl's list. */
 	uint64_t		ban_seq;
 	/* The newest HOGAN_BAN_RING bans reported with BI_NEW, oldest
-	 * overwritten first; ring_n counts every one ever added. Under
-	 * ring_mtx, a leaf taken under ban_mtx by hogan_baninfo(). */
+	 * overwritten first; ring_n counts every one ever added, and
+	 * ring_gone_t is the latest time of any overwritten. Under ring_mtx,
+	 * a leaf taken under ban_mtx by hogan_baninfo(). */
 	pthread_mutex_t		ring_mtx;
 	struct hogan_bannew	ring[HOGAN_BAN_RING];
 	uint64_t		ring_n;
+	vtim_real		ring_gone_t;
 	int			closing;
 	pthread_t		loader;
 
@@ -580,6 +586,10 @@ struct hogan_sc {
 	/* The highest bound of a ban list export put in a batch, 0 for none.
 	 * Writer only until q_running is 0, then under q_mtx. */
 	uint64_t		bans_bound;
+	/* Once q_running is 0, held from taking an export to writing it, so
+	 * that two are written in the order they were taken. Taken before
+	 * q_mtx. */
+	pthread_mutex_t		bans_mtx;
 
 	/* The RocksDB gauges get a thread of their own: the writer blocks
 	 * inside rocksdb_write() during a write stall, which is when they
@@ -1236,12 +1246,14 @@ hogan_test_gate(const char *path)
  * The ban time is read first, with the stripe's gen in the same ban_mtx
  * section. Those sections are ordered, and an object's ban only ever moves
  * towards the head of Vinyl's list, so a thread that saw a newer ban for
- * the object read gen after this one did. If that thread has built its
- * record under the stripe since, gen has moved and the read is taken
- * again. So when gen has not moved, no record built since names a newer
- * ban, and one built from this read cannot overtake one. Records for other
- * objects on the stripe move gen too, so after a few tries the time is read
- * under the stripe instead. Returns with the stripe held.
+ * the object read gen after this one did. Every event for the object moves
+ * gen under the stripe once its ban has moved: by building a record, or,
+ * while the object is not saved yet, by leaving the new ban to the
+ * writer's copy. So when gen has not moved, the ban has not moved since
+ * the read, or its event has not yet taken the stripe and will find what
+ * is built now. Records for other objects on the stripe move gen too, so
+ * after a few tries the time is read under the stripe instead. Returns
+ * with the stripe held.
  *
  * gate is test_save_gate for the writer's copy, otherwise NULL. */
 static void
@@ -1278,7 +1290,7 @@ hogan_meta_lock(struct hogan_mstripe *ms, const struct objcore *oc,
 }
 
 /* Under the stripe, once a record built from what hogan_meta_lock() read
- * is in place. */
+ * is in place, or an event has left a moved ban to the writer's copy. */
 static inline void
 hogan_meta_built(struct hogan_mstripe *ms)
 {
@@ -1745,7 +1757,8 @@ hogan_batch_save(struct hogan_sc *sc, rocksdb_writebatch_t *wb,
 
 	/* The record reflects the objcore as it is now. An event that came
 	 * while the save was queued found SAVED_VALID clear and left it to
-	 * us; one that comes after this sees what we wrote. */
+	 * us, moving gen so that a ban read before it moved is read again;
+	 * one that comes after this sees what we wrote. */
 	ms = &sc->meta_stripes[ho->id % HOGAN_STRIPES];
 #ifdef HOGAN_DEBUG
 	hogan_meta_lock(ms, oc, &ban_t, sc->test_save_gate);
@@ -1785,7 +1798,7 @@ hogan_batch_save(struct hogan_sc *sc, rocksdb_writebatch_t *wb,
 }
 
 /* Whether a ban list export is to be written. Writer only, or under q_mtx
- * once the writer has stopped.
+ * and bans_mtx once the writer has stopped.
  *
  * Not after a batch was given up while stopping: that batch may have held
  * deletes of objects killed by bans this list keeps only in short form, or
@@ -3685,10 +3698,14 @@ hogan_oc_event(struct worker *wrk, void *priv, struct objcore *oc,
 	ms = &sc->meta_stripes[ho->id % HOGAN_STRIPES];
 	/* Not saved, or saved but not yet copied: the writer reads the
 	 * objcore when it copies, so there is nothing to add. SAVED_VALID is
-	 * never cleared, so only a clear flag needs the stripe to be sure. */
+	 * never cleared, so only a clear flag needs the stripe to be sure.
+	 * The copy may already have read the ban, outside the stripe, before
+	 * it moved: moving gen makes it read the ban again. */
 	if (!(hogan_flags(ho) & HO_F_SAVED_VALID)) {
 		PTOK(pthread_mutex_lock(&ms->mtx));
 		valid = (hogan_flags(ho) & HO_F_SAVED_VALID) != 0;
+		if (!valid)
+			hogan_meta_built(ms);
 		PTOK(pthread_mutex_unlock(&ms->mtx));
 		if (!valid)
 			return;
@@ -3805,6 +3822,8 @@ hogan_baninfo(const struct stevedore *stv, enum baninfo event,
 	 * is this one, and the export needs its number. */
 	PTOK(pthread_mutex_lock(&sc->ring_mtx));
 	bn = &sc->ring[sc->ring_n % HOGAN_BAN_RING];
+	if (sc->ring_n >= HOGAN_BAN_RING && bn->t > sc->ring_gone_t)
+		sc->ring_gone_t = bn->t;
 	bn->t = ban_time(ban);
 	bn->seq = seq;
 	sc->ring_n++;
@@ -3834,7 +3853,14 @@ hogan_baninfo(const struct stevedore *stv, enum baninfo event,
  * put in place before BAN_Compile(), which reports whichever ban is then at
  * the head before its own export, and bans are only ever removed from the
  * old end. So the newest ban of a snapshot is the last one reported before
- * it, and every key numbered above it was written after the snapshot. */
+ * it, and every key numbered above it was written after the snapshot.
+ *
+ * The export carries no number, only the ban's time, and Vinyl does not
+ * keep times unique: BAN_Commit() reads the clock before it takes ban_mtx.
+ * A ban with the same time as the snapshot's newest can be in the ring
+ * while the newest itself has been overwritten, and its number would
+ * delete the keys of bans the snapshot lacks. So no bound is given if any
+ * ban that late has left the ring, or if two in the ring share the time. */
 static uint64_t
 hogan_bans_bound(struct hogan_sc *sc, const uint8_t *bans, unsigned len)
 {
@@ -3853,16 +3879,20 @@ hogan_bans_bound(struct hogan_sc *sc, const uint8_t *bans, unsigned len)
 		return (0);
 	t = ban_time(head);
 	PTOK(pthread_mutex_lock(&sc->ring_mtx));
+	if (t <= sc->ring_gone_t) {
+		PTOK(pthread_mutex_unlock(&sc->ring_mtx));
+		return (0);
+	}
 	lo = sc->ring_n > HOGAN_BAN_RING ? sc->ring_n - HOGAN_BAN_RING : 0;
-	/* The oldest match: two reports with the same time would be one ban
-	 * reported twice, or two bans Vinyl itself cannot tell apart, and
-	 * the lower bound only leaves a key that the reload skips. */
 	for (i = lo; i < sc->ring_n; i++) {
 		bn = &sc->ring[i % HOGAN_BAN_RING];
-		if (bn->t == t) {
-			bound = bn->seq + 1;
+		if (bn->t != t)
+			continue;
+		if (bound != 0) {
+			bound = 0;
 			break;
 		}
+		bound = bn->seq + 1;
 	}
 	PTOK(pthread_mutex_unlock(&sc->ring_mtx));
 	return (bound);
@@ -3888,12 +3918,11 @@ hogan_banexport(const struct stevedore *stv, const uint8_t *bans,
 #endif
 	bound = hogan_bans_bound(sc, bans, len);
 	if (bound == 0) {
-		/* Its newest ban has left the ring: more than HOGAN_BAN_RING
-		 * bans were reported since the snapshot, and the next export
-		 * carries them all. Until then the list on disk stays, and
-		 * every ban reported since has its key. */
-		fprintf(stderr, "hogan: ban list export not written: its "
-		    "newest ban is unknown\n");
+		/* Until an export is written, the list on disk stays, with the
+		 * keys of the bans reported since. A ban whose key could not
+		 * be written is on disk only once a later export is. */
+		fprintf(stderr, "hogan: ban list export not written: the "
+		    "key of its newest ban is not known\n");
 		HSTAT_ADD(sc, c_ban_export_skip, 1);
 		return;
 	}
@@ -3912,9 +3941,12 @@ hogan_banexport(const struct stevedore *stv, const uint8_t *bans,
 	r->bound = bound;
 
 	/* While batch writes fail, every new ban's key fails too, and each
-	 * one brings a whole list here. Only the newest waits in the queue:
-	 * it holds every ban the older one does, bar those retired since, and
-	 * goes in behind everything the older one would have. */
+	 * one brings a whole list here. Only one waits in the queue: the one
+	 * with the highest bound, which holds every ban the others do bar
+	 * those retired since, and goes in behind everything they would have.
+	 * Of two with the same bound, the one that came last stays, which
+	 * may be the older snapshot; as hogan_bans_take() says, either is
+	 * safe. */
 	old = NULL;
 	wake = 0;
 	PTOK(pthread_mutex_lock(&sc->q_mtx));
@@ -3944,7 +3976,10 @@ hogan_banexport(const struct stevedore *stv, const uint8_t *bans,
 		return;
 
 	/* After the final close, which comes after BAN_Shutdown()'s export:
-	 * nothing reaches this today, but the same rules apply. */
+	 * nothing reaches this today. bans_mtx keeps to the writer's rule
+	 * that an export is written only after every export taken before
+	 * it, so an older list cannot land on a newer one's deletes. */
+	PTOK(pthread_mutex_lock(&sc->bans_mtx));
 	PTOK(pthread_mutex_lock(&sc->q_mtx));
 	take = hogan_bans_take(sc, r);
 	PTOK(pthread_mutex_unlock(&sc->q_mtx));
@@ -3954,6 +3989,7 @@ hogan_banexport(const struct stevedore *stv, const uint8_t *bans,
 		rocksdb_write(sc->db, sc->wopt, wb, &err);
 		rocksdb_writebatch_destroy(wb);
 	}
+	PTOK(pthread_mutex_unlock(&sc->bans_mtx));
 	if (!take || err != NULL)
 		HSTAT_ADD(sc, c_ban_export_skip, 1);
 	else
@@ -5517,6 +5553,7 @@ hogan_open(struct stevedore *st)
 	VTAILQ_INIT(&sc->res_list);
 	PTOK(pthread_mutex_init(&sc->q_mtx, NULL));
 	PTOK(pthread_mutex_init(&sc->ring_mtx, NULL));
+	PTOK(pthread_mutex_init(&sc->bans_mtx, NULL));
 	/* The linger and gauge deadlines are monotonic: a wall-clock step
 	 * must not stall the writer or the gauges. */
 	PTOK(pthread_condattr_init(&ca));
