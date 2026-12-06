@@ -44,6 +44,18 @@ vinyl v1 -cliok "vcl.load fill ${tmpdir}/fill.vcl"
 vinyl v1 -cliok "vcl.use fill"
 vinyl v1 -cliok "param.set vsl_mask none"
 
+# The start's ban list export is queued like a delete, so its batch is
+# held by the delay too. Let it be written before anything else is queued.
+shell {
+	for i in $(seq 200); do
+		n=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.c_ban_export |
+		    awk '{print $2}')
+		test "$n" = 1 && exit 0
+		sleep 0.1
+	done
+	exit 1
+}
+
 shell {
 	for i in $(seq 0 9); do
 		python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} p \

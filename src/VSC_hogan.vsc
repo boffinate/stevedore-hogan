@@ -203,6 +203,33 @@
 	Also counts events that found, once they had their record allocated,
 	that another event had already queued the same state.
 
+.. vinyl_vsc:: c_ban_fail
+	:type:	counter
+	:level:	info
+	:oneliner:	New bans whose key could not be written
+
+	Vinyl then exports its whole ban list, which goes through the
+	write-behind queue (c_ban_export).
+
+.. vinyl_vsc:: c_ban_export
+	:type:	counter
+	:level:	info
+	:oneliner:	Ban lists written
+
+	Vinyl exports its ban list at every start and stop, and after a new
+	ban's key could not be written. Each is written in queue order, after
+	the deletes and metadata updates queued before it.
+
+.. vinyl_vsc:: c_ban_export_skip
+	:type:	counter
+	:level:	info
+	:oneliner:	Ban lists not written
+
+	The list on disk was kept: an earlier batch had been given up while
+	stopping, a list from a later snapshot was already written, the
+	list's newest ban was no longer known, or there was no memory to copy
+	it.
+
 .. vinyl_vsc:: c_cancel
 	:type:	counter
 	:level:	info

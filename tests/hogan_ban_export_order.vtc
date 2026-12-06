@@ -1,0 +1,82 @@
+vtest "hogan: the ban list export at a stop is written after the deletes queued before it"
+
+# The lurker kills /kill with an obj.http ban and marks that ban completed.
+# Vinyl exports a completed ban in short form, without its tests. A
+# req.url ban older than it holds the lurker back, so /keep stays on the
+# start's placeholder ban, which /kill was saved with, and keeps it in the
+# list.
+#
+# /kill's delete is queued while every batch write fails, and the stop
+# gives that batch up. The stop's export is queued behind it, so it is not
+# written either: the list on disk keeps the obj.http ban from its own key,
+# with its tests. After the restart /kill's record is still there, and the
+# ban kills it again. Had the export been written, the completed ban would
+# have no tests and /kill would be served.
+
+server s1 {
+	rxreq
+	expect req.url == "/kill"
+	txresp -hdr "X-Kill: yes" -body "kill-1"
+	rxreq
+	expect req.url == "/keep"
+	txresp -body "keep-1"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,test_write_fail=${tmpdir}/wfail" \
+	-arg "-pban_lurker_sleep=0.01" \
+	-arg "-pban_lurker_age=0" \
+	-vcl+backend {
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+} -start
+
+client c1 {
+	txreq -url "/kill"
+	rxresp
+	expect resp.body == "kill-1"
+	txreq -url "/keep"
+	rxresp
+	expect resp.body == "keep-1"
+} -run
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_persist == 2
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.c_ban_export == 1
+
+shell {touch ${tmpdir}/wfail}
+vinyl v1 -cliok "ban req.url == /none"
+vinyl v1 -cliok "ban obj.http.X-Kill == yes"
+vinyl v1 -expect MAIN.bans_lurker_obj_killed == 1
+# The placeholder and the obj.http ban.
+vinyl v1 -expect MAIN.bans_completed == 2
+# /kill is freed and its delete queued; its batch fails.
+vinyl v1 -expect HOGAN.hogan.g_objects == 1
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 1
+vinyl v1 -expect HOGAN.hogan.c_write_fail > 0
+vinyl v1 -expect HOGAN.hogan.c_delete == 0
+
+vinyl v1 -stop
+shell {rm ${tmpdir}/wfail}
+
+server s1 {
+	rxreq
+	expect req.url == "/kill"
+	txresp -hdr "X-Kill: yes" -body "kill-2"
+} -start
+
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.c_restored == 2
+
+client c1 {
+	txreq -url "/kill"
+	rxresp
+	expect resp.body == "kill-2"
+	txreq -url "/keep"
+	rxresp
+	expect resp.body == "keep-1"
+	expect resp.http.X-Vinyl ~ " "
+} -run
+server s1 -wait

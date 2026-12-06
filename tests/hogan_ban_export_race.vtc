@@ -1,0 +1,109 @@
+vtest "hogan: a ban added while a ban list export runs survives kill -9"
+
+# Vinyl takes an export's snapshot of its ban list under ban_mtx and calls
+# the stevedore after dropping it. A ban committed in that gap writes its
+# own key and is missing from the snapshot, so the export must not delete
+# that key.
+#
+# Exports while running follow a new ban whose key could not be written:
+# test_ban_fail makes the first ban's fail. Its export then waits in
+# test_export_delay while the second ban, from another worker, is
+# committed and written. kill -9 follows once the export is on disk,
+# because the stop's own export would write the second ban from Vinyl's
+# list and hide a lost key.
+#
+# /b is cached before either ban and is not looked up until after the
+# restart, so only the reloaded second ban can kill it then. It also keeps
+# the start's placeholder ban, and so every newer one, in the list.
+
+server s1 {
+	rxreq
+	expect req.url == "/b"
+	txresp -body "b-1"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,test_ban_fail=${tmpdir}/banfail,test_export_delay=2000000" \
+	-vcl+backend {
+	import std;
+
+	sub vcl_recv {
+		if (req.url == "/ban-a") {
+			if (std.ban("req.url == /a")) {
+				return (synth(200));
+			}
+			return (synth(500));
+		}
+		if (req.url == "/ban-b") {
+			if (std.ban("req.url == /b")) {
+				return (synth(200));
+			}
+			return (synth(500));
+		}
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+} -start
+
+# The start's own export.
+vinyl v1 -expect HOGAN.hogan.c_ban_export == 1
+
+client c0 {
+	txreq -url "/b"
+	rxresp
+	expect resp.body == "b-1"
+} -run
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+
+shell {touch ${tmpdir}/banfail}
+client c1 {
+	txreq -url "/ban-a"
+	rxresp
+	expect resp.status == 200
+} -start
+vinyl v1 -expect HOGAN.hogan.c_ban_fail == 1
+
+# c1 now waits in the export, with ban_mtx free.
+shell {rm ${tmpdir}/banfail}
+client c2 {
+	txreq -url "/ban-b"
+	rxresp
+	expect resp.status == 200
+} -run
+vinyl v1 -expect HOGAN.hogan.c_ban_export == 1
+client c1 -wait
+
+vinyl v1 -expect HOGAN.hogan.c_ban_export == 2
+vinyl v1 -expect HOGAN.hogan.c_ban_export_skip == 0
+vinyl v1 -expect HOGAN.hogan.c_ban_fail == 1
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+# v1_pid is the manager; its only child is the cache process.
+shell {kill -9 $(pgrep -P ${v1_pid})}
+vinyl v1 -wait-stopped
+
+server s1 {
+	rxreq
+	expect req.url == "/b"
+	txresp -body "b-2"
+} -start
+
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.c_restored == 1
+
+# The first ban comes from the export, the second from its own key.
+vinyl v1 -cliexpect "req.url == /a" "ban.list"
+vinyl v1 -cliexpect "req.url == /b" "ban.list"
+
+client c0 {
+	txreq -url "/b"
+	rxresp
+	expect resp.body == "b-2"
+} -run
+server s1 -wait
+
+# The manager exits with 0x40 once its child has died abnormally.
+vinyl v1 -expectexit 0x40

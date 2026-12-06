@@ -31,7 +31,8 @@
  *
  * A save is durable once the writer's batch is written: kill -9 loses what
  * is still queued (g_queue_items counts it), and with sync=0 power loss can
- * also lose what the kernel has not yet written. Bans are written at once.
+ * also lose what the kernel has not yet written. New bans are written at
+ * once; the ban list Vinyl exports goes through the queue.
  * A batch RocksDB refuses is written again, with a growing pause, until it
  * is taken; meanwhile its objects stay in RAM.
  *
@@ -75,6 +76,12 @@
  *   test_write_fail=<path>
  *			HOGAN_DEBUG builds only: while the file exists, every
  *			batch write fails as if RocksDB had returned an error
+ *   test_ban_fail=<path>
+ *			HOGAN_DEBUG builds only: while the file exists, the
+ *			key of every new ban fails to be written
+ *   test_export_delay=<µs>
+ *			HOGAN_DEBUG builds only: sleep at the start of every
+ *			ban list export, after Vinyl has taken its snapshot
  *   test_meta_delay=<µs>
  *			HOGAN_DEBUG builds only: sleep in a TTL or ban event
  *			that changes the saved metadata, after its first
@@ -194,6 +201,9 @@
 #define HOGAN_EVICT_SCAN	64
 #define HOGAN_EVICT_EMPTY	16
 #define HOGAN_BATCH		256
+/* New bans remembered for finding the bound of an export (struct
+ * hogan_bannew). */
+#define HOGAN_BAN_RING		1024
 
 /* Every record carries the format version. A database written in another
  * format is cleared by the loader, not converted. */
@@ -276,12 +286,18 @@ struct hogan_rec {
 #define HR_SAVE			1
 #define HR_META			2
 #define HR_DELETE		3
+#define HR_BANS			4
 	uint64_t		id;
 	struct hogan_obj	*ho;		/* HR_SAVE */
 	int			copied;		/* HR_SAVE, writer only */
 	uint64_t		qbytes;		/* HR_SAVE, in q_bytes */
 	/* HR_META: in the record, so an update is one allocation. */
 	struct hogan_meta	meta;
+	/* HR_BANS: Vinyl's exported list, and the bound of the ban+ keys it
+	 * replaces: those numbered below it (hogan_banexport()). */
+	uint8_t			*bans;
+	unsigned		banslen;
+	uint64_t		bound;
 	VTAILQ_ENTRY(hogan_rec)	list;
 };
 
@@ -407,6 +423,14 @@ struct hogan_mstripe {
 	uint64_t		gen;
 };
 
+/* A ban reported with BI_NEW: its time and the sequence number of its
+ * ban+ key. hogan_banexport() looks the newest ban of an export up here to
+ * learn which keys the export replaces. */
+struct hogan_bannew {
+	vtim_real		t;
+	uint64_t		seq;
+};
+
 struct hogan_sc {
 	unsigned		magic;
 #define HOGAN_SC_MAGIC		0x686f6761
@@ -466,6 +490,8 @@ struct hogan_sc {
 	unsigned		test_write_delay;	/* µs */
 	unsigned		test_free_delay;	/* µs */
 	unsigned		test_esi_nuke;
+	char			*test_ban_fail;
+	unsigned		test_export_delay;	/* µs */
 	unsigned		test_meta_delay;	/* µs */
 #endif
 
@@ -494,7 +520,16 @@ struct hogan_sc {
 	 * belong to this run, so the loader leaves them alone, including
 	 * when it clears a database written in another format. */
 	uint64_t		load_hi;
+	/* The next ban+ key's sequence number. Taken in hogan_baninfo(),
+	 * which Vinyl calls under ban_mtx, so the order of the keys is the
+	 * order of the bans in Vinyl's list. */
 	uint64_t		ban_seq;
+	/* The newest HOGAN_BAN_RING bans reported with BI_NEW, oldest
+	 * overwritten first; ring_n counts every one ever added. Under
+	 * ring_mtx, a leaf taken under ban_mtx by hogan_baninfo(). */
+	pthread_mutex_t		ring_mtx;
+	struct hogan_bannew	ring[HOGAN_BAN_RING];
+	uint64_t		ring_n;
 	int			closing;
 	pthread_t		loader;
 
@@ -529,6 +564,15 @@ struct hogan_sc {
 	int			q_running;
 	pthread_t		writer;
 	uint64_t		batch_seq;	/* writer thread only */
+	/* Set by the writer once a batch has been given up while stopping;
+	 * others read it under q_mtx after q_running has gone to 0. */
+	int			q_lost;
+	/* The ban list export still in the queue, not yet taken by the
+	 * writer; there is at most one. Under q_mtx. */
+	struct hogan_rec	*q_bans;
+	/* The highest bound of a ban list export put in a batch, 0 for none.
+	 * Writer only until q_running is 0, then under q_mtx. */
+	uint64_t		bans_bound;
 
 	/* The RocksDB gauges get a thread of their own: the writer blocks
 	 * inside rocksdb_write() during a write stall, which is when they
@@ -1541,7 +1585,7 @@ hogan_linger(struct hogan_sc *sc)
 	}
 }
 
-/* Queue a metadata put or a delete. Returns 0 when no writer
+/* Queue a metadata put, a delete or a ban list. Returns 0 when no writer
  * runs any more (after the final close), and the caller must write it
  * itself. With wake NULL the writer is signalled here; otherwise *wake says
  * whether the caller must call hogan_wake() once it holds no lock. */
@@ -1699,6 +1743,52 @@ hogan_batch_save(struct hogan_sc *sc, rocksdb_writebatch_t *wb,
 	return ((int64_t)body_len);
 }
 
+/* Whether a ban list export is to be written. Writer only, or under q_mtx
+ * once the writer has stopped.
+ *
+ * Not after a batch was given up while stopping: that batch may have held
+ * deletes of objects killed by bans this list keeps only in short form, or
+ * records that name bans it no longer has. The list already on disk, with
+ * the keys of the bans added since, holds every ban this one does except
+ * one whose key could not be written.
+ *
+ * Not when an export with a higher bound was taken already. Vinyl takes
+ * the snapshot under ban_mtx and calls us after dropping it, so two exports
+ * can reach the queue in either order; the bound follows the order of the
+ * snapshots, and the newer list must stay. Two exports with the same bound
+ * have the same newest ban and differ only by bans retired at the old end
+ * and bans marked completed, so whichever is written last is safe. */
+static int
+hogan_bans_take(struct hogan_sc *sc, const struct hogan_rec *r)
+{
+
+	CHECK_OBJ_NOTNULL(r, HOGAN_REC_MAGIC);
+	assert(r->kind == HR_BANS);
+	if (sc->q_lost || r->bound < sc->bans_bound)
+		return (0);
+	sc->bans_bound = r->bound;
+	return (1);
+}
+
+/* Replace the saved list: the ban+ keys below the bound go, in the same
+ * batch as the new list. Keys at or above it are of bans added after
+ * Vinyl's snapshot, which the list lacks. */
+static void
+hogan_wb_bans(const struct hogan_sc *sc, rocksdb_writebatch_t *wb,
+    const struct hogan_rec *r)
+{
+	char hi[sizeof hogan_ban_prefix + 16];
+	int l;
+
+	l = snprintf(hi, sizeof hi, "%s%016jx", hogan_ban_prefix,
+	    (uintmax_t)r->bound);
+	assert(l > 0 && (size_t)l < sizeof hi);
+	rocksdb_writebatch_delete_range_cf(wb, sc->cf_default,
+	    hogan_ban_prefix, sizeof hogan_ban_prefix - 1, hi, (size_t)l);
+	rocksdb_writebatch_put_cf(wb, sc->cf_default, hogan_bans_key,
+	    sizeof hogan_bans_key - 1, (const char *)r->bans, r->banslen);
+}
+
 /* Attribute reloads go over mem_max without dropping anything, and when
  * the hot set fits in RAM no fetch allocation comes along to win the
  * overshoot back: a lurker sweep could leave every stub's attributes in
@@ -1849,11 +1939,10 @@ hogan_writer(void *priv)
 	VTAILQ_HEAD(, hogan_rec) batch;
 	rocksdb_writebatch_t *wb;
 	char key[8], *err;
-	unsigned nrec, nsave, nmeta, ndel, nfail;
+	unsigned nrec, nsave, nmeta, ndel, nfail, nbans, nbskip;
 	uint64_t seq, saved_bytes, queued_bytes;
 	size_t wbsize;
 	int64_t len;
-	int lost = 0;
 
 	CAST_OBJ_NOTNULL(sc, priv, HOGAN_SC_MAGIC);
 	(void)pthread_setname_np(pthread_self(), "hogan-write");
@@ -1895,6 +1984,8 @@ hogan_writer(void *priv)
 		    (r = VTAILQ_FIRST(&sc->queue)) != NULL) {
 			VTAILQ_REMOVE(&sc->queue, r, list);
 			VTAILQ_INSERT_TAIL(&batch, r, list);
+			if (r == sc->q_bans)
+				sc->q_bans = NULL;
 			if (r->kind == HR_SAVE) {
 				assert(r->ho->res->save == r);
 				r->ho->res->save = NULL;
@@ -1909,7 +2000,7 @@ hogan_writer(void *priv)
 
 		seq = ++sc->batch_seq;
 		wb = rocksdb_writebatch_create();
-		nsave = nmeta = ndel = nfail = 0;
+		nsave = nmeta = ndel = nfail = nbans = nbskip = 0;
 		saved_bytes = queued_bytes = 0;
 		VTAILQ_FOREACH(r, &batch, list) {
 			CHECK_OBJ_NOTNULL(r, HOGAN_REC_MAGIC);
@@ -1936,6 +2027,13 @@ hogan_writer(void *priv)
 			case HR_DELETE:
 				hogan_wb_delete(sc, wb, r->id);
 				ndel++;
+				break;
+			case HR_BANS:
+				if (hogan_bans_take(sc, r)) {
+					hogan_wb_bans(sc, wb, r);
+					nbans++;
+				} else
+					nbskip++;
 				break;
 			default:
 				WRONG("hogan: queue record kind");
@@ -1978,6 +2076,7 @@ hogan_writer(void *priv)
 		PTOK(pthread_cond_broadcast(&sc->q_done));
 		VTAILQ_FOREACH_SAFE(r, &batch, list, r2) {
 			VTAILQ_REMOVE(&batch, r, list);
+			free(r->bans);
 			FREE_OBJ(r);
 		}
 
@@ -2003,13 +2102,14 @@ hogan_writer(void *priv)
 			fprintf(stderr, "hogan: stopping, %u records not "
 			    "written: %s\n", nrec, err);
 			rocksdb_free(err);
-			HSTAT_ADD(sc, c_persist_fail, nrec);
+			HSTAT_ADD(sc, c_persist_fail, nrec - nbans - nbskip);
+			HSTAT_ADD(sc, c_ban_export_skip, nbans + nbskip);
 			sc->id_mark = sc->id_mark_written;
-			lost = 1;
+			sc->q_lost = 1;
 			continue;
 		}
 		sc->id_mark_written = sc->id_mark;
-		if (!lost)
+		if (!sc->q_lost)
 			__atomic_store_n(&sc->written_seq, seq,
 			    __ATOMIC_RELEASE);
 		if (nsave > 0)
@@ -2023,6 +2123,8 @@ hogan_writer(void *priv)
 		HSTAT_ADD(sc, c_meta_update, nmeta);
 		HSTAT_ADD(sc, c_delete, ndel);
 		HSTAT_ADD(sc, c_persist_fail, nfail);
+		HSTAT_ADD(sc, c_ban_export, nbans);
+		HSTAT_ADD(sc, c_ban_export_skip, nbskip);
 	}
 	return (NULL);
 }
@@ -3635,6 +3737,14 @@ hogan_oc_expire(struct worker *wrk, void *priv, struct objcore *oc,
 
 /*--------------------------------------------------------------------
  * Bans: the full list from banexport, plus each later ban under its own key
+ *
+ * A new ban's key is written at once, under Vinyl's ban_mtx. An export goes
+ * through the writer's queue, so it lands after every delete and metadata
+ * record queued before it: a stop that loses those keeps the older, longer
+ * list. Vinyl takes the export's snapshot under ban_mtx and calls
+ * hogan_banexport() after dropping it, so a ban committed in between has a
+ * key and is missing from the snapshot. The export therefore deletes only
+ * the keys of bans reported up to its own newest ban.
  */
 
 static int v_matchproto_(storage_baninfo_f)
@@ -3643,6 +3753,7 @@ hogan_baninfo(const struct stevedore *stv, enum baninfo event,
 {
 	struct hogan_sc *sc;
 	char key[sizeof hogan_ban_prefix + 16], *err = NULL;
+	struct hogan_bannew *bn;
 	uint64_t seq;
 	int l;
 
@@ -3650,6 +3761,20 @@ hogan_baninfo(const struct stevedore *stv, enum baninfo event,
 	if (event != BI_NEW || sc->db == NULL)
 		return (0);
 	seq = __atomic_fetch_add(&sc->ban_seq, 1, __ATOMIC_RELAXED);
+	/* Even if the put fails: Vinyl then exports a list whose newest ban
+	 * is this one, and the export needs its number. */
+	PTOK(pthread_mutex_lock(&sc->ring_mtx));
+	bn = &sc->ring[sc->ring_n % HOGAN_BAN_RING];
+	bn->t = ban_time(ban);
+	bn->seq = seq;
+	sc->ring_n++;
+	PTOK(pthread_mutex_unlock(&sc->ring_mtx));
+#ifdef HOGAN_DEBUG
+	if (sc->test_ban_fail != NULL && access(sc->test_ban_fail, F_OK) == 0) {
+		HSTAT_ADD(sc, c_ban_fail, 1);
+		return (1);
+	}
+#endif
 	l = snprintf(key, sizeof key, "%s%016jx", hogan_ban_prefix,
 	    (uintmax_t)seq);
 	assert(l > 0 && (size_t)l < sizeof key);
@@ -3657,9 +3782,50 @@ hogan_baninfo(const struct stevedore *stv, enum baninfo event,
 	    (const char *)ban, len, &err);
 	if (err != NULL) {
 		rocksdb_free(err);
+		HSTAT_ADD(sc, c_ban_fail, 1);
 		return (1);
 	}
 	return (0);
+}
+
+/* The bound of the ban+ keys an export replaces, or 0 if it cannot be
+ * known. BAN_Commit() reports a ban with BI_NEW in the same ban_mtx section
+ * that puts it at the head of Vinyl's list. Bans reloaded at startup are
+ * put in place before BAN_Compile(), which reports whichever ban is then at
+ * the head before its own export, and bans are only ever removed from the
+ * old end. So the newest ban of a snapshot is the last one reported before
+ * it, and every key numbered above it was written after the snapshot. */
+static uint64_t
+hogan_bans_bound(struct hogan_sc *sc, const uint8_t *bans, unsigned len)
+{
+	const uint8_t *p, *head = NULL;
+	struct hogan_bannew *bn;
+	uint64_t i, lo, bound = 0;
+	vtim_real t;
+
+	/* Oldest first, so the newest is the last. */
+	for (p = bans; p < bans + len; p += ban_len(p)) {
+		assert(p + BANS_HEAD_LEN <= bans + len);
+		assert(ban_len(p) >= BANS_HEAD_LEN);
+		head = p;
+	}
+	if (head == NULL)
+		return (0);
+	t = ban_time(head);
+	PTOK(pthread_mutex_lock(&sc->ring_mtx));
+	lo = sc->ring_n > HOGAN_BAN_RING ? sc->ring_n - HOGAN_BAN_RING : 0;
+	/* The oldest match: two reports with the same time would be one ban
+	 * reported twice, or two bans Vinyl itself cannot tell apart, and
+	 * the lower bound only leaves a key that the reload skips. */
+	for (i = lo; i < sc->ring_n; i++) {
+		bn = &sc->ring[i % HOGAN_BAN_RING];
+		if (bn->t == t) {
+			bound = bn->seq + 1;
+			break;
+		}
+	}
+	PTOK(pthread_mutex_unlock(&sc->ring_mtx));
+	return (bound);
 }
 
 static void v_matchproto_(storage_banexport_f)
@@ -3667,25 +3833,95 @@ hogan_banexport(const struct stevedore *stv, const uint8_t *bans,
     unsigned len)
 {
 	struct hogan_sc *sc;
+	struct hogan_rec *r, *old;
 	rocksdb_writebatch_t *wb;
-	char lo[sizeof hogan_ban_prefix], hi[sizeof hogan_ban_prefix];
+	uint64_t bound;
 	char *err = NULL;
+	int take, queued, wake;
 
 	CAST_OBJ_NOTNULL(sc, stv->priv, HOGAN_SC_MAGIC);
 	if (sc->db == NULL)
 		return;
-	memcpy(lo, hogan_ban_prefix, sizeof lo - 1);
-	memcpy(hi, hogan_ban_prefix, sizeof hi - 1);
-	hi[sizeof hi - 2]++;
-	wb = rocksdb_writebatch_create();
-	rocksdb_writebatch_delete_range_cf(wb, sc->cf_default, lo,
-	    sizeof lo - 1, hi, sizeof hi - 1);
-	rocksdb_writebatch_put_cf(wb, sc->cf_default, hogan_bans_key,
-	    sizeof hogan_bans_key - 1, (const char *)bans, len);
-	rocksdb_write(sc->db, sc->wopt, wb, &err);
-	rocksdb_writebatch_destroy(wb);
+#ifdef HOGAN_DEBUG
+	if (sc->test_export_delay > 0)
+		(void)usleep(sc->test_export_delay);
+#endif
+	bound = hogan_bans_bound(sc, bans, len);
+	if (bound == 0) {
+		/* Its newest ban has left the ring: more than HOGAN_BAN_RING
+		 * bans were reported since the snapshot, and the next export
+		 * carries them all. Until then the list on disk stays, and
+		 * every ban reported since has its key. */
+		fprintf(stderr, "hogan: ban list export not written: its "
+		    "newest ban is unknown\n");
+		HSTAT_ADD(sc, c_ban_export_skip, 1);
+		return;
+	}
+	ALLOC_OBJ(r, HOGAN_REC_MAGIC);
+	if (r != NULL)
+		r->bans = malloc(len > 0 ? len : 1);
+	if (r == NULL || r->bans == NULL) {
+		if (r != NULL)
+			FREE_OBJ(r);
+		HSTAT_ADD(sc, c_ban_export_skip, 1);
+		return;
+	}
+	r->kind = HR_BANS;
+	memcpy(r->bans, bans, len);
+	r->banslen = len;
+	r->bound = bound;
+
+	/* While batch writes fail, every new ban's key fails too, and each
+	 * one brings a whole list here. Only the newest waits in the queue:
+	 * it holds every ban the older one does, bar those retired since, and
+	 * goes in behind everything the older one would have. */
+	old = NULL;
+	wake = 0;
+	PTOK(pthread_mutex_lock(&sc->q_mtx));
+	queued = sc->q_running;
+	if (queued) {
+		if (sc->q_bans != NULL && sc->q_bans->bound > r->bound) {
+			old = r;
+		} else {
+			old = sc->q_bans;
+			if (old != NULL) {
+				VTAILQ_REMOVE(&sc->queue, old, list);
+				sc->q_len--;
+				sc->q_items--;
+			}
+			sc->q_bans = r;
+			wake = hogan_enqueue_locked(sc, r);
+		}
+	}
+	PTOK(pthread_mutex_unlock(&sc->q_mtx));
+	hogan_wake(sc, wake);
+	if (old != NULL) {
+		HSTAT_ADD(sc, c_ban_export_skip, 1);
+		free(old->bans);
+		FREE_OBJ(old);
+	}
+	if (queued)
+		return;
+
+	/* After the final close, which comes after BAN_Shutdown()'s export:
+	 * nothing reaches this today, but the same rules apply. */
+	PTOK(pthread_mutex_lock(&sc->q_mtx));
+	take = hogan_bans_take(sc, r);
+	PTOK(pthread_mutex_unlock(&sc->q_mtx));
+	if (take) {
+		wb = rocksdb_writebatch_create();
+		hogan_wb_bans(sc, wb, r);
+		rocksdb_write(sc->db, sc->wopt, wb, &err);
+		rocksdb_writebatch_destroy(wb);
+	}
+	if (!take || err != NULL)
+		HSTAT_ADD(sc, c_ban_export_skip, 1);
+	else
+		HSTAT_ADD(sc, c_ban_export, 1);
 	if (err != NULL)
 		rocksdb_free(err);
+	free(r->bans);
+	FREE_OBJ(r);
 }
 
 static void
@@ -5065,6 +5301,22 @@ hogan_init(struct stevedore *parent, int ac, char * const *av)
 				AN(sc->test_write_fail);
 				e = NULL;
 			}
+		} else if (!strncmp(arg, "test_ban_fail=", 14)) {
+			if (arg[14] != '/')
+				e = "test_ban_fail must be an absolute path";
+			else {
+				sc->test_ban_fail = strdup(arg + 14);
+				AN(sc->test_ban_fail);
+				e = NULL;
+			}
+		} else if (!strncmp(arg, "test_export_delay=", 18)) {
+			errno = 0;
+			lu = strtoul(arg + 18, &p, 10);
+			if (errno != 0 || !hogan_isdigit(arg[18]) ||
+			    *p != '\0' || lu > 10000000)
+				e = "test_export_delay must be 0 to 10000000 (µs)";
+			else
+				sc->test_export_delay = (unsigned)lu;
 		} else if (!strncmp(arg, "test_meta_delay=", 16)) {
 			errno = 0;
 			lu = strtoul(arg + 16, &p, 10);
@@ -5216,6 +5468,7 @@ hogan_open(struct stevedore *st)
 	}
 	VTAILQ_INIT(&sc->res_list);
 	PTOK(pthread_mutex_init(&sc->q_mtx, NULL));
+	PTOK(pthread_mutex_init(&sc->ring_mtx, NULL));
 	/* The linger and gauge deadlines are monotonic: a wall-clock step
 	 * must not stall the writer or the gauges. */
 	PTOK(pthread_condattr_init(&ca));
