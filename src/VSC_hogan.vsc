@@ -200,6 +200,9 @@
 	:level:	info
 	:oneliner:	TTL or ban events that left the saved metadata unchanged
 
+	Also counts events that found, once they had their record allocated,
+	that another event had already queued the same state.
+
 .. vinyl_vsc:: c_cancel
 	:type:	counter
 	:level:	info

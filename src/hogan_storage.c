@@ -75,6 +75,10 @@
  *   test_write_fail=<path>
  *			HOGAN_DEBUG builds only: while the file exists, every
  *			batch write fails as if RocksDB had returned an error
+ *   test_meta_delay=<µs>
+ *			HOGAN_DEBUG builds only: sleep in a TTL or ban event
+ *			that changes the saved metadata, after its first
+ *			check and before it checks again and queues
  *   test_nofile=<n>	HOGAN_DEBUG builds only: set the open file limit to
  *			n instead of raising it
  *   objects=<n>		target for the number of objects hogan serves,
@@ -244,6 +248,24 @@ static const char hogan_idmark_key[] = "id_mark";
 struct hogan_obj;
 struct hogan_res;
 
+/* Records are in host byte order, like the objcore fields they copy, and
+ * RocksDB gives values no alignment, so each header is copied out before
+ * it is read. */
+
+/* CF meta: what a TTL or ban change rewrites. Built from the objcore and
+ * the ban time alone, so a rewrite never needs struct object. */
+struct hogan_meta {
+	uint32_t		magic;
+	uint16_t		version;
+	uint16_t		pad0;
+	double			t_origin;
+	float			ttl;
+	float			grace;
+	float			keep;
+	uint32_t		pad1;
+	double			ban_t;
+};
+
 /* One entry in the writer's queue. Every kind is allocated when it is
  * queued and freed once it has left the queue: by the writer after its
  * batch, or by hogan_q_detach() when a queued save is cancelled. */
@@ -258,8 +280,8 @@ struct hogan_rec {
 	struct hogan_obj	*ho;		/* HR_SAVE */
 	int			copied;		/* HR_SAVE, writer only */
 	uint64_t		qbytes;		/* HR_SAVE, in q_bytes */
-	void			*meta;		/* HR_META */
-	size_t			metalen;
+	/* HR_META: in the record, so an update is one allocation. */
+	struct hogan_meta	meta;
 	VTAILQ_ENTRY(hogan_rec)	list;
 };
 
@@ -371,6 +393,20 @@ struct hogan_res {
 _Static_assert(sizeof(struct hogan_obj) == 56, "hogan_obj grew");
 _Static_assert(sizeof(struct hogan_res) == 48, "hogan_res grew");
 
+/* Serialises building and queueing the metadata of one object, so a TTL or
+ * ban change cannot be overtaken by an older record. The event callback
+ * takes it with oh->mtx held (BAN_CheckObject in HSH_Lookup), so nothing
+ * that can block on oh->mtx, on disk or on queue room may be done under
+ * it. q_mtx nests inside, held briefly; ban_mtx only on the fallback in
+ * hogan_meta_lock().
+ *
+ * gen counts the records built under the stripe, for hogan_meta_lock().
+ * Written under mtx, and also read without it. */
+struct hogan_mstripe {
+	pthread_mutex_t		mtx;
+	uint64_t		gen;
+};
+
 struct hogan_sc {
 	unsigned		magic;
 #define HOGAN_SC_MAGIC		0x686f6761
@@ -430,6 +466,7 @@ struct hogan_sc {
 	unsigned		test_write_delay;	/* µs */
 	unsigned		test_free_delay;	/* µs */
 	unsigned		test_esi_nuke;
+	unsigned		test_meta_delay;	/* µs */
 #endif
 
 	const struct stevedore	*stv;
@@ -446,13 +483,7 @@ struct hogan_sc {
 	 * read and hogan_alloc_ram(). An attribute reload takes it under
 	 * oh->mtx, so whoever holds it must never wait for an oh->mtx. */
 	pthread_mutex_t		stripes[HOGAN_STRIPES];
-	/* Serialise building and queueing the metadata of one object, so a
-	 * TTL or ban change cannot be overtaken by an older record. The event
-	 * callback takes it with oh->mtx held (BAN_CheckObject in
-	 * HSH_Lookup), so nothing that can block on oh->mtx, on disk or on
-	 * queue room may be done under it. Only ban_mtx and q_mtx nest
-	 * inside, both held briefly. */
-	pthread_mutex_t		meta_stripes[HOGAN_STRIPES];
+	struct hogan_mstripe	meta_stripes[HOGAN_STRIPES];
 
 	uint64_t		next_id;
 	/* Writer thread only: the mark as queued in a batch, and as last
@@ -584,24 +615,6 @@ enum { HOGAN_AA_COUNT = 0
 };
 _Static_assert(HOGAN_FA_BYTES == 8 + 8 + 1 + 32 + 8 && HOGAN_VA_COUNT == 2 &&
     HOGAN_AA_COUNT == 1, "Vinyl's object attributes changed");
-
-/* Records are in host byte order, like the objcore fields they copy, and
- * RocksDB gives values no alignment, so each header is copied out before
- * it is read. */
-
-/* CF meta: what a TTL or ban change rewrites. Built from the objcore and
- * hogan_ban_t() alone, so a rewrite never needs struct object. */
-struct hogan_meta {
-	uint32_t		magic;
-	uint16_t		version;
-	uint16_t		pad0;
-	double			t_origin;
-	float			ttl;
-	float			grace;
-	float			keep;
-	uint32_t		pad1;
-	double			ban_t;
-};
 
 /* CF fixed: written once, in the save's batch, and never rewritten. A
  * column family of its own, not a second key in meta, so that compactions
@@ -1141,6 +1154,57 @@ hogan_ban_t(const struct objcore *oc)
 	return (t);
 }
 
+#define HOGAN_META_TRIES	4
+
+/* Take the object's meta stripe and read its ban time, without waiting for
+ * ban_mtx while holding the stripe: ban_mtx is one lock for the whole cache,
+ * and while hogan_baninfo() writes to RocksDB under it, every thread that
+ * wanted this stripe would queue behind it too.
+ *
+ * The ban time is read first, with the stripe's gen in the same ban_mtx
+ * section. Those sections are ordered, and an object's ban only ever moves
+ * towards the head of Vinyl's list, so a thread that saw a newer ban for
+ * the object read gen after this one did. If that thread has built its
+ * record under the stripe since, gen has moved and the read is taken
+ * again. So when gen has not moved, no record built since names a newer
+ * ban, and one built from this read cannot overtake one. Records for other
+ * objects on the stripe move gen too, so after a few tries the time is read
+ * under the stripe instead. Returns with the stripe held. */
+static void
+hogan_meta_lock(struct hogan_mstripe *ms, const struct objcore *oc,
+    vtim_real *ban_t)
+{
+	vtim_real t;
+	uint64_t g;
+	int i;
+
+	for (i = 0; i < HOGAN_META_TRIES; i++) {
+		t = 0.0;
+		Lck_Lock(&ban_mtx);
+		g = __atomic_load_n(&ms->gen, __ATOMIC_RELAXED);
+		if (oc->ban != NULL)
+			t = BAN_Time(oc->ban);
+		Lck_Unlock(&ban_mtx);
+		PTOK(pthread_mutex_lock(&ms->mtx));
+		if (ms->gen == g) {
+			*ban_t = t;
+			return;
+		}
+		PTOK(pthread_mutex_unlock(&ms->mtx));
+	}
+	PTOK(pthread_mutex_lock(&ms->mtx));
+	*ban_t = hogan_ban_t(oc);
+}
+
+/* Under the stripe, once a record built from what hogan_meta_lock() read
+ * is in place. */
+static inline void
+hogan_meta_built(struct hogan_mstripe *ms)
+{
+
+	__atomic_store_n(&ms->gen, ms->gen + 1, __ATOMIC_RELAXED);
+}
+
 /* The MurmurHash3 finaliser: a bijection, so chaining it over the inputs
  * spreads a change in any bit over the whole result. */
 static inline uint64_t
@@ -1417,7 +1481,13 @@ hogan_disk_full(struct hogan_sc *sc, uint64_t bytes)
  * record can be confused with an older object's.
  */
 
-static void
+/* Returns whether the writer must be woken. The caller signals q_work once
+ * it has let go of q_mtx and of any meta stripe, so that the woken writer
+ * does not block on q_mtx at once, and a producer that loses the CPU inside
+ * the futex call holds no lock. The record was queued under q_mtx, and the
+ * writer looks at the queue under q_mtx before every wait, so a late signal
+ * cannot be lost; at worst it wakes the writer for nothing. */
+static int
 hogan_enqueue_locked(struct hogan_sc *sc, struct hogan_rec *r)
 {
 
@@ -1429,8 +1499,7 @@ hogan_enqueue_locked(struct hogan_sc *sc, struct hogan_rec *r)
 	sc->stats->g_queue_items = sc->q_items;
 	/* The writer only waits in those two places; a signal while it is
 	 * copying or writing would be a futex call per record for nothing. */
-	if (sc->w_idle || (sc->w_linger && sc->q_len >= HOGAN_BATCH))
-		PTOK(pthread_cond_signal(&sc->q_work));
+	return (sc->w_idle || (sc->w_linger && sc->q_len >= HOGAN_BATCH));
 }
 
 /* Writer, with q_mtx held and records queued: let a short batch fill for
@@ -1472,19 +1541,33 @@ hogan_linger(struct hogan_sc *sc)
 	}
 }
 
-/* Queue a metadata put or a delete. Returns 0 when no writer runs any
- * more (after the final close), and the caller must write it itself. */
+/* Queue a metadata put or a delete. Returns 0 when no writer
+ * runs any more (after the final close), and the caller must write it
+ * itself. With wake NULL the writer is signalled here; otherwise *wake says
+ * whether the caller must call hogan_wake() once it holds no lock. */
 static int
-hogan_enqueue(struct hogan_sc *sc, struct hogan_rec *r)
+hogan_enqueue(struct hogan_sc *sc, struct hogan_rec *r, int *wake)
 {
-	int ok;
+	int ok, w = 0;
 
 	PTOK(pthread_mutex_lock(&sc->q_mtx));
 	ok = sc->q_running;
 	if (ok)
-		hogan_enqueue_locked(sc, r);
+		w = hogan_enqueue_locked(sc, r);
 	PTOK(pthread_mutex_unlock(&sc->q_mtx));
+	if (wake != NULL)
+		*wake = w;
+	else if (w)
+		PTOK(pthread_cond_signal(&sc->q_work));
 	return (ok);
+}
+
+static inline void
+hogan_wake(struct hogan_sc *sc, int wake)
+{
+
+	if (wake)
+		PTOK(pthread_cond_signal(&sc->q_work));
 }
 
 /* Copy one object into the batch. Its qstate is HQ_COPYING, so objfree and
@@ -1506,7 +1589,7 @@ hogan_batch_save(struct hogan_sc *sc, rocksdb_writebatch_t *wb,
 	size_t keylen, flens[2];
 	uint64_t body_len = 0;
 	unsigned n = 0, nv, i;
-	pthread_mutex_t *mstripe;
+	struct hogan_mstripe *ms;
 	vtim_real ban_t;
 	char key[8];
 
@@ -1582,12 +1665,12 @@ hogan_batch_save(struct hogan_sc *sc, rocksdb_writebatch_t *wb,
 	/* The record reflects the objcore as it is now. An event that came
 	 * while the save was queued found SAVED_VALID clear and left it to
 	 * us; one that comes after this sees what we wrote. */
-	mstripe = &sc->meta_stripes[ho->id % HOGAN_STRIPES];
-	PTOK(pthread_mutex_lock(mstripe));
-	ban_t = hogan_ban_t(oc);
+	ms = &sc->meta_stripes[ho->id % HOGAN_STRIPES];
+	hogan_meta_lock(ms, oc, &ban_t);
 	hogan_meta_build(&meta, oc, ban_t);
 	hogan_saved_set(ho, oc, ban_t);
-	PTOK(pthread_mutex_unlock(mstripe));
+	hogan_meta_built(ms);
+	PTOK(pthread_mutex_unlock(&ms->mtx));
 
 	/* In the same batch as the save, so no record on disk is ever at or
 	 * above the mark on disk. */
@@ -1678,7 +1761,7 @@ hogan_batch_write(struct hogan_sc *sc, rocksdb_writebatch_t *wb)
 	struct timespec dl;
 	unsigned fails = 0, ms = 1;
 	char *err;
-	int r;
+	int r, stop;
 
 #ifdef HOGAN_DEBUG
 	if (sc->test_write_delay > 0)
@@ -1700,15 +1783,17 @@ hogan_batch_write(struct hogan_sc *sc, rocksdb_writebatch_t *wb)
 			break;
 		HSTAT_ADD(sc, c_write_fail, 1);
 		PTOK(pthread_mutex_lock(&sc->q_mtx));
-		if (sc->q_stop) {
-			PTOK(pthread_mutex_unlock(&sc->q_mtx));
-			return (err);
+		stop = sc->q_stop;
+		if (!stop && fails == 0) {
+			sc->q_failing = 1;
+			sc->stats->g_write_failing = 1;
 		}
+		PTOK(pthread_mutex_unlock(&sc->q_mtx));
+		if (stop)
+			return (err);
 		if (fails++ == 0) {
 			fprintf(stderr, "hogan: batch write failed, trying "
 			    "again: %s\n", err);
-			sc->q_failing = 1;
-			sc->stats->g_write_failing = 1;
 			/* Saves waiting for room stop waiting (hogan_bocdone()). */
 			PTOK(pthread_cond_broadcast(&sc->q_done));
 		}
@@ -1720,6 +1805,7 @@ hogan_batch_write(struct hogan_sc *sc, rocksdb_writebatch_t *wb)
 			dl.tv_sec++;
 			dl.tv_nsec -= 1000000000;
 		}
+		PTOK(pthread_mutex_lock(&sc->q_mtx));
 		sc->w_backoff = 1;
 		for (;;) {
 			if (sc->q_reclaim) {
@@ -1843,7 +1929,8 @@ hogan_writer(void *priv)
 			case HR_META:
 				hogan_key(r->id, key);
 				rocksdb_writebatch_put_cf(wb, sc->cf_meta, key,
-				    sizeof key, r->meta, r->metalen);
+				    sizeof key, (const char *)&r->meta,
+				    sizeof r->meta);
 				nmeta++;
 				break;
 			case HR_DELETE:
@@ -1872,25 +1959,27 @@ hogan_writer(void *priv)
 
 		/* Release the objects. objfree may free an object as soon as
 		 * its qstate leaves HQ_COPYING and q_mtx is dropped, so this
-		 * is the writer's last look at them. */
+		 * is the writer's last look at them. The records themselves
+		 * are freed after unlocking: free() can enter the kernel, and
+		 * a writer that lost the CPU there held up every producer. */
 		PTOK(pthread_mutex_lock(&sc->q_mtx));
-		VTAILQ_FOREACH_SAFE(r, &batch, list, r2) {
-			VTAILQ_REMOVE(&batch, r, list);
-			if (r->kind == HR_SAVE) {
-				assert(r->ho->qstate == HQ_COPYING);
-				r->ho->qstate = r->copied ?
-				    HQ_SAVED : HQ_NONE;
-				if (!r->copied)
-					hogan_charge_locked(sc, r->ho, 0);
-			}
-			free(r->meta);
-			FREE_OBJ(r);
+		VTAILQ_FOREACH(r, &batch, list) {
+			if (r->kind != HR_SAVE)
+				continue;
+			assert(r->ho->qstate == HQ_COPYING);
+			r->ho->qstate = r->copied ? HQ_SAVED : HQ_NONE;
+			if (!r->copied)
+				hogan_charge_locked(sc, r->ho, 0);
 		}
 		assert(sc->q_bytes >= queued_bytes);
 		sc->q_bytes -= queued_bytes;
 		sc->stats->g_queue_bytes = sc->q_bytes;
-		PTOK(pthread_cond_broadcast(&sc->q_done));
 		PTOK(pthread_mutex_unlock(&sc->q_mtx));
+		PTOK(pthread_cond_broadcast(&sc->q_done));
+		VTAILQ_FOREACH_SAFE(r, &batch, list, r2) {
+			VTAILQ_REMOVE(&batch, r, list);
+			FREE_OBJ(r);
+		}
 
 		err = hogan_batch_write(sc, wb);
 		/* The WAL grows by about this much at once, and the flush
@@ -3042,7 +3131,7 @@ hogan_bocdone(struct worker *wrk, struct objcore *oc, struct boc *boc)
 	struct object *o = NULL;
 	struct storage *st;
 	uint64_t len = 0, bytes, avg;
-	int waited = 0, unsaved = 0, refused, keep = 0;
+	int waited = 0, unsaved = 0, refused, keep = 0, wake;
 
 	SML_methods.objbocdone(wrk, oc, boc);
 
@@ -3196,8 +3285,9 @@ hogan_bocdone(struct worker *wrk, struct objcore *oc, struct boc *boc)
 	/* Counted at the queue, not at the write: the bytes are known now,
 	 * and queue= bounds how far ahead of the disk this runs. */
 	hogan_charge_locked(sc, ho, bytes);
-	hogan_enqueue_locked(sc, r);
+	wake = hogan_enqueue_locked(sc, r);
 	PTOK(pthread_mutex_unlock(&sc->q_mtx));
+	hogan_wake(sc, wake);
 	return;
 
   nosave:
@@ -3291,7 +3381,7 @@ hogan_objfree(struct worker *wrk, struct objcore *oc)
 		AN(r);
 		r->kind = HR_DELETE;
 		r->id = ho->id;
-		if (!hogan_enqueue(sc, r)) {
+		if (!hogan_enqueue(sc, r, NULL)) {
 			FREE_OBJ(r);
 			hogan_db_delete(sc, ho->id);
 		}
@@ -3429,10 +3519,10 @@ hogan_oc_event(struct worker *wrk, void *priv, struct objcore *oc,
 	struct hogan_sc *sc;
 	struct hogan_obj *ho;
 	struct hogan_rec *r;
-	struct hogan_meta *meta;
-	pthread_mutex_t *mstripe;
+	struct hogan_mstripe *ms;
 	char key[8], *err = NULL;
 	vtim_real ban_t;
+	int valid, wake;
 
 	(void)wrk;
 	CAST_OBJ_NOTNULL(sc, priv, HOGAN_SC_MAGIC);
@@ -3450,47 +3540,64 @@ hogan_oc_event(struct worker *wrk, void *priv, struct objcore *oc,
 		if (hogan_flags(ho) & HO_F_UNSAVED)
 			hogan_recut(sc, oc);
 	}
-	mstripe = &sc->meta_stripes[ho->id % HOGAN_STRIPES];
-	PTOK(pthread_mutex_lock(mstripe));
+	ms = &sc->meta_stripes[ho->id % HOGAN_STRIPES];
 	/* Not saved, or saved but not yet copied: the writer reads the
-	 * objcore when it copies, so there is nothing to add. */
+	 * objcore when it copies, so there is nothing to add. SAVED_VALID is
+	 * never cleared, so only a clear flag needs the stripe to be sure. */
 	if (!(hogan_flags(ho) & HO_F_SAVED_VALID)) {
-		PTOK(pthread_mutex_unlock(mstripe));
-		return;
+		PTOK(pthread_mutex_lock(&ms->mtx));
+		valid = (hogan_flags(ho) & HO_F_SAVED_VALID) != 0;
+		PTOK(pthread_mutex_unlock(&ms->mtx));
+		if (!valid)
+			return;
 	}
-	ban_t = hogan_ban_t(oc);
+	hogan_meta_lock(ms, oc, &ban_t);
 	if (hogan_saved_same(ho, oc, ban_t)) {
-		PTOK(pthread_mutex_unlock(mstripe));
+		PTOK(pthread_mutex_unlock(&ms->mtx));
 		HSTAT_ADD(sc, c_meta_skip, 1);
 		return;
 	}
-	meta = malloc(sizeof *meta);
-	if (meta == NULL) {
-		PTOK(pthread_mutex_unlock(mstripe));
+	/* Allocated with the stripe let go, since malloc() can enter the
+	 * kernel and this can run under oh->mtx. The frequent events that
+	 * change nothing have returned above without allocating. */
+	PTOK(pthread_mutex_unlock(&ms->mtx));
+	ALLOC_OBJ(r, HOGAN_REC_MAGIC);
+	if (r == NULL) {
 		HSTAT_ADD(sc, c_persist_fail, 1);
 		return;
 	}
-	hogan_meta_build(meta, oc, ban_t);
-	hogan_saved_set(ho, oc, ban_t);
-	/* Queued under the stripe, so two events for one object keep their
-	 * order. This can run under oh->mtx; the queue lock is a leaf. */
-	ALLOC_OBJ(r, HOGAN_REC_MAGIC);
-	AN(r);
+#ifdef HOGAN_DEBUG
+	if (sc->test_meta_delay > 0)
+		(void)usleep(sc->test_meta_delay);
+#endif
+	/* Read again: the object may have moved on meanwhile, and another
+	 * event may have queued this very state. */
+	hogan_meta_lock(ms, oc, &ban_t);
+	if (hogan_saved_same(ho, oc, ban_t)) {
+		PTOK(pthread_mutex_unlock(&ms->mtx));
+		FREE_OBJ(r);
+		HSTAT_ADD(sc, c_meta_skip, 1);
+		return;
+	}
 	r->kind = HR_META;
 	r->id = ho->id;
-	r->meta = meta;
-	r->metalen = sizeof *meta;
-	if (hogan_enqueue(sc, r)) {
-		PTOK(pthread_mutex_unlock(mstripe));
+	hogan_meta_build(&r->meta, oc, ban_t);
+	hogan_saved_set(ho, oc, ban_t);
+	hogan_meta_built(ms);
+	/* Queued under the stripe, so two events for one object keep their
+	 * order. This can run under oh->mtx; the queue lock is a leaf, and
+	 * the writer is woken only once the stripe is let go. */
+	if (hogan_enqueue(sc, r, &wake)) {
+		PTOK(pthread_mutex_unlock(&ms->mtx));
+		hogan_wake(sc, wake);
 		return;
 	}
 	/* After the final close: write it here. */
-	FREE_OBJ(r);
 	hogan_key(ho->id, key);
 	rocksdb_put_cf(sc->db, sc->wopt, sc->cf_meta, key, sizeof key,
-	    (const char *)meta, sizeof *meta, &err);
-	PTOK(pthread_mutex_unlock(mstripe));
-	free(meta);
+	    (const char *)&r->meta, sizeof r->meta, &err);
+	PTOK(pthread_mutex_unlock(&ms->mtx));
+	FREE_OBJ(r);
 	if (err != NULL) {
 		HSTAT_ADD(sc, c_persist_fail, 1);
 		rocksdb_free(err);
@@ -4958,6 +5065,14 @@ hogan_init(struct stevedore *parent, int ac, char * const *av)
 				AN(sc->test_write_fail);
 				e = NULL;
 			}
+		} else if (!strncmp(arg, "test_meta_delay=", 16)) {
+			errno = 0;
+			lu = strtoul(arg + 16, &p, 10);
+			if (errno != 0 || !hogan_isdigit(arg[16]) ||
+			    *p != '\0' || lu > 10000000)
+				e = "test_meta_delay must be 0 to 10000000 (µs)";
+			else
+				sc->test_meta_delay = (unsigned)lu;
 		} else if (!strncmp(arg, "test_nofile=", 12)) {
 			errno = 0;
 			u = strtoumax(arg + 12, &p, 10);
@@ -5097,7 +5212,7 @@ hogan_open(struct stevedore *st)
 	PTOK(pthread_mutex_init(&sc->res_mtx, NULL));
 	for (i = 0; i < HOGAN_STRIPES; i++) {
 		PTOK(pthread_mutex_init(&sc->stripes[i], NULL));
-		PTOK(pthread_mutex_init(&sc->meta_stripes[i], NULL));
+		PTOK(pthread_mutex_init(&sc->meta_stripes[i].mtx, NULL));
 	}
 	VTAILQ_INIT(&sc->res_list);
 	PTOK(pthread_mutex_init(&sc->q_mtx, NULL));

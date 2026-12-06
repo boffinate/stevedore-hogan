@@ -26,6 +26,7 @@ vinyld -E /path/to/libhogan.so -s hogan=hogan,/var/lib/hogan,2G[,key=value...]
 | `linger=<µs>` | 1000 | How long the writer lets a short batch fill, from the arrival of its first record. 0 turns it off. |
 | `test_read_fail=<n>` | off | Test builds (`HOGAN_DEBUG=1`) only: the *n*th RocksDB read of a reload, counted from 1, fails as if RocksDB had returned an error. |
 | `test_write_fail=<path>` | off | Test builds only: while the file exists, every batch write fails as if RocksDB had returned an error. |
+| `test_meta_delay=<µs>` | off | Test builds only: sleep this long in a TTL or ban event that changes the saved metadata, between its first check and the second one it makes before queueing. |
 | `test_nofile=<n>` | off | Test builds only: set the open file limit to *n* (at least 64) instead of raising it. |
 | `test_write_delay=<µs>` | off | Test builds only: sleep this long before every batch write, so the queue fills. |
 | `test_free_delay=<µs>` | off | Test builds only: sleep this long in every free of an object. Frees mostly run on Vinyl's expiry thread, so this holds it back. |
