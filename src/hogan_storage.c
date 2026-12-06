@@ -86,6 +86,11 @@
  *			HOGAN_DEBUG builds only: sleep in a TTL or ban event
  *			that changes the saved metadata, after its first
  *			check and before it checks again and queues
+ *   test_save_gate=<path>
+ *			HOGAN_DEBUG builds only: while the file exists, the
+ *			writer's copy of a new object waits after reading its
+ *			ban and before taking its meta stripe; <path>.held is
+ *			created when one starts waiting
  *   test_nofile=<n>	HOGAN_DEBUG builds only: set the open file limit to
  *			n instead of raising it
  *   objects=<n>		target for the number of objects hogan serves,
@@ -99,9 +104,10 @@
  *			blob garbage collection age cutoff (default 0.25;
  *			with disk=, 4 x memtable over the live target, at
  *			most 0.1)
- *   test_write_delay=<µs>
- *			HOGAN_DEBUG builds only: sleep before every batch
- *			write
+ *   test_write_gate=<path>
+ *			HOGAN_DEBUG builds only: while the file exists, every
+ *			batch write waits before it is made; <path>.held is
+ *			created when one starts waiting
  *   test_free_delay=<µs>
  *			HOGAN_DEBUG builds only: sleep in every free, which
  *			mostly runs on the expiry thread
@@ -487,12 +493,13 @@ struct hogan_sc {
 	uint64_t		test_reads;	/* atomic */
 	char			*test_write_fail;
 	unsigned		test_nofile;
-	unsigned		test_write_delay;	/* µs */
+	char			*test_write_gate;
 	unsigned		test_free_delay;	/* µs */
 	unsigned		test_esi_nuke;
 	char			*test_ban_fail;
 	unsigned		test_export_delay;	/* µs */
 	unsigned		test_meta_delay;	/* µs */
+	char			*test_save_gate;
 #endif
 
 	const struct stevedore	*stv;
@@ -1198,6 +1205,27 @@ hogan_ban_t(const struct objcore *oc)
 	return (t);
 }
 
+#ifdef HOGAN_DEBUG
+/* Wait while the file at path exists, after creating path.held so that a
+ * test knows a thread has reached the gate. */
+static void
+hogan_test_gate(const char *path)
+{
+	char held[PATH_MAX];
+	int fd, l;
+
+	if (path == NULL || access(path, F_OK) != 0)
+		return;
+	l = snprintf(held, sizeof held, "%s.held", path);
+	assert(l > 0 && (size_t)l < sizeof held);
+	fd = open(held, O_WRONLY | O_CREAT, 0600);
+	if (fd >= 0)
+		(void)close(fd);
+	while (access(path, F_OK) == 0)
+		(void)usleep(10000);
+}
+#endif
+
 #define HOGAN_META_TRIES	4
 
 /* Take the object's meta stripe and read its ban time, without waiting for
@@ -1213,15 +1241,20 @@ hogan_ban_t(const struct objcore *oc)
  * again. So when gen has not moved, no record built since names a newer
  * ban, and one built from this read cannot overtake one. Records for other
  * objects on the stripe move gen too, so after a few tries the time is read
- * under the stripe instead. Returns with the stripe held. */
+ * under the stripe instead. Returns with the stripe held.
+ *
+ * gate is test_save_gate for the writer's copy, otherwise NULL. */
 static void
 hogan_meta_lock(struct hogan_mstripe *ms, const struct objcore *oc,
-    vtim_real *ban_t)
+    vtim_real *ban_t, const char *gate)
 {
 	vtim_real t;
 	uint64_t g;
 	int i;
 
+#ifndef HOGAN_DEBUG
+	(void)gate;
+#endif
 	for (i = 0; i < HOGAN_META_TRIES; i++) {
 		t = 0.0;
 		Lck_Lock(&ban_mtx);
@@ -1229,6 +1262,10 @@ hogan_meta_lock(struct hogan_mstripe *ms, const struct objcore *oc,
 		if (oc->ban != NULL)
 			t = BAN_Time(oc->ban);
 		Lck_Unlock(&ban_mtx);
+#ifdef HOGAN_DEBUG
+		if (i == 0)
+			hogan_test_gate(gate);
+#endif
 		PTOK(pthread_mutex_lock(&ms->mtx));
 		if (ms->gen == g) {
 			*ban_t = t;
@@ -1710,7 +1747,11 @@ hogan_batch_save(struct hogan_sc *sc, rocksdb_writebatch_t *wb,
 	 * while the save was queued found SAVED_VALID clear and left it to
 	 * us; one that comes after this sees what we wrote. */
 	ms = &sc->meta_stripes[ho->id % HOGAN_STRIPES];
-	hogan_meta_lock(ms, oc, &ban_t);
+#ifdef HOGAN_DEBUG
+	hogan_meta_lock(ms, oc, &ban_t, sc->test_save_gate);
+#else
+	hogan_meta_lock(ms, oc, &ban_t, NULL);
+#endif
 	hogan_meta_build(&meta, oc, ban_t);
 	hogan_saved_set(ho, oc, ban_t);
 	hogan_meta_built(ms);
@@ -1854,8 +1895,7 @@ hogan_batch_write(struct hogan_sc *sc, rocksdb_writebatch_t *wb)
 	int r, stop;
 
 #ifdef HOGAN_DEBUG
-	if (sc->test_write_delay > 0)
-		(void)usleep(sc->test_write_delay);
+	hogan_test_gate(sc->test_write_gate);
 #endif
 	for (;;) {
 		err = NULL;
@@ -3653,7 +3693,7 @@ hogan_oc_event(struct worker *wrk, void *priv, struct objcore *oc,
 		if (!valid)
 			return;
 	}
-	hogan_meta_lock(ms, oc, &ban_t);
+	hogan_meta_lock(ms, oc, &ban_t, NULL);
 	if (hogan_saved_same(ho, oc, ban_t)) {
 		PTOK(pthread_mutex_unlock(&ms->mtx));
 		HSTAT_ADD(sc, c_meta_skip, 1);
@@ -3674,7 +3714,7 @@ hogan_oc_event(struct worker *wrk, void *priv, struct objcore *oc,
 #endif
 	/* Read again: the object may have moved on meanwhile, and another
 	 * event may have queued this very state. */
-	hogan_meta_lock(ms, oc, &ban_t);
+	hogan_meta_lock(ms, oc, &ban_t, NULL);
 	if (hogan_saved_same(ho, oc, ban_t)) {
 		PTOK(pthread_mutex_unlock(&ms->mtx));
 		FREE_OBJ(r);
@@ -5254,14 +5294,22 @@ hogan_init(struct stevedore *parent, int ac, char * const *av)
 				gc_cutoff_set = 1;
 			}
 #ifdef HOGAN_DEBUG
-		} else if (!strncmp(arg, "test_write_delay=", 17)) {
-			errno = 0;
-			lu = strtoul(arg + 17, &p, 10);
-			if (errno != 0 || !hogan_isdigit(arg[17]) ||
-			    *p != '\0' || lu > 10000000)
-				e = "test_write_delay must be 0 to 10000000 (µs)";
-			else
-				sc->test_write_delay = (unsigned)lu;
+		} else if (!strncmp(arg, "test_write_gate=", 16)) {
+			if (arg[16] != '/')
+				e = "test_write_gate must be an absolute path";
+			else {
+				sc->test_write_gate = strdup(arg + 16);
+				AN(sc->test_write_gate);
+				e = NULL;
+			}
+		} else if (!strncmp(arg, "test_save_gate=", 15)) {
+			if (arg[15] != '/')
+				e = "test_save_gate must be an absolute path";
+			else {
+				sc->test_save_gate = strdup(arg + 15);
+				AN(sc->test_save_gate);
+				e = NULL;
+			}
 		} else if (!strncmp(arg, "test_free_delay=", 16)) {
 			errno = 0;
 			lu = strtoul(arg + 16, &p, 10);

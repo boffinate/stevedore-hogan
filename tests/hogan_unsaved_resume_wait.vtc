@@ -1,13 +1,14 @@
 vtest "hogan: a resumed save waiting for the queue keeps its reservation, and saves stopping again make it unsaved once"
 
-# test_write_delay holds every batch write for 10 s and queue=256K holds
-# one body of 150000 bytes. /r is created while a 26 MiB file stops saves.
-# Saves resume, and /q1 and /q2 are fetched: /q1's batch is held by the
-# delay and /q2 waits in the queue. /r's fetch then ends with saves running,
-# so it waits for room in the queue, still counted in g_unsaved_fetch_bytes
-# rather than in neither count. The file is put back meanwhile. When the
-# writer takes /q2, /r gets room, finds saves stopped, and becomes a
-# finished object not saved: its bytes move to g_unsaved_bytes once.
+# test_write_gate holds every batch write while its file exists, and
+# queue=256K holds one body of 150000 bytes. /r is created while a 26 MiB
+# file stops saves. Saves resume, and /q1 and /q2 are fetched: /q1's batch
+# is held at the gate and /q2 waits in the queue. /r's fetch then ends with
+# saves running, so it waits for room in the queue, still counted in
+# g_unsaved_fetch_bytes rather than in neither count. The file is put back
+# meanwhile, and the gate opened. When the writer takes /q2, /r gets room,
+# finds saves stopped, and becomes a finished object not saved: its bytes
+# move to g_unsaved_bytes once.
 
 barrier b1 cond 2
 
@@ -30,7 +31,7 @@ server s2 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=32M,memtable=256K,queue=256K,test_write_delay=10000000" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=32M,memtable=256K,queue=256K,test_write_gate=${tmpdir}/gate" \
 	-vcl+backend {
 	sub vcl_recv {
 		if (req.url == "/r") {
@@ -45,17 +46,11 @@ vinyl v1 -jail "-jnone" \
 	}
 } -start
 
-# The start's ban list export is queued like a delete, so its batch is
-# held by the delay too. Let it be written before anything else is queued.
-shell {
-	for i in $(seq 200); do
-		n=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.c_ban_export |
-		    awk '{print $2}')
-		test "$n" = 1 && exit 0
-		sleep 0.1
-	done
-	exit 1
-}
+# The start's ban list export is queued like a delete. Let it be written
+# before the gate is shut.
+vinyl v1 -expect HOGAN.hogan.c_ban_export == 1
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+shell {touch ${tmpdir}/gate}
 
 shell {
 	head -c 27262976 /dev/urandom > ${tmpdir}/hogan.db/filler
@@ -96,7 +91,7 @@ client c2 {
 	rxresp
 	expect resp.bodylen == 150000
 } -run
-# Queued, then taken by the writer, which holds the write for 10 s.
+# Queued, then taken by the writer, whose write is held at the gate.
 vinyl v1 -expect HOGAN.hogan.g_queue_items == 1
 vinyl v1 -expect HOGAN.hogan.g_queue_bytes == 0
 client c2 {
@@ -122,8 +117,8 @@ shell {
 	echo "disk bytes $b"
 	exit 1
 }
-# Still inside /q1's 10 s.
 vinyl v1 -expect HOGAN.hogan.c_persist == 0
+shell {rm ${tmpdir}/gate}
 
 client c1 -wait
 shell {

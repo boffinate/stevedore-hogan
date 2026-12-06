@@ -29,8 +29,9 @@ vinyld -E /path/to/libhogan.so -s hogan=hogan,/var/lib/hogan,2G[,key=value...]
 | `test_ban_fail=<path>` | off | Test builds only: while the file exists, the key of every new ban fails to be written, as if RocksDB had returned an error. Vinyl then exports its whole ban list. |
 | `test_export_delay=<µs>` | off | Test builds only: sleep this long at the start of every ban list export, after Vinyl has taken its snapshot of the list. |
 | `test_meta_delay=<µs>` | off | Test builds only: sleep this long in a TTL or ban event that changes the saved metadata, between its first check and the second one it makes before queueing. |
+| `test_save_gate=<path>` | off | Test builds only: while the file exists, the writer's copy of a new object waits between reading the object's ban and taking its metadata lock. `<path>.held` is created when a copy starts waiting. |
 | `test_nofile=<n>` | off | Test builds only: set the open file limit to *n* (at least 64) instead of raising it. |
-| `test_write_delay=<µs>` | off | Test builds only: sleep this long before every batch write, so the queue fills. |
+| `test_write_gate=<path>` | off | Test builds only: while the file exists, every batch write waits before it is made, so the queue fills. `<path>.held` is created when a write starts waiting. |
 | `test_free_delay=<µs>` | off | Test builds only: sleep this long in every free of an object. Frees mostly run on Vinyl's expiry thread, so this holds it back. |
 | `test_compact_idle=<s>` | 30 | Test builds only: how long no object must have been saved before deletes alone ask for a flush and compaction (see "Freeing space after deletes"). |
 

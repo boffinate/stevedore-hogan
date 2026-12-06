@@ -1,15 +1,16 @@
 vtest "hogan: saves waiting behind a slow writer check the disk again"
 
-# test_write_delay holds every batch write for 8 s, and queue=512K holds
-# two bodies of 200000 bytes. Of 10 new objects fetched at once, the first
-# goes into the first batch, the next one or two queue, and the rest wait
-# for room in the queue. They are fetched by separate clients: the thread
-# that drops the last reference to a fetch waits for the room, and that
-# can be the client's, which would hold back its next request. A 52 MiB file then takes the directory past the point where
-# saves stop. When the writer takes the next batch, the waiting saves get
-# room, find saves stopped, and are not made (c_late_disk_full), rather than
-# all being queued and written past that point. The directory stays
-# under disk=.
+# test_write_gate holds every batch write while its file exists, and
+# queue=512K holds two bodies of 200000 bytes. The first of 10 new objects
+# goes into the first batch, which is held; of the other nine, fetched at
+# once, two queue and the rest wait for room in the queue. The thread that
+# drops the last reference to a fetch waits for the room, and that can be
+# the client's before its response is sent (VBF_Fetch()), so the responses
+# are only checked once the gate is open. A 52 MiB file then takes the
+# directory past the point where saves stop. When the writer takes the
+# next batch, the waiting saves get room, find saves stopped, and are not
+# made (c_late_disk_full), rather than all being queued and written past
+# that point. The directory stays under disk=.
 
 shell {exec 2>/dev/null; yes 01234567 | tr -d '\n' | head -c 200000 > ${tmpdir}/body.bin}
 
@@ -36,7 +37,7 @@ shell {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=64M,memtable=512K,queue=512K,test_write_delay=8000000" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=64M,memtable=512K,queue=512K,test_write_gate=${tmpdir}/gate" \
 	-vcl {
 	backend none none;
 } -start
@@ -44,28 +45,35 @@ vinyl v1 -cliok "vcl.load fill ${tmpdir}/fill.vcl"
 vinyl v1 -cliok "vcl.use fill"
 vinyl v1 -cliok "param.set vsl_mask none"
 
-# The start's ban list export is queued like a delete, so its batch is
-# held by the delay too. Let it be written before anything else is queued.
+# The start's ban list export is queued like a delete. Let it be written
+# before the gate is shut.
+vinyl v1 -expect HOGAN.hogan.c_ban_export == 1
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+shell {touch ${tmpdir}/gate}
+
+# /p0's batch is copied, which frees its room, and then held at the gate.
 shell {
+	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} p 0 0 \
+	    200000 miss
 	for i in $(seq 200); do
-		n=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.c_ban_export |
-		    awk '{print $2}')
-		test "$n" = 1 && exit 0
+		test -f ${tmpdir}/gate.held && exit 0
 		sleep 0.1
 	done
 	exit 1
 }
+vinyl v1 -expect HOGAN.hogan.g_queue_bytes == 0
 
+# Nothing frees room while the gate is shut, so of the next nine, two
+# queue and seven wait, each counted once. A client whose thread waits
+# gets no response until then, so none is waited for here.
 shell {
-	for i in $(seq 0 9); do
+	for i in $(seq 1 9); do
 		python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} p \
-		    $i $i 200000 miss > ${tmpdir}/get.$i &
+		    $i $i 200000 miss > ${tmpdir}/get.$i 2>&1 </dev/null &
 	done
-	wait
-	cat ${tmpdir}/get.*
-	test $(cat ${tmpdir}/get.* | grep -c " 0 errors") -eq 10
 }
-vinyl v1 -expect HOGAN.hogan.c_queue_wait >= 5
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 3
+vinyl v1 -expect HOGAN.hogan.c_queue_wait == 7
 vinyl v1 -expect HOGAN.hogan.c_persist == 0
 vinyl v1 -expect HOGAN.hogan.c_disk_full == 0
 
@@ -80,8 +88,8 @@ shell {
 	echo "disk bytes $b"
 	exit 1
 }
-# Still inside the first batch's 8 s.
 vinyl v1 -expect HOGAN.hogan.c_persist == 0
+shell {rm ${tmpdir}/gate}
 
 shell {
 	for i in $(seq 300); do
@@ -109,6 +117,15 @@ shell {
 	    awk '{print $2}')
 	echo "disk bytes $b"
 	test "$b" -lt 67108864
+}
+
+shell {
+	for i in $(seq 300); do
+		test $(cat ${tmpdir}/get.* | grep -c " errors") -eq 9 && break
+		sleep 0.1
+	done
+	cat ${tmpdir}/get.*
+	test $(cat ${tmpdir}/get.* | grep -c " 0 errors") -eq 9
 }
 
 shell {kill $(cat ${tmpdir}/origin.pid)}
