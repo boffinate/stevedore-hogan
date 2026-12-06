@@ -1,0 +1,64 @@
+vtest "hogan: lazy tag cleanup removes an orphan without touching a prefix tag"
+
+# Purging foo deletes its primary record but deliberately leaves foo's reverse
+# membership. The collector must remove that stale key without an additional
+# foo purge, while foo-live remains a distinct, live tag.
+
+server s1 {
+	rxreq
+	expect req.url == "/dead"
+	txresp -hdr "X-Cache-Tags: foo" -body "dead-1"
+	rxreq
+	expect req.url == "/live"
+	txresp -hdr "X-Cache-Tags: foo-live" -body "live-1"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.url == "/invalidate") {
+				if (hogan.invalidate("hogan", "foo")) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch {
+			hogan.begin_fetch("hogan");
+		}
+		sub vcl_backend_response {
+			set beresp.ttl = 1h;
+		}
+	} -start
+
+client c1 {
+	txreq -url "/dead"
+	rxresp
+	expect resp.body == "dead-1"
+	txreq -url "/live"
+	rxresp
+	expect resp.body == "live-1"
+	txreq -url "/invalidate"
+	rxresp
+	expect resp.status == 200
+} -run
+
+# The worker scans at most 256 memberships per paced pass. This is not another
+# invalidate request: the counter proves it independently removed foo's stale
+# reverse membership after the primary metadata record disappeared.
+delay 1
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_delete > 0
+
+client c1 {
+	txreq -url "/live"
+	rxresp
+	expect resp.body == "live-1"
+} -run
+
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 2
+vinyl v1 -vsc HOGAN.*

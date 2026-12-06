@@ -1,12 +1,14 @@
 # hogan
 
-Hogan is a Vinyl stevedore that serves objects from RAM and saves every finished object to RocksDB, with bodies in a BlobDB column family. When RAM is full, idle saved objects are dropped whole, body, headers and ESI data, and only a 56 B stub stays next to Vinyl's objcore; they are read back from RocksDB when they are next needed. Objects and bans come back after a restart.
+Hogan is a Vinyl stevedore that serves objects from RAM and saves every finished object to RocksDB, with bodies in a BlobDB column family. When RAM is full, idle saved objects are dropped whole, body, headers and ESI data, and only a 48 B stub stays next to Vinyl's objcore; they are read back from RocksDB when they are next needed. Objects and bans come back after a restart.
 
 It is built as a Vinyl extension (`-E libhogan.so`) and is used with:
 
 ```
 vinyld -E /path/to/libhogan.so -s hogan=hogan,/var/lib/hogan,2G[,key=value...]
 ```
+
+Built-in disk tags are described in [docs/disk-tags.md](docs/disk-tags.md), including the matching VMOD, required Vinyl patch, completion contract and validation limits.
 
 ## Options
 
@@ -15,6 +17,7 @@ vinyld -E /path/to/libhogan.so -s hogan=hogan,/var/lib/hogan,2G[,key=value...]
 | `memtable=<bytes>` | RAM/8, at least 16M and at most 256M | Body write buffer, up to three of them. The meta and fixed column families get an eighth of it each, up to two. |
 | `blockcache=<bytes>` | 16M | RocksDB block cache, one LRU shared by every column family. It holds data blocks of the `meta`, `fixed` and `body` SST files, and their index and filter blocks too. Hogan sets no blob cache, so blob reads do not go through it. |
 | `min_blob=<bytes>` | 0 | Smallest body column family value stored as a blob. The value is the attribute block (56 bytes, plus the headers and any ESI data) followed by the body. Refused above 0 with `disk=`: a body kept in an SST file is rewritten by every compaction of its level, so one body compaction could rewrite up to all live bytes, more than the reserve allows for. |
+| `tags=<header>` | off | Enable exact, case-sensitive disk tags from this stored response header. Requires `hogan.begin_fetch()` and the patched Vinyl publication hook; see [disk tags](docs/disk-tags.md). |
 | `sync=0\|1` | 0 | fsync the WAL on every batch. |
 | `direct_reads=0\|1` | 1 | Open SST and blob files for reading with O_DIRECT. It is on by default because buffered reads make the page cache a second cache outside the RAM size, so the RAM size no longer describes the memory hogan uses. Fellow reads with direct I/O too, and every 3M-object benchmark ran with direct reads. The cost: when the whole data set fits in the page cache, buffered reads are faster. At 100k objects and a 256M RAM size, buffered reads gave 117,214 warm-hit RPS against 111,662, and 21,963 mixed-read RPS against 20,459. |
 | `direct_writes=0\|1` | 1 | Write the SST and blob files of flushes and compactions with O_DIRECT, bypassing the page cache. The WAL stays buffered. It is on by default because buffered writes filled about 12 GiB of page cache after a fill of 3M objects, and direct writes cost nothing measurable in throughput, CPU or latency. |
@@ -25,6 +28,7 @@ vinyld -E /path/to/libhogan.so -s hogan=hogan,/var/lib/hogan,2G[,key=value...]
 | `queue=<bytes>` | min(64M, RAM/8) | Most bytes of saves waiting for the writer, counting each save's records: body, headers and metadata. A finished fetch waits for room beyond it. With `disk=`, also the largest object saved. |
 | `linger=<µs>` | 1000 | How long the writer lets a short batch fill, from the arrival of its first record. 0 turns it off. |
 | `test_read_fail=<n>` | off | Test builds (`HOGAN_DEBUG=1`) only: the *n*th RocksDB read of a reload, counted from 1, fails as if RocksDB had returned an error. |
+| `test_tag_save_fail=<path>` | off | Test builds only: while the file exists, fail tagged saves after their primary records and ID reservation enter the batch, exercising rollback. |
 | `test_write_fail=<path>` | off | Test builds only: while the file exists, every batch write fails as if RocksDB had returned an error. |
 | `test_ban_fail=<path>` | off | Test builds only: while the file exists, the key of every new ban fails to be written, as if RocksDB had returned an error. Vinyl then exports its whole ban list. |
 | `test_export_delay=<µs>` | off | Test builds only: sleep this long at the start of every ban list export, after Vinyl has taken its snapshot of the list. |
@@ -48,7 +52,9 @@ The RAM size covers bodies and object headers only. RocksDB's write buffers and 
 3 × memtable + 2 × memtable/8 + 2 × memtable/8 + blockcache = 3.5 × memtable + blockcache
 ```
 
-At the defaults that is 912M at 2G, 128M at 256M and 72M at 128M or less. The batch the writer is building (up to the queue size in body copies) and Vinyl's own memory come on top of that. The write buffers hold recently saved bodies, which is why the memtable default scales with the RAM size: a fixed 256M next to a 256M budget would serve much of the traffic meant to come from disk out of the memtable.
+With tags enabled, the two index column families add up to another half memtable in write buffers. Pending tags and the optional object registry add separate costs described in [disk tags](docs/disk-tags.md).
+
+At the defaults without tags that is 912M at 2G, 128M at 256M and 72M at 128M or less. The batch the writer is building (up to the queue size in body copies) and Vinyl's own memory come on top of that. The write buffers hold recently saved bodies, which is why the memtable default scales with the RAM size: a fixed 256M next to a 256M budget would serve much of the traffic meant to come from disk out of the memtable.
 
 ### Per-object memory
 
@@ -57,15 +63,15 @@ Sizes are jemalloc chunks:
 | What | Per object | When | Counted in the RAM size |
 |---|---|---|---|
 | Object headers (`struct object`, 128 B, plus the stored headers) | about 304 B charged, a 320 B chunk, with typical headers | while the object is in RAM | yes |
-| `struct hogan_st` (72 B), one per allocation | 80 B chunk | one for the headers and one per body chunk, while they are in RAM | no |
-| `struct hogan_obj` (56 B, plus the Vary string) | 64 B chunk; 80 or 96 B with a typical `Vary: Accept-Encoding` | always | no |
+| `struct hogan_st` (80 B), one per allocation | 80 B chunk | one for the headers and one per body chunk, while they are in RAM | no |
+| `struct hogan_obj` (48 B, plus inline Vary fallback) | 48 B chunk when Vary is shared; 80 B with an inline 27-byte Vary string | always | no |
 | `struct hogan_res` (48 B) | 48 B chunk | while the object is in RAM | no |
-| Save record (`struct hogan_rec`, 64 B) | 64 B chunk | while the save is queued | no |
+| Save record (`struct hogan_rec`, 120 B) | 128 B chunk | while the save is queued | no |
 | Vinyl core: objcore (168 B), objhead (112 B) and the rest | about 408 B | always | no |
 
 ### Eviction
 
-Eviction drops the whole object: the body, `struct object` with its headers, and the ESI data. What stays is the objcore and `struct hogan_obj` (the stub, 56 B plus the Vary string). The design estimates such an object at 504 B: a 64 B chunk for the stub, 408 B of Vinyl and about 32 B that could not be attributed, or 520 to 536 B with a typical Vary. None of it is charged to the RAM size, so the RAM size only has to hold the objects in use, and a small one such as 128m should be able to serve millions of objects. That is an estimate; it has not been measured on a full-size cache. The loader restores every object as a stub too, so a small RAM size survives a restart with millions of objects.
+Eviction drops the whole object: the body, `struct object` with its headers, and the ESI data. What stays is the objcore and `struct hogan_obj` (the stub, 48 B plus any inline Vary fallback). A no-Vary stub and a stub using a shared Vary entry occupy a 48 B jemalloc chunk. Exact Vary strings are shared through a bounded store dictionary; high-cardinality values fall back to inline bytes. Vinyl's own object structures and the optional tag registry add separate costs. These allocations are outside the RAM size. The loader restores stubs without resident wrappers or bodies; the first delivery allocates the resident state. See [disk tags](docs/disk-tags.md) for dictionary and tag-index accounting.
 
 The stub answers everything Vinyl asks without a request: the VXID, Vary, body length and object flags (see below). Lookups match Vary against it, and the expiry thread, purges and frees never read the disk. Anything else reads the object back from RocksDB in one Get:
 
@@ -195,15 +201,17 @@ After `disk=` is lowered across a restart, the filesystem itself needs free room
 
 ## On-disk format
 
-This is format 3. Every object has one record in each of three column families, all keyed by the object's id as 8 bytes, big-endian. The three are written in one batch when the object is saved and deleted in one batch when it is freed. Records are in host byte order.
+This is format 4. Every saved object has one primary record in each of three column families, all keyed by the object's id as 8 bytes, big-endian. The three are written in one batch when the object is saved and deleted in one batch when it is freed. Records are in host byte order.
 
 | Column family | Record | Size | Written |
 |---|---|---|---|
-| `meta` | magic `HGM3`, version, `t_origin`, `ttl`, `grace`, `keep`, ban time | 40 B | at the save, again on every TTL or ban change that alters them, and by the loader for each object it attaches to the newest ban |
-| `fixed` | magic `HGF3`, version, `oa_present`, digest, body length (OA_LEN), VXID, Vary length, object flags (OA_FLAGS), one byte reserved for hogan's own flags (0), the length of the headers and ESI data in the body record, then the Vary string | 64 B plus Vary | once, at the save |
-| `body` | magic `HGA3`, version, headers length, ESI data length, gzip bits, last-modified time (56 B), then the stored headers, the ESI data and the body | 56 B plus headers, ESI data and body | once, at the save |
+| `meta` | magic `HGM4`, version, `t_origin`, `ttl`, `grace`, `keep`, ban time | 40 B | at the save, again on every TTL or ban change that alters them, and by the loader for each object it attaches to the newest ban |
+| `fixed` | magic `HGF4`, version, `oa_present`, digest, body length (OA_LEN), VXID, Vary length, object flags (OA_FLAGS), one byte of Hogan flags (bit 0 means tagged), the length of the headers and ESI data in the body record, then the Vary string | 64 B plus Vary | once, at the save |
+| `body` | magic `HGA4`, version, headers length, ESI data length, gzip bits, last-modified time (56 B), then the stored headers, the ESI data and the body | 56 B plus headers, ESI data and body | once, at the save |
 
 A TTL or ban change rewrites only the 40 B meta record, built from the objcore without touching the object's headers. `meta` and `fixed` keep their records in SST files, and only `body` uses BlobDB, so the Vary string can be read without touching a blob.
+
+Tagged saves also atomically publish the `tag_objects` reverse index and `object_tags` forward index. Both are reclaimed by the bounded cleanup worker after primary metadata disappears. See [disk tags](docs/disk-tags.md) for their ordering and resource costs.
 
 The default column family holds the bans and `id_mark`, a number above every id ever written. Ids are issued from it, so no id that reached disk is issued again, even after the newest objects are deleted, or a database in another format is cleared, and the cache restarts. Each save that reaches the mark moves it 1,048,576 ids ahead in the same batch. At startup the mark is also written if the newest record is above it, which is the case for a database from a build without the mark.
 

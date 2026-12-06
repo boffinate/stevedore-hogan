@@ -1,0 +1,61 @@
+vtest "hogan: a 304 without a tag header retains the prior tag dependency"
+
+# HTTP_Merge preserves the cached response headers when an origin 304 omits
+# X-Cache-Tags. The resulting representation must remain reachable by its
+# original tag: invalidating foo after revalidation must not leave it live.
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr {ETag: "one"} -hdr "X-Cache-Tags: foo" -body "old"
+	rxreq
+	expect req.url == "/a"
+	expect req.http.If-None-Match == {"one"}
+	txresp -status 304 -hdr {ETag: "one"} -nolen
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr {ETag: "two"} -hdr "X-Cache-Tags: foo" -body "new"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.url == "/invalidate") {
+				if (hogan.invalidate("hogan", "foo")) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response {
+			set beresp.ttl = 1s;
+			set beresp.grace = 0s;
+			set beresp.keep = 1h;
+		}
+	} -start
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "old"
+	delay 1.2
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "old"
+	txreq -url "/invalidate"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "new"
+} -run
+
+server s1 -wait
+vinyl v1 -expect MAIN.fetch_304 == 1
+vinyl v1 -expect MAIN.backend_req == 3
+vinyl v1 -vsc HOGAN.*

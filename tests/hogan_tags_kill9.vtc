@@ -1,0 +1,54 @@
+vtest "hogan: an acknowledged tag purge survives a cache-process crash"
+
+# invalidate() returns only after its ordered metadata deletes have reached a
+# synced WAL. Killing the child immediately after the successful response must
+# not resurrect the tagged representation on the next process.
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: foo" -body "old"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+		sub vcl_recv {
+			if (req.url == "/invalidate") {
+				if (hogan.invalidate("hogan", "foo")) { return (synth(200)); }
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+	} -start
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "old"
+	txreq -url "/invalidate"
+	rxresp
+	expect resp.status == 200
+} -run
+server s1 -wait
+
+shell {kill -9 $(pgrep -P ${v1_pid})}
+vinyl v1 -wait-stopped
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: foo" -body "new"
+} -start
+vinyl v1 -start
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "new"
+} -run
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 1
+vinyl v1 -vsc HOGAN.*
+vinyl v1 -expectexit 0x40

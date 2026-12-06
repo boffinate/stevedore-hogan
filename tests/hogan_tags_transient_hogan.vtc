@@ -1,0 +1,55 @@
+vtest "hogan: a tagged short-lived response in Hogan Transient is not reusable"
+
+# Transient is also a Hogan stevedore here, but it has no tag configuration.
+# A fetch captured for A that is routed to this short-lived store must be
+# rejected before visibility; the physical other-Hogan-store check must cover
+# stv_transient as well as ordinary named stores.
+
+server s1 {
+	rxreq
+	expect req.url == "/short"
+	txresp -hdr "X-Cache-Tags: foo" -body "short-1"
+	rxreq
+	expect req.url == "/short"
+	txresp -hdr "X-Cache-Tags: foo" -body "short-2"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-sA=hogan,${tmpdir}/a.db,16M,tags=X-Cache-Tags" \
+	-arg "-sTransient=hogan,${tmpdir}/transient.db,16M" \
+	-arg "-pshortlived=10" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.url == "/invalidate-a") {
+				if (hogan.invalidate("A", "foo")) { return (synth(200)); }
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("A"); }
+		sub vcl_backend_response {
+			set beresp.ttl = 1s;
+			set beresp.grace = 0s;
+			set beresp.keep = 0s;
+		}
+	} -start
+
+client c1 {
+	txreq -url "/short"
+	rxresp
+	expect resp.body == "short-1"
+	txreq -url "/short"
+	rxresp
+	expect resp.body == "short-2"
+	txreq -url "/invalidate-a"
+	rxresp
+	expect resp.status == 200
+} -run
+
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 2
+vinyl v1 -expect HOGAN.A.c_persist == 0
+vinyl v1 -expect HOGAN.Transient.c_persist == 0
+vinyl v1 -vsc HOGAN.*

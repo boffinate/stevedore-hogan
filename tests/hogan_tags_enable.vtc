@@ -1,0 +1,71 @@
+vtest "hogan: enabling tags clears objects indexed by an older untagged format"
+
+# v1 writes a response that already carries X-Cache-Tags while tags= is off.
+# On v2, enabling tags must clear that old primary record before the loader:
+# it has no reverse membership, so retaining it would let invalidate(foo)
+# acknowledge while the old object remained serviceable.
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: foo" -body "old"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M" \
+	-vcl+backend {
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+	} -start
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "old"
+} -run
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -stop
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: foo" -body "new"
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: foo" -body "newer"
+} -start
+
+vinyl v2 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.url == "/invalidate") {
+				if (hogan.invalidate("hogan", "foo")) { return (synth(200)); }
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+	} -start
+
+vinyl v2 -expect HOGAN.hogan.c_restored == 0
+client c1 -connect ${v2_sock} {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "new"
+	txreq -url "/invalidate"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "newer"
+} -run
+
+server s1 -wait
+vinyl v2 -expect MAIN.backend_req == 2
+vinyl v2 -vsc HOGAN.*

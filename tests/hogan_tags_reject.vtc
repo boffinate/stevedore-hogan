@@ -1,0 +1,74 @@
+vtest "hogan: untracked or direct-Transient tagged responses never become reusable"
+
+# A tag is a correctness obligation. A malformed tag list, a backend path
+# that omitted begin_fetch(), and a response routed straight to Transient
+# each return their originator response but must not leave a reusable object.
+
+server s1 {
+	rxreq
+	expect req.url == "/missing"
+	txresp -hdr "X-Cache-Tags: missing" -body "missing-1"
+	rxreq
+	expect req.url == "/missing"
+	txresp -hdr "X-Cache-Tags: missing" -body "missing-2"
+	rxreq
+	expect req.url == "/bad"
+	txresp -hdr "X-Cache-Tags: bad,,tag" -body "bad-1"
+	rxreq
+	expect req.url == "/bad"
+	txresp -hdr "X-Cache-Tags: bad,,tag" -body "bad-2"
+	rxreq
+	expect req.url == "/short"
+	txresp -hdr "X-Cache-Tags: short" -body "short-1"
+	rxreq
+	expect req.url == "/short"
+	txresp -hdr "X-Cache-Tags: short" -body "short-2"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags" \
+	-arg "-pshortlived=60" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_backend_fetch {
+			if (bereq.url != "/missing") {
+				hogan.begin_fetch("hogan");
+			}
+		}
+		sub vcl_backend_response {
+			if (bereq.url == "/short") {
+				set beresp.ttl = 1s;
+			} else {
+				set beresp.ttl = 1h;
+			}
+		}
+	} -start
+
+client c1 {
+	txreq -url "/missing"
+	rxresp
+	expect resp.body == "missing-1"
+	txreq -url "/missing"
+	rxresp
+	expect resp.body == "missing-2"
+
+	txreq -url "/bad"
+	rxresp
+	expect resp.body == "bad-1"
+	txreq -url "/bad"
+	rxresp
+	expect resp.body == "bad-2"
+
+	txreq -url "/short"
+	rxresp
+	expect resp.body == "short-1"
+	txreq -url "/short"
+	rxresp
+	expect resp.body == "short-2"
+} -run
+
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 6
+vinyl v1 -vsc HOGAN.*

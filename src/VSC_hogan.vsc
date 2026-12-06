@@ -648,4 +648,55 @@
 
 	The oldest, by creation, of the live objects on disk.
 
+.. vinyl_vsc:: g_tag_pending_bytes
+	:type:	gauge
+	:level:	info
+	:format: bytes
+	:oneliner:	Bytes in tag memberships awaiting atomic save
+
+	Includes parsed tags and their pending descriptors. A tagged response is
+	not recoverable until this gauge releases its membership after the save
+	batch commits.
+
+.. vinyl_vsc:: c_tag_save
+	:type:	counter
+	:level:	info
+	:oneliner:	Tagged objects whose memberships committed with their primary records
+
+.. vinyl_vsc:: c_tag_cleanup_scan
+	:type:	counter
+	:level:	diag
+	:oneliner:	Reverse tag memberships examined by the cleanup worker
+
+.. vinyl_vsc:: c_tag_cleanup_delete
+	:type:	counter
+	:level:	info
+	:oneliner:	Stale reverse tag memberships removed by the cleanup worker
+
+.. vinyl_vsc:: c_tag_purge_complete
+	:type:	counter
+	:level:	info
+	:oneliner:	Tag purges completed after ordered metadata deletion and WAL sync
+
+.. vinyl_vsc:: c_tag_purge_fail
+	:type:	counter
+	:level:	info
+	:oneliner:	Accepted tag purge jobs that did not complete successfully
+
+.. vinyl_vsc:: c_tag_purge_kill
+	:type:	counter
+	:level:	info
+	:oneliner:	Live objcores invalidated by tag purge jobs
+
+.. vinyl_vsc:: g_tag_purge_jobs
+	:type:	gauge
+	:level:	info
+	:oneliner:	Tag purge jobs waiting or running, at most sixteen per store
+
+.. vinyl_vsc:: g_tag_registry_bytes
+	:type:	gauge
+	:level:	info
+	:format: bytes
+	:oneliner:	Allocated pointer slots in the non-owning object registry
+
 .. vinyl_vsc_end::	hogan

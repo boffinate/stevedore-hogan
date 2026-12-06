@@ -71,7 +71,7 @@ client c1 {
 
 delay 0.5
 # flags 0x3b: PERSISTED, EVICTED, SAVED_VALID, FA_FINAL and STUB.
-vinyl v1 -cliexpect "Hogan = 0x[0-9a-f]+ .id=1, flags=0x3b, qstate=3, vxid=1002, len=1, vary_len=[1-9][0-9]*, res=\\(nil\\), state=stub" "panic.show"
+vinyl v1 -cliexpect "Hogan = 0x[0-9a-f]+ .id=1, flags=0x803b, qstate=3, vxid=1002, len=1, vary_ref=[1-9][0-9]*, state=stub" "panic.show"
 vinyl v1 -cliexpect "Simple = \\(nil\\)" "panic.show"
 vinyl v1 -cliok "panic.clear"
 

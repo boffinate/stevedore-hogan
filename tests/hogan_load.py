@@ -38,6 +38,8 @@ def main():
     lock = threading.Lock()
     stats = {"reads": 0, "inserts": 0, "purges": 0}
     latencies = []
+    purge_latencies = []
+    purge_delays = []
     errors = {}
     next_id = [0]
     done = [False]
@@ -49,14 +51,16 @@ def main():
     def fetch(conn_box, url, method="GET", extra=None, check=True):
         headers = {"Host": "127.0.0.1"}
         if tagged and method == "GET":
-            headers["X-Cache-Tags"] = "site " + url[1:]
+            headers["X-Cache-Tags"] = ("site," if disk_tags else "site ") + url[1:]
         if extra:
             headers.update(extra)
-        t_start = time.time()
+        t_start = time.monotonic()
         for attempt in range(2):
             conn = conn_box[0]
             if conn is None:
-                conn = http.client.HTTPConnection(host, port, timeout=30)
+                conn = http.client.HTTPConnection(
+                    host, port,
+                    timeout=float(os.environ.get("HOGAN_LOAD_TIMEOUT", "30")))
                 conn_box[0] = conn
             try:
                 conn.request(method, url, headers=headers)
@@ -78,7 +82,10 @@ def main():
                 record_error("body", url, "len %d" % len(data))
             if check:
                 with lock:
-                    latencies.append(time.time() - t_start)
+                    latencies.append(time.monotonic() - t_start)
+            else:
+                with lock:
+                    purge_latencies.append(time.monotonic() - t_start)
             if resp.getheader("Connection", "").lower() == "close":
                 conn.close()
                 conn_box[0] = None
@@ -100,6 +107,7 @@ def main():
 
     sequential = os.environ.get("HOGAN_LOAD_SEQUENTIAL") == "1"
     tagged = os.environ.get("HOGAN_LOAD_TAGS") == "1"
+    disk_tags = os.environ.get("HOGAN_LOAD_DISK_TAGS") == "1"
     cursor = [0]
 
     def reader():
@@ -125,7 +133,10 @@ def main():
         box = [None]
         rng = random.Random()
         k = 0
+        deadline = time.monotonic()
         while not done[0]:
+            with lock:
+                purge_delays.append(max(0.0, time.monotonic() - deadline))
             with lock:
                 n = next_id[0]
             i = rng.randrange(n)
@@ -141,7 +152,8 @@ def main():
             k += 1
             with lock:
                 stats["purges"] += 1
-            time.sleep(1.0 / purge_rate)
+            deadline += 1.0 / purge_rate
+            time.sleep(max(0.0, deadline - time.monotonic()))
 
     t0 = time.time()
     threads = [threading.Thread(target=prefill_worker) for _ in range(8)]
@@ -176,6 +188,17 @@ def main():
               stats["inserts"] / (t2 - t1), stats["purges"],
               lat[len(lat) // 2] * 1e3, lat[len(lat) * 99 // 100] * 1e3,
               lat[-1] * 1e3, nerr))
+    if purge_rate > 0:
+        purge = sorted(purge_latencies) or [0.0]
+        delay = sorted(purge_delays) or [0.0]
+        print("purge target %.1f/s completed %.2f/s; completion p50 %.2f ms "
+              "p95 %.2f ms p99 %.2f ms max %.2f ms; scheduling delay "
+              "p99 %.2f ms max %.2f ms" % (
+                  purge_rate, len(purge_latencies) / (t2 - t1),
+                  purge[len(purge) // 2] * 1e3,
+                  purge[len(purge) * 95 // 100] * 1e3,
+                  purge[len(purge) * 99 // 100] * 1e3, purge[-1] * 1e3,
+                  delay[len(delay) * 99 // 100] * 1e3, delay[-1] * 1e3))
     for kind, items in sorted(errors.items()):
         print("  %s: %d, e.g. %s" % (kind, len(items), "; ".join(items[:3])))
     sys.exit(1 if nerr else 0)

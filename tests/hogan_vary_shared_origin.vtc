@@ -1,0 +1,69 @@
+vtest "hogan: shared Vary keeps missing and empty Origin distinct across restart"
+
+# The encoded Vary bytes include backend request values. Missing Origin and
+# an empty Origin therefore must not share a variant, even when their Vary
+# response headers match exactly.
+server s1 {
+	rxreq
+	expect req.url == "/origin"
+	expect req.http.Origin == <undef>
+	txresp -hdr "Vary: Accept-Encoding, Origin" -hdr "X-Variant: missing" -body "missing"
+	rxreq
+	expect req.url == "/origin"
+	expect req.http.Origin == ""
+	txresp -hdr "Vary: Accept-Encoding, Origin" -hdr "X-Variant: empty" -body "empty"
+	rxreq
+	expect req.url == "/origin"
+	expect req.http.Origin == "https://example.test"
+	txresp -hdr "Vary: Accept-Encoding, Origin" -hdr "X-Variant: value" -body "value"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M" \
+	-vcl+backend {
+		sub vcl_backend_response {
+			set beresp.ttl = 1h;
+		}
+	} -start
+
+client c1 {
+	txreq -url "/origin" -hdr "Accept-Encoding: gzip"
+	rxresp
+	expect resp.http.X-Variant == "missing"
+	expect resp.body == "missing"
+	txreq -url "/origin" -hdr "Accept-Encoding: gzip" -hdr "Origin:"
+	rxresp
+	expect resp.http.X-Variant == "empty"
+	expect resp.body == "empty"
+	txreq -url "/origin" -hdr "Accept-Encoding: gzip" -hdr "Origin: https://example.test"
+	rxresp
+	expect resp.http.X-Variant == "value"
+	expect resp.body == "value"
+} -run
+
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_persist == 3
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+vinyl v1 -stop
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.c_restored == 3
+
+client c2 {
+	txreq -url "/origin" -hdr "Accept-Encoding: gzip"
+	rxresp
+	expect resp.http.X-Variant == "missing"
+	expect resp.body == "missing"
+	txreq -url "/origin" -hdr "Accept-Encoding: gzip" -hdr "Origin:"
+	rxresp
+	expect resp.http.X-Variant == "empty"
+	expect resp.body == "empty"
+	txreq -url "/origin" -hdr "Accept-Encoding: gzip" -hdr "Origin: https://example.test"
+	rxresp
+	expect resp.http.X-Variant == "value"
+	expect resp.body == "value"
+} -run
+
+vinyl v1 -expect MAIN.backend_req == 0
+vinyl v1 -expect MAIN.cache_miss == 0

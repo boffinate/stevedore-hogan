@@ -1,0 +1,83 @@
+vtest "hogan: a rolled-back tagged save does not lose the next id high-water mark"
+
+# test_tag_save_fail fails a tagged save after it has put the primary records
+# and id mark in its WriteBatch. The savepoint rollback must restore the
+# in-memory mark too. The following untagged id 2 then republishes mark
+# 1048578; after /good is deleted and a restart, /after receives that id.
+
+server s1 {
+	rxreq
+	expect req.url == "/failed"
+	txresp -hdr "X-Cache-Tags: foo" -body "failed"
+	rxreq
+	expect req.url == "/good"
+	txresp -body "good"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-p feature=+no_coredump" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_tag_save_fail=${tmpdir}/tagfail" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+		import vtc;
+
+		sub vcl_recv {
+			if (req.method == "PURGE") { return (purge); }
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+		sub vcl_deliver {
+			if (req.http.X-Panic) { vtc.panic("tag save rollback id mark"); }
+		}
+	} -start
+
+shell {touch ${tmpdir}/tagfail}
+client c1 {
+	txreq -url "/failed"
+	rxresp
+	expect resp.body == "failed"
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist_fail > 0
+
+shell {rm ${tmpdir}/tagfail}
+client c1 {
+	txreq -url "/good"
+	rxresp
+	expect resp.body == "good"
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+client c1 {
+	txreq -req PURGE -url "/good"
+	rxresp
+	expect resp.status == 200
+} -run
+vinyl v1 -expect HOGAN.hogan.c_delete == 1
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+server s1 -wait
+vinyl v1 -stop
+
+server s1 {
+	rxreq
+	expect req.url == "/after"
+	txresp -body "after"
+} -start
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.c_restored == 0
+client c1 {
+	txreq -url "/after"
+	rxresp
+	expect resp.body == "after"
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+
+client c1 {
+	txreq -url "/after" -hdr "X-Panic: 1"
+	expect_close
+} -run
+delay 0.5
+vinyl v1 -cliexpect "Hogan = 0x[0-9a-f]+ .id=1048578, " "panic.show"
+vinyl v1 -cliok "panic.clear"
+vinyl v1 -expectexit 0x40

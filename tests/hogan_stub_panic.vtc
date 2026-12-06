@@ -36,7 +36,7 @@ client c1 {
 } -run
 
 delay 0.5
-vinyl v1 -cliexpect "Hogan = 0x[0-9a-f]+ .id=[0-9]+, flags=0x1d, qstate=3, vxid=1002, len=1, vary_len=[1-9][0-9]*, res=0x" "panic.show"
+vinyl v1 -cliexpect "Hogan = 0x[0-9a-f]+ .id=[0-9]+, flags=0x801d, qstate=3, vxid=1002, len=1, vary_ref=[1-9][0-9]*, state=" "panic.show"
 vinyl v1 -cliexpect "Simple = 0x" "panic.show"
 vinyl v1 -cliok "panic.clear"
 vinyl v1 -expectexit 0x40

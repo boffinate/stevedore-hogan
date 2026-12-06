@@ -1,0 +1,36 @@
+Subject: [PATCH] cache: publish objects before visibility and reject dying rushes
+
+A request waiting behind a busy fetch reuses the objcore it received from
+the waiting list. The ordinary lookup path skips OC_F_DYING, but this path
+did not. An invalidation during the fetch could therefore complete before a
+later waiter delivered the rejected result.
+
+OEV_PUBLISH gives extensions a storage-neutral callback before HSH_Unbusy.
+This lets Hogan reject a tagged response sent directly to Transient before it
+can be served; that path cannot call Hogan's stevedore method.
+
+
+Applies to Vinyl 8b4fcbe36.
+
+diff --git a/bin/vinyld/cache/cache_hash.c b/bin/vinyld/cache/cache_hash.c
+--- a/bin/vinyld/cache/cache_hash.c
++++ b/bin/vinyld/cache/cache_hash.c
+@@ -412 +412 @@
+-	    OC_F_FAILED))
++	    OC_F_FAILED|OC_F_DYING))
+diff --git a/bin/vinyld/cache/cache_int.h b/bin/vinyld/cache/cache_int.h
+--- a/bin/vinyld/cache/cache_int.h
++++ b/bin/vinyld/cache/cache_int.h
+@@ -373,2 +373,3 @@
+-
+-#define OEV_MASK (OEV_INSERT|OEV_BANCHG|OEV_TTLCHG|OEV_EXPIRE)
++#define OEV_PUBLISH	(1U<<5)
++
++#define OEV_MASK (OEV_PUBLISH|OEV_INSERT|OEV_BANCHG|OEV_TTLCHG|OEV_EXPIRE)
+diff --git a/bin/vinyld/cache/cache_obj.c b/bin/vinyld/cache/cache_obj.c
+--- a/bin/vinyld/cache/cache_obj.c
++++ b/bin/vinyld/cache/cache_obj.c
+@@ -527,0 +528,3 @@
++	if (!(oc->flags & OC_F_PRIVATE) && oc->boc->state < BOS_STREAM &&
++	    next >= BOS_STREAM && next < BOS_FAILED)
++		ObjSendEvent(wrk, oc, OEV_PUBLISH);

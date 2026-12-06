@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: BSD-2-Clause
+$Module hogan 3 "Hogan disk-backed cache tags"
+$ABI strict
+$Synopsis auto
+
+$Function VOID begin_fetch(STRING store)
+
+Capture the selected store's purge counter before accessing the origin.
+Call in vcl_backend_fetch for every backend attempt. Failure fails the VCL
+operation; a tagged response without a valid capture cannot be reused.
+
+$Function BOOL invalidate(STRING store, STRING tag)
+
+Synchronously invalidate one exact, case-sensitive tag in the named store.
+Return true only after live invalidation and durable recovery-metadata deletion.
+Return false if startup has not completed or the operation could not complete.
+Previously selected responses may finish. A false result may have invalidated
+some objects; retrying is safe.

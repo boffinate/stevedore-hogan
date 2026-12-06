@@ -23,6 +23,8 @@ CFLAGS		?= -O2 -g -fno-omit-frame-pointer
 HOGAN_SRCDIR	:= $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 BUILDDIR	:= $(O)/.build
 LIB		:= $(O)/libhogan.so
+VMOD		:= $(O)/libvmod_hogan.so
+VMODTOOL	:= $(VINYLSRC)/lib/libvcc/vmodtool.py
 VSCTOOL		:= $(VINYLSRC)/lib/libvsc/vsctool.py
 
 # The warning set mirrors what Vinyl's --enable-developer-warnings picks
@@ -58,7 +60,7 @@ ALL_CFLAGS	:= $(CFLAGS) $(DEBUG_DEFS) -std=gnu11 -fPIC -pthread \
 		   -DNOT_IN_A_VMOD $(WFLAGS) $(INCLUDES)
 LDLIBS		:= -lrocksdb
 
-OBJS		:= $(BUILDDIR)/hogan_storage.o $(BUILDDIR)/VSC_hogan.o
+OBJS		:= $(BUILDDIR)/hogan_storage.o $(BUILDDIR)/hogan_tags.o $(BUILDDIR)/hogan_vary.o $(BUILDDIR)/VSC_hogan.o
 
 # Rebuild when the compiler, flags or Vinyl tree change. A library built
 # against another Vinyl tree would load and then misbehave, because Vinyl
@@ -70,7 +72,7 @@ ifneq ($(file <$(FLAGS_STAMP)),$(FLAGS_NOW))
 $(file >$(FLAGS_STAMP),$(FLAGS_NOW))
 endif
 
-all: $(LIB)
+all: $(LIB) $(VMOD)
 
 $(LIB): $(OBJS)
 	$(CC) -shared $(CFLAGS) -pthread -o $@ $(OBJS) $(LDFLAGS) $(LDLIBS)
@@ -80,14 +82,47 @@ $(BUILDDIR)/VSC_hogan.c $(BUILDDIR)/VSC_hogan.h: \
 	cd $(BUILDDIR) && $(PYTHON) $(VSCTOOL) -ch $(HOGAN_SRCDIR)src/VSC_hogan.vsc
 
 $(BUILDDIR)/hogan_storage.o: $(HOGAN_SRCDIR)src/hogan_storage.c \
+	$(HOGAN_SRCDIR)src/hogan_api.h $(HOGAN_SRCDIR)src/hogan_tags.h \
+	$(HOGAN_SRCDIR)src/hogan_vary.h $(HOGAN_SRCDIR)src/hogan_purge.inc \
+	$(HOGAN_SRCDIR)src/hogan_cleanup.inc \
     $(BUILDDIR)/VSC_hogan.h $(FLAGS_STAMP)
+	$(CC) $(ALL_CFLAGS) -c -o $@ $<
+
+$(BUILDDIR)/hogan_tags.o: $(HOGAN_SRCDIR)src/hogan_tags.c \
+    $(HOGAN_SRCDIR)src/hogan_tags.h $(FLAGS_STAMP)
+	$(CC) $(ALL_CFLAGS) -c -o $@ $<
+
+$(BUILDDIR)/hogan_vary.o: $(HOGAN_SRCDIR)src/hogan_vary.c \
+    $(HOGAN_SRCDIR)src/hogan_vary.h $(FLAGS_STAMP)
 	$(CC) $(ALL_CFLAGS) -c -o $@ $<
 
 $(BUILDDIR)/VSC_hogan.o: $(BUILDDIR)/VSC_hogan.c $(BUILDDIR)/VSC_hogan.h \
     $(FLAGS_STAMP)
 	$(CC) $(ALL_CFLAGS) -c -o $@ $<
 
-clean:
-	rm -rf $(BUILDDIR) $(LIB)
+$(BUILDDIR)/vcc_hogan_if.c $(BUILDDIR)/vcc_hogan_if.h &: \
+    $(HOGAN_SRCDIR)src/vmod_hogan.vcc $(VMODTOOL) $(FLAGS_STAMP)
+	cd $(BUILDDIR) && $(PYTHON) $(VMODTOOL) -o vcc_hogan_if $(HOGAN_SRCDIR)src/vmod_hogan.vcc
 
-.PHONY: all clean
+$(BUILDDIR)/vmod_hogan.o: $(HOGAN_SRCDIR)src/vmod_hogan.c \
+    $(HOGAN_SRCDIR)src/hogan_api.h $(BUILDDIR)/vcc_hogan_if.h $(FLAGS_STAMP)
+	$(CC) $(ALL_CFLAGS) -c -o $@ $<
+
+$(BUILDDIR)/vcc_hogan_if.o: $(BUILDDIR)/vcc_hogan_if.c \
+    $(BUILDDIR)/vcc_hogan_if.h $(FLAGS_STAMP)
+	$(CC) $(ALL_CFLAGS) -c -o $@ $<
+
+$(VMOD): $(BUILDDIR)/vmod_hogan.o $(BUILDDIR)/vcc_hogan_if.o
+	$(CC) -shared $(CFLAGS) -pthread -o $@ $^ $(LDFLAGS)
+
+PREFIX ?= /usr/local
+VMODDIR ?= $(PREFIX)/lib/vinyl/vmods
+install: all
+	install -d $(DESTDIR)$(PREFIX)/lib $(DESTDIR)$(VMODDIR)
+	install -m 755 $(LIB) $(DESTDIR)$(PREFIX)/lib/libhogan.so
+	install -m 755 $(VMOD) $(DESTDIR)$(VMODDIR)/libvmod_hogan.so
+
+clean:
+	rm -rf $(BUILDDIR) $(LIB) $(VMOD)
+
+.PHONY: all clean install

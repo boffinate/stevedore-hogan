@@ -16,7 +16,7 @@
 #   HOGAN_ASAN          set to 1 to build Vinyl and hogan with
 #                       AddressSanitizer and run the tests under it
 #   HOGAN_REBUILD_VINYL set to 1 to discard the cached Vinyl build
-#   HOGAN_IMAGE         image tag (default: hogan-build:latest)
+#   HOGAN_IMAGE         image tag (default: hogan-build-tags:latest)
 #   HOGAN_SHELL         set to 1 to get a shell in the container instead
 #
 # The Vinyl build is cached under .work/ (bind-mounted at the same path in
@@ -31,12 +31,24 @@
 # goes to .work/hogan-asan, so the tree's libhogan.so is left alone. ASan
 # writes its reports to .work/asan-logs/<run>/, and the run fails if any
 # appear, even when every test passed.
+# Production (HOGAN_DEBUG=0) goes to .work/hogan-production; debug,
+# production and ASan objects and shared libraries remain isolated.
 
 set -eu
 
 HOGAN_DIR=$(cd "$(dirname "$0")/.." && pwd)
-IMAGE=${HOGAN_IMAGE:-hogan-build:latest}
+IMAGE=${HOGAN_IMAGE:-hogan-build-tags:latest}
 VINYL_COMMIT=8b4fcbe36
+VINYL_PATCH_DIR=$HOGAN_DIR/patches/vinyl
+VINYL_PATCH=$VINYL_PATCH_DIR/0001-hash-reject-dying-rushed-objects.patch
+
+if [ ! -f "$VINYL_PATCH" ]; then
+	echo "missing required Vinyl patch: $VINYL_PATCH" >&2
+	exit 2
+fi
+
+VINYL_PATCH_ID=$(find "$VINYL_PATCH_DIR" -type f -exec sha256sum {} \; | \
+    LC_ALL=C sort | sha256sum | awk '{print $1}')
 
 if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
 	docker build -f "$HOGAN_DIR/docker/build.Dockerfile" \
@@ -53,6 +65,7 @@ exec docker run --rm \
     -v "$HOGAN_DIR:/hogan" \
     -w /hogan \
     -e VINYL_COMMIT="$VINYL_COMMIT" \
+	-e VINYL_PATCH_ID="$VINYL_PATCH_ID" \
     -e HOGAN_TESTS="${HOGAN_TESTS:-}" \
     -e HOGAN_VTC_ARGS="${HOGAN_VTC_ARGS:-}" \
     -e HOGAN_VTC_JOBS="${HOGAN_VTC_JOBS:-4}" \
@@ -72,12 +85,15 @@ else
 	SFX=
 	VINYL_CONF=
 	OUT=/hogan
+	if [ "$HOGAN_DEBUG" = 0 ]; then
+		OUT=$W/hogan-production
+	fi
 	VTC_TIMEOUT=300
 fi
 SRC=$W/vinyl-src$SFX
 BLD=$W/vinyl-build$SFX
 PFX=$W/vinyl-prefix$SFX
-STAMP=$BLD/.hogan-installed-$VINYL_COMMIT
+STAMP=$BLD/.hogan-installed-$VINYL_COMMIT-$VINYL_PATCH_ID
 
 if [ "$HOGAN_REBUILD_VINYL" = 1 ]; then
 	rm -rf "$SRC" "$BLD" "$PFX"
@@ -87,6 +103,11 @@ if [ ! -f "$STAMP" ]; then
 	echo "=== building Vinyl $VINYL_COMMIT$SFX (cached in $BLD)"
 	rm -rf "$SRC" "$BLD" "$PFX"
 	cp -a "$W/vinyl-$VINYL_COMMIT" "$SRC"
+	# The Docker seed is a copy-on-write worktree, whose .git indirection
+	# names a host path, so apply the patch rather than using git apply.
+	for p in /hogan/patches/vinyl/*.patch; do
+		patch -d "$SRC" -p1 < "$p"
+	done
 	(cd "$SRC" && ./autogen.sh >/dev/null)
 	# An out-of-tree build cannot generate vtest2 version.h itself.
 	make -C "$SRC/bin/vinyltest/vtest2" version.h
@@ -147,7 +168,8 @@ export PATH="$PFX/sbin:$PFX/bin:$PATH"
 # default 1 MB log buffer overflows on the multi-megabyte body dumps.
 rc=0
 vinyltest -k -b 128M -j"$HOGAN_VTC_JOBS" -t "$VTC_TIMEOUT" \
-    ${HOGAN_VTC_ARGS:--q} -Dlibhogan="$OUT/libhogan.so" $TESTS || rc=$?
+    ${HOGAN_VTC_ARGS:--q} -Dlibhogan="$OUT/libhogan.so" \
+    -Dvmodhogan="$OUT/libvmod_hogan.so" $TESTS || rc=$?
 
 if [ "$HOGAN_ASAN" = 1 ]; then
 	if [ -n "$(ls -A "$ASAN_LOG")" ]; then

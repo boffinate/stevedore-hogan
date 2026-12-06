@@ -1,0 +1,65 @@
+vtest "hogan: a purge rejects a tagged fetch that crossed its generation"
+
+# The first request starts before the purge and may finish with its origin
+# response. The waiter arrives after invalidate() returns, while the old fetch
+# is still busy, so hsh_rush_match must reject OC_F_DYING and fetch generation
+# validation must prevent publication of the old result.
+
+barrier b_release cond 2
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	barrier b_release sync
+	txresp -hdr "X-Cache-Tags: foo" -body "old"
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: foo" -body "new"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.url == "/invalidate") {
+				if (hogan.invalidate("hogan", "foo")) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch {
+			hogan.begin_fetch("hogan");
+		}
+		sub vcl_backend_response {
+			set beresp.ttl = 1h;
+		}
+	} -start
+
+client coriginator {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "old"
+} -start
+
+client cpurge {
+	txreq -url "/invalidate"
+	rxresp
+	expect resp.status == 200
+} -run
+
+client cwaiter {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "new"
+} -start
+
+barrier b_release sync
+client coriginator -wait
+client cwaiter -wait
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 2
+vinyl v1 -vsc HOGAN.*

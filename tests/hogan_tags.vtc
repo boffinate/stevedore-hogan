@@ -1,0 +1,73 @@
+vtest "hogan: exact response-header tags are durable purge keys"
+
+# Tags are RFC-token values split only on commas. They are case-sensitive:
+# invalidating foo removes /a, BAR does not remove /b tagged Bar, and a
+# prefix has no special meaning.
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: foo, Bar" -hdr "X-Generation: a-1" -body "a-1"
+	rxreq
+	expect req.url == "/b"
+	txresp -hdr "X-Cache-Tags: Bar" -hdr "X-Generation: b-1" -body "b-1"
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: foo" -hdr "X-Generation: a-2" -body "a-2"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.url ~ "^/invalidate/") {
+				if (hogan.invalidate("hogan", regsub(req.url, "^/invalidate/", ""))) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch {
+			hogan.begin_fetch("hogan");
+		}
+		sub vcl_backend_response {
+			set beresp.ttl = 1h;
+		}
+	} -start
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "a-1"
+	txreq -url "/b"
+	rxresp
+	expect resp.body == "b-1"
+
+	txreq -url "/invalidate/fo"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "a-1"
+
+	txreq -url "/invalidate/foo"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "a-2"
+
+	txreq -url "/invalidate/BAR"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/b"
+	rxresp
+	expect resp.body == "b-1"
+} -run
+
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 3
+vinyl v1 -vsc HOGAN.*

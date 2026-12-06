@@ -1,0 +1,71 @@
+vtest "hogan: tag publication and invalidation stay within the selected store"
+
+# Both stores use the same header name and the same tag. The OEV_PUBLISH
+# subscriber for B must ignore an object physically allocated by A; after
+# invalidating foo in A, B's object remains a hit while A refetches.
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: foo" -body "a-1"
+	rxreq
+	expect req.url == "/b"
+	txresp -hdr "X-Cache-Tags: foo" -body "b-1"
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: foo" -body "a-2"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-sA=hogan,${tmpdir}/a.db,16M,tags=X-Cache-Tags" \
+	-arg "-sB=hogan,${tmpdir}/b.db,16M,tags=X-Cache-Tags" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.url == "/invalidate-a") {
+				if (hogan.invalidate("A", "foo")) { return (synth(200)); }
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch {
+			if (bereq.url == "/a") {
+				hogan.begin_fetch("A");
+			} else {
+				hogan.begin_fetch("B");
+			}
+		}
+		sub vcl_backend_response {
+			set beresp.ttl = 1h;
+			if (bereq.url == "/a") {
+				set beresp.storage = storage.A;
+			} else {
+				set beresp.storage = storage.B;
+			}
+		}
+	} -start
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "a-1"
+	txreq -url "/b"
+	rxresp
+	expect resp.body == "b-1"
+	txreq -url "/invalidate-a"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/b"
+	rxresp
+	expect resp.body == "b-1"
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "a-2"
+} -run
+
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 3
+vinyl v1 -expect HOGAN.A.c_persist == 2
+vinyl v1 -expect HOGAN.B.c_persist == 1
+vinyl v1 -vsc HOGAN.*
