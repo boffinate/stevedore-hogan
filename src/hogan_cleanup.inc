@@ -38,7 +38,10 @@ hogan_tag_cleanup_live(uint64_t id, void *priv)
 }
 
 /* A timed condition wait keeps shutdown prompt while preventing a damaged
- * index from monopolising a background worker or RocksDB's write group. */
+ * index from monopolising a background worker or RocksDB's write group. It
+ * runs to its deadline whatever else signals, so the pause between batches
+ * still paces a sweep, and deletes committed within the pause before a sweep
+ * share it. */
 static int
 hogan_tag_cleanup_wait(struct hogan_sc *sc, unsigned pause)
 {
@@ -53,12 +56,47 @@ hogan_tag_cleanup_wait(struct hogan_sc *sc, unsigned pause)
 		deadline.tv_nsec -= 1000000000;
 	}
 	PTOK(pthread_mutex_lock(&sc->tag_cleanup_mtx));
-	if (!sc->tag_cleanup_stop) {
+	while (!sc->tag_cleanup_stop) {
 		r = pthread_cond_timedwait(&sc->tag_cleanup_cond,
 		    &sc->tag_cleanup_mtx, &deadline);
-		if (r != 0 && r != ETIMEDOUT)
-			PTOK(r);
+		if (r == ETIMEDOUT)
+			break;
+		PTOK(r);
 	}
+	r = sc->tag_cleanup_stop;
+	PTOK(pthread_mutex_unlock(&sc->tag_cleanup_mtx));
+	return (r);
+}
+
+static uint64_t
+hogan_tag_cleanup_gen(struct hogan_sc *sc)
+{
+	uint64_t gen;
+
+	PTOK(pthread_mutex_lock(&sc->tag_cleanup_mtx));
+	gen = sc->tag_cleanup_gen;
+	PTOK(pthread_mutex_unlock(&sc->tag_cleanup_mtx));
+	return (gen);
+}
+
+/* Sleep until a primary delete commits after gen was read, with no timeout:
+ * a sweep costs a metadata Get per membership, and repeating it over an
+ * unchanged index was the main CPU cost of tags on warm hits. Every snapshot
+ * of the sweep that began by reading gen contains each delete counted in it,
+ * so that sweep has removed their memberships. A delete counted later is
+ * committed before the count moves, so the next sweep's snapshots contain it
+ * too. */
+static int
+hogan_tag_cleanup_sleep(struct hogan_sc *sc, uint64_t gen)
+{
+	int r;
+
+	PTOK(pthread_mutex_lock(&sc->tag_cleanup_mtx));
+	sc->tag_cleanup_idle = 1;
+	while (!sc->tag_cleanup_stop && sc->tag_cleanup_gen == gen)
+		PTOK(pthread_cond_wait(&sc->tag_cleanup_cond,
+		    &sc->tag_cleanup_mtx));
+	sc->tag_cleanup_idle = 0;
 	r = sc->tag_cleanup_stop;
 	PTOK(pthread_mutex_unlock(&sc->tag_cleanup_mtx));
 	return (r);
@@ -107,16 +145,28 @@ hogan_tag_cleanup(struct worker *wrk, void *priv)
 	rocksdb_writebatch_t *wb;
 	char *err;
 	unsigned pause = HOGAN_TAG_CLEANUP_PAUSE_US;
-	int rc;
+	uint64_t gen = 0;
+	int rc, swept = 0;
 
 	(void)wrk;
+	/* The first sweep after the loader is unconditional: it covers the
+	 * loader's own deletes and memberships a crash left behind. */
 	for (;;) {
+		if (swept) {
+			if (hogan_tag_cleanup_sleep(sc, gen))
+				break;
+			swept = 0;
+			pause = HOGAN_TAG_CLEANUP_PAUSE_US;
+		}
 		if (hogan_tag_cleanup_wait(sc, pause))
 			break;
 		if (!__atomic_load_n(&sc->tag_load_ready, __ATOMIC_ACQUIRE)) {
 			pause = HOGAN_TAG_CLEANUP_PAUSE_US;
 			continue;
 		}
+		/* Before the sweep's first snapshot. */
+		if (cursor.key == NULL)
+			gen = hogan_tag_cleanup_gen(sc);
 		memset(&run, 0, sizeof run);
 		run.sc = sc;
 		snapshot = rocksdb_create_snapshot(sc->db);
@@ -166,7 +216,10 @@ hogan_tag_cleanup(struct worker *wrk, void *priv)
 		rocksdb_writebatch_destroy(wb);
 		if (rc == 0) {
 			hogan_tag_cursor_fini(&cursor);
-			pause = HOGAN_TAG_CLEANUP_PAUSE_US;
+#ifdef HOGAN_DEBUG
+			hogan_test_gate(sc->test_tag_cleanup_gate);
+#endif
+			swept = 1;
 		} else
 			pause = HOGAN_TAG_CLEANUP_ACTIVE_PAUSE_US;
 	}

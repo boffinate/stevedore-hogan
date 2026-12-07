@@ -34,6 +34,7 @@ Built-in disk tags are described in [docs/disk-tags.md](docs/disk-tags.md), incl
 | `test_export_delay=<µs>` | off | Test builds only: sleep this long at the start of every ban list export, after Vinyl has taken its snapshot of the list. |
 | `test_meta_delay=<µs>` | off | Test builds only: sleep this long in a TTL or ban event that changes the saved metadata, between its first check and the second one it makes before queueing. |
 | `test_load_gate=<path>` | off | Test builds only: while the file exists, the loader waits before each saved object after the first. `<path>.held` is created when it starts waiting. |
+| `test_tag_cleanup_gate=<path>` | off | Test builds only: while the file exists, the tag cleanup worker waits after each complete sweep, before it decides whether to sleep. `<path>.held` is created when it starts waiting. |
 | `test_save_gate=<path>` | off | Test builds only: while the file exists, the writer's copy of a new object waits between reading the object's ban and taking its metadata lock. `<path>.held` is created when a copy starts waiting. |
 | `test_nofile=<n>` | off | Test builds only: set the open file limit to *n* (at least 64) instead of raising it. |
 | `test_write_gate=<path>` | off | Test builds only: while the file exists, every batch write waits before it is made, so the queue fills. `<path>.held` is created when a write starts waiting. |

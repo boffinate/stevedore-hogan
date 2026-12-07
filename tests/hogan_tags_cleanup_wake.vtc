@@ -1,0 +1,94 @@
+vtest "hogan: expiry, URL purge and a cap nuke each wake tag cleanup"
+
+# The cleanup worker sleeps until a primary delete commits. Each way an object
+# is deleted other than a tag purge must wake it, so that the object's single
+# membership goes without any later delete or tag purge.
+
+server s1 {
+	rxreq
+	expect req.url == "/e"
+	txresp -hdr "X-Cache-Tags: e" -body "e-1"
+	rxreq
+	expect req.url == "/p"
+	txresp -hdr "X-Cache-Tags: p" -body "p-1"
+	rxreq
+	expect req.url == "/n1"
+	txresp -hdr "X-Cache-Tags: n1" -body "n1-1"
+	rxreq
+	expect req.url == "/n2"
+	txresp -hdr "X-Cache-Tags: n2" -body "n2-1"
+	rxreq
+	expect req.url == "/n3"
+	txresp -hdr "X-Cache-Tags: n3" -body "n3-1"
+} -start
+
+# shortlived=0: otherwise /e's 1 s TTL sends it to Transient.
+vinyl v1 -jail "-jnone" \
+	-arg "-pshortlived=0" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,objects=2" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.method == "PURGE") {
+				return (purge);
+			}
+		}
+		sub vcl_backend_fetch {
+			hogan.begin_fetch("hogan");
+		}
+		sub vcl_backend_response {
+			set beresp.grace = 0s;
+			set beresp.keep = 0s;
+			if (bereq.url == "/e") {
+				set beresp.ttl = 1s;
+			} else {
+				set beresp.ttl = 1h;
+			}
+		}
+	} -start
+
+client c1 {
+	txreq -url "/e"
+	rxresp
+	expect resp.body == "e-1"
+	txreq -url "/p"
+	rxresp
+	expect resp.body == "p-1"
+} -run
+vinyl v1 -expect HOGAN.hogan.c_tag_save == 2
+
+# Expiry.
+delay 2
+vinyl v1 -expect HOGAN.hogan.c_delete == 1
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_delete == 1
+
+# URL purge.
+client c1 {
+	txreq -req PURGE -url "/p"
+	rxresp
+	expect resp.status == 200
+} -run
+vinyl v1 -expect HOGAN.hogan.c_delete == 2
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_delete == 2
+
+# A cap nuke: /n3 takes the store over objects=2 and /n1 goes.
+client c1 {
+	txreq -url "/n1"
+	rxresp
+	expect resp.body == "n1-1"
+	txreq -url "/n2"
+	rxresp
+	expect resp.body == "n2-1"
+	txreq -url "/n3"
+	rxresp
+	expect resp.body == "n3-1"
+} -run
+vinyl v1 -expect HOGAN.hogan.c_cap_nuke_objects == 1
+vinyl v1 -expect HOGAN.hogan.c_delete == 3
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_delete == 3
+
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 5
+vinyl v1 -vsc HOGAN.*

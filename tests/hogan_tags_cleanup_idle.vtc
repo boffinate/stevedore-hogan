@@ -1,0 +1,90 @@
+vtest "hogan: tag cleanup sweeps only after a primary delete"
+
+# Saves and hits never make a membership stale, so the cleanup worker must not
+# scan while only they happen. A tag purge commits two deletes: its metadata
+# delete, then /c's records when the killed object is freed. They share one
+# sweep of the six memberships when the free lands within the 100 ms pause,
+# and take a second sweep of the remaining four when it does not. After that
+# the worker sleeps again.
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: a, site" -body "a-1"
+	rxreq
+	expect req.url == "/b"
+	txresp -hdr "X-Cache-Tags: b, site" -body "b-1"
+	rxreq
+	expect req.url == "/c"
+	txresp -hdr "X-Cache-Tags: c, site" -body "c-1"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.url == "/invalidate") {
+				if (hogan.invalidate("hogan", req.http.X-Purge-Tag)) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch {
+			hogan.begin_fetch("hogan");
+		}
+		sub vcl_backend_response {
+			set beresp.ttl = 1h;
+		}
+	} -start
+
+# The first sweep after the loader runs over the empty index.
+delay 1
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "a-1"
+	txreq -url "/b"
+	rxresp
+	expect resp.body == "b-1"
+	txreq -url "/c"
+	rxresp
+	expect resp.body == "c-1"
+} -run
+vinyl v1 -expect HOGAN.hogan.c_tag_save == 3
+
+client c2 -repeat 20 {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "a-1"
+	delay 0.05
+} -run
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_scan == 0
+
+client c1 {
+	txreq -url "/invalidate" -hdr "X-Purge-Tag: c"
+	rxresp
+	expect resp.status == 200
+} -run
+vinyl v1 -expect HOGAN.hogan.c_delete == 1
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_delete == 2
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_scan >= 6
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_scan <= 10
+
+client c3 -repeat 20 {
+	txreq -url "/b"
+	rxresp
+	expect resp.body == "b-1"
+	delay 0.05
+} -run
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_scan >= 6
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_scan <= 10
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_delete == 2
+
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 3
+vinyl v1 -vsc HOGAN.*

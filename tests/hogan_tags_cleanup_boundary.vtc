@@ -1,0 +1,77 @@
+vtest "hogan: a delete committed as a sweep ends still gets a sweep"
+
+# The gate holds the cleanup worker after its first, empty sweep and before it
+# decides whether to sleep. A tag purge commits there, after the sweep read the
+# delete count and after its last snapshot. The worker must see the count move
+# and sweep again rather than sleep with the stale membership left behind.
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: foo" -body "a-1"
+	rxreq
+	expect req.url == "/b"
+	txresp -hdr "X-Cache-Tags: bar" -body "b-1"
+} -start
+
+shell {touch ${tmpdir}/gate}
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_tag_cleanup_gate=${tmpdir}/gate" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.url == "/invalidate") {
+				if (hogan.invalidate("hogan", "foo")) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch {
+			hogan.begin_fetch("hogan");
+		}
+		sub vcl_backend_response {
+			set beresp.ttl = 1h;
+		}
+	} -start
+
+shell {
+	for n in $(seq 1 250); do
+		test -f ${tmpdir}/gate.held && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "a-1"
+	txreq -url "/b"
+	rxresp
+	expect resp.body == "b-1"
+	txreq -url "/invalidate"
+	rxresp
+	expect resp.status == 200
+} -run
+
+# Held at the gate, the worker has not looked at the purge yet. Both of its
+# deletes, the metadata and then /a's records once freed, land while it is
+# held, so one sweep follows.
+vinyl v1 -expect HOGAN.hogan.c_delete == 1
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_scan == 0
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_delete == 0
+
+shell {rm ${tmpdir}/gate}
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_delete == 1
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_scan == 2
+
+# Then it sleeps: no further sweep of bar's live membership.
+delay 1
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_scan == 2
+
+server s1 -wait
+vinyl v1 -vsc HOGAN.*
