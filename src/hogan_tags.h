@@ -70,4 +70,11 @@ int hogan_tags_collect(struct hogan_tags *, const struct rocksdb_readoptions_t *
     const struct rocksdb_snapshot_t *, struct rocksdb_writebatch_t *,
     size_t, struct hogan_tag_cursor *, hogan_tag_live_f *, void *, char **);
 
+/* Remove both directions of one id's memberships, found through its reverse
+ * entries in snap, adding at most limit memberships to the batch. The caller
+ * must already know the id is dead. Returns 1 when more remain for a later
+ * batch and snapshot, 0 when none do, -1 on error. */
+int hogan_tags_collect_id(struct hogan_tags *, const struct rocksdb_snapshot_t *,
+    struct rocksdb_writebatch_t *, uint64_t, size_t, size_t *, char **);
+
 #endif

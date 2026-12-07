@@ -1,0 +1,96 @@
+vtest "hogan: tag cleanup after a purge that met a pending save"
+
+# A-1's save is held at the writer when foo's purge arrives, so the purge
+# meets an id with no committed records. Whether the save is then refused or
+# written and deleted, a-1 must leave no membership behind, and a-2, which
+# replaces it with the same tag, must keep its own.
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: foo" -body "a-1"
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: foo" -body "a-2"
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: foo" -body "a-3"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_write_gate=${tmpdir}/gate" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.url == "/invalidate") {
+				if (hogan.invalidate("hogan", req.http.X-Purge-Tag)) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch {
+			hogan.begin_fetch("hogan");
+		}
+		sub vcl_backend_response {
+			set beresp.ttl = 1h;
+		}
+	} -start
+
+shell {touch ${tmpdir}/gate}
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "a-1"
+} -run
+shell {
+	for n in $(seq 1 250); do
+		test -f ${tmpdir}/gate.held && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
+
+client cpurge {
+	txreq -url "/invalidate" -hdr "X-Purge-Tag: foo"
+	rxresp
+	expect resp.status == 200
+} -start
+shell {sleep 0.1; test -f ${tmpdir}/gate.held}
+shell {rm ${tmpdir}/gate}
+client cpurge -wait
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "a-2"
+} -run
+
+# Each object here has one tag, so the index holds one membership per saved
+# tagged object not yet cleaned up. Only a-2's may remain.
+shell {
+	for n in $(seq 1 250); do
+		saved=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.c_tag_save | awk '{print $2}')
+		gone=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.c_tag_cleanup_delete | awk '{print $2}')
+		queued=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_queue_items | awk '{print $2}')
+		test "$queued" = 0 && test $((saved - gone)) = 1 && exit 0
+		sleep 0.02
+	done
+	vinylstat -n ${v1_name} -1 -f HOGAN.hogan.*
+	exit 1
+}
+
+client c1 {
+	txreq -url "/invalidate" -hdr "X-Purge-Tag: foo"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "a-3"
+} -run
+
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 3
+vinyl v1 -vsc HOGAN.*

@@ -1,0 +1,84 @@
+vtest "hogan: a sweep request counted as a sweep ends gets another sweep"
+
+# With a one-id queue, foo's purge fills the queue and the rest of the deletes
+# become requests for a full sweep. They are counted while the gate holds the
+# worker after its first, empty sweep, before it records which requests that
+# sweep covered. It must not count these: its snapshots predate them, so bar's
+# stale membership needs another sweep.
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: foo" -body "a-1"
+	rxreq
+	expect req.url == "/b"
+	txresp -hdr "X-Cache-Tags: bar" -body "b-1"
+	rxreq
+	expect req.url == "/c"
+	txresp -hdr "X-Cache-Tags: keep" -body "c-1"
+} -start
+
+shell {touch ${tmpdir}/gate}
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_tag_cleanup_ring=1,test_tag_sweep_gate=${tmpdir}/gate" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.url == "/invalidate") {
+				if (hogan.invalidate("hogan", req.http.X-Purge-Tag)) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch {
+			hogan.begin_fetch("hogan");
+		}
+		sub vcl_backend_response {
+			set beresp.ttl = 1h;
+		}
+	} -start
+
+shell {
+	for n in $(seq 1 250); do
+		test -f ${tmpdir}/gate.held && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "a-1"
+	txreq -url "/b"
+	rxresp
+	expect resp.body == "b-1"
+	txreq -url "/c"
+	rxresp
+	expect resp.body == "c-1"
+	txreq -url "/invalidate" -hdr "X-Purge-Tag: foo"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/invalidate" -hdr "X-Purge-Tag: bar"
+	rxresp
+	expect resp.status == 200
+} -run
+vinyl v1 -expect HOGAN.hogan.c_delete == 2
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_overflow >= 2
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_delete == 0
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_sweep == 0
+
+shell {rm ${tmpdir}/gate}
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_sweep == 2
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_delete == 2
+
+delay 1
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_sweep == 2
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_delete == 2
+
+server s1 -wait
+vinyl v1 -vsc HOGAN.*

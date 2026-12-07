@@ -673,6 +673,21 @@
 	:level:	info
 	:oneliner:	Stale reverse tag memberships removed by the cleanup worker
 
+.. vinyl_vsc:: c_tag_cleanup_ids
+	:type:	counter
+	:level:	diag
+	:oneliner:	Deleted object ids the cleanup worker took from its queue
+
+.. vinyl_vsc:: c_tag_cleanup_overflow
+	:type:	counter
+	:level:	info
+	:oneliner:	Deleted object ids left to a full sweep because the cleanup queue was full
+
+.. vinyl_vsc:: c_tag_cleanup_sweep
+	:type:	counter
+	:level:	diag
+	:oneliner:	Complete sweeps of the tag index by the cleanup worker
+
 .. vinyl_vsc:: c_tag_purge_complete
 	:type:	counter
 	:level:	info

@@ -1,0 +1,60 @@
+vtest "hogan: a failed read for a queued id falls back to a full sweep"
+
+# While the file exists, the worker's reads for queued ids fail. Foo's purged
+# id is dropped, and only the full sweep that the failure requests can remove
+# its stale membership.
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: foo" -body "a-1"
+	rxreq
+	expect req.url == "/b"
+	txresp -hdr "X-Cache-Tags: keep" -body "b-1"
+} -start
+
+shell {touch ${tmpdir}/fail}
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_tag_cleanup_read_fail=${tmpdir}/fail" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.url == "/invalidate") {
+				if (hogan.invalidate("hogan", req.http.X-Purge-Tag)) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch {
+			hogan.begin_fetch("hogan");
+		}
+		sub vcl_backend_response {
+			set beresp.ttl = 1h;
+		}
+	} -start
+
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_sweep == 1
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "a-1"
+	txreq -url "/b"
+	rxresp
+	expect resp.body == "b-1"
+	txreq -url "/invalidate" -hdr "X-Purge-Tag: foo"
+	rxresp
+	expect resp.status == 200
+} -run
+vinyl v1 -expect HOGAN.hogan.c_delete == 1
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_delete == 1
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_sweep >= 2
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_scan >= 2
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_ids == 0
+
+server s1 -wait
+vinyl v1 -vsc HOGAN.*

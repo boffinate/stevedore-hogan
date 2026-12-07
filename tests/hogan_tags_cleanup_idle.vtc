@@ -1,11 +1,10 @@
-vtest "hogan: tag cleanup sweeps only after a primary delete"
+vtest "hogan: tag cleanup removes a deleted object's memberships without a sweep"
 
-# Saves and hits never make a membership stale, so the cleanup worker must not
-# scan while only they happen. A tag purge commits two deletes: its metadata
-# delete, then /c's records when the killed object is freed. They share one
-# sweep of the six memberships when the free lands within the 100 ms pause,
-# and take a second sweep of the remaining four when it does not. After that
-# the worker sleeps again.
+# Saves and hits never make a membership stale, so the cleanup worker must do
+# nothing while only they happen. A tag purge deletes /c's metadata, then its
+# records when the killed object is freed. Each queues /c's id, and the worker
+# removes /c's two memberships through its reverse entries, leaving the four
+# live ones unread. The only sweep is the first, over the empty index.
 
 server s1 {
 	rxreq
@@ -41,8 +40,7 @@ vinyl v1 -jail "-jnone" \
 		}
 	} -start
 
-# The first sweep after the loader runs over the empty index.
-delay 1
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_sweep == 1
 
 client c1 {
 	txreq -url "/a"
@@ -72,8 +70,8 @@ client c1 {
 } -run
 vinyl v1 -expect HOGAN.hogan.c_delete == 1
 vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_delete == 2
-vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_scan >= 6
-vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_scan <= 10
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_ids >= 1
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_scan == 0
 
 client c3 -repeat 20 {
 	txreq -url "/b"
@@ -81,8 +79,8 @@ client c3 -repeat 20 {
 	expect resp.body == "b-1"
 	delay 0.05
 } -run
-vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_scan >= 6
-vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_scan <= 10
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_scan == 0
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_sweep == 1
 vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_delete == 2
 
 server s1 -wait

@@ -1,0 +1,74 @@
+vtest "hogan: a tag purge's memberships go while a reader still holds the object"
+
+# The second request for /a holds the object in vcl_deliver. Foo's purge kills
+# it and deletes its metadata, but its records are deleted only when the
+# reader lets go. The memberships must not wait for that: the metadata delete
+# itself queues the id.
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: foo, site" -body "a-1"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+		import vtc;
+
+		sub vcl_recv {
+			if (req.url == "/invalidate") {
+				if (hogan.invalidate("hogan", req.http.X-Purge-Tag)) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch {
+			hogan.begin_fetch("hogan");
+		}
+		sub vcl_backend_response {
+			set beresp.ttl = 1h;
+		}
+		sub vcl_deliver {
+			if (req.http.X-Hold) {
+				vtc.sleep(3s);
+			}
+		}
+	} -start
+
+# The first sweep, over the empty index.
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_sweep == 1
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "a-1"
+} -run
+
+client c2 {
+	txreq -url "/a" -hdr "X-Hold: 1"
+	rxresp
+	expect resp.status == 200
+	expect resp.body == "a-1"
+} -start
+delay 0.5
+
+client c3 {
+	txreq -url "/invalidate" -hdr "X-Purge-Tag: foo"
+	rxresp
+	expect resp.status == 200
+} -run
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_delete == 2
+vinyl v1 -expect HOGAN.hogan.c_delete == 0
+
+client c2 -wait
+vinyl v1 -expect HOGAN.hogan.c_delete == 1
+delay 0.5
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_delete == 2
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_scan == 0
+
+server s1 -wait
+vinyl v1 -vsc HOGAN.*

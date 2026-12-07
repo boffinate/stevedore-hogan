@@ -333,6 +333,62 @@ hogan_tags_collect(struct hogan_tags *ht, const rocksdb_readoptions_t *base,
 	return (rc);
 }
 
+int
+hogan_tags_collect_id(struct hogan_tags *ht, const rocksdb_snapshot_t *snap,
+    rocksdb_writebatch_t *wb, uint64_t id, size_t limit, size_t *removed,
+    char **err)
+{
+	rocksdb_readoptions_t *ro;
+	rocksdb_iterator_t *it;
+	unsigned char lo[1 + HT_ID_LEN], hi[1 + HT_ID_LEN];
+	size_t kl, n = 0;
+	int rc = 0;
+
+	if (err != NULL) *err = NULL;
+	lo[0] = HT_OBJECT_PREFIX;
+	ht_id(lo + 1, id);
+	/* Without a bound the iterator would step through the tombstones that
+	 * earlier collections left under the following ids. */
+	if (id == UINT64_MAX) {
+		hi[0] = HT_OBJECT_PREFIX + 1;
+		ht_id(hi + 1, 0);
+	} else {
+		hi[0] = HT_OBJECT_PREFIX;
+		ht_id(hi + 1, id + 1);
+	}
+	ro = rocksdb_readoptions_create();
+	rocksdb_readoptions_set_snapshot(ro, snap);
+	rocksdb_readoptions_set_iterate_upper_bound(ro, (char *)hi, sizeof hi);
+	it = rocksdb_create_iterator_cf(ht->db, ro, ht->object_tags);
+	rocksdb_iter_seek(it, (char *)lo, sizeof lo);
+	while (rocksdb_iter_valid(it) && n < limit) {
+		const unsigned char *k = (const unsigned char *)rocksdb_iter_key(it, &kl);
+		uint32_t tl;
+		if (kl < sizeof lo + 4 || memcmp(k, lo, sizeof lo) != 0) { rc = -1; break; }
+		tl = ((uint32_t)k[9] << 24) | ((uint32_t)k[10] << 16) |
+		    ((uint32_t)k[11] << 8) | k[12];
+		if (kl != sizeof lo + 4 + (size_t)tl) { rc = -1; break; }
+		struct hogan_tag t = { k + sizeof lo + 4, tl };
+		size_t tkl;
+		unsigned char *tk = ht_tag_key(&t, id, &tkl);
+		if (tk == NULL) { rc = -1; break; }
+		rocksdb_writebatch_delete_cf(wb, ht->tag_objects, (char *)tk, tkl);
+		rocksdb_writebatch_delete_cf(wb, ht->object_tags, (const char *)k, kl);
+		free(tk);
+		n++;
+		rocksdb_iter_next(it);
+	}
+	if (rc == 0 && rocksdb_iter_valid(it))
+		rc = 1;
+	char *re = NULL;
+	rocksdb_iter_get_error(it, &re);
+	if (re != NULL) { if (err != NULL) *err = re; else rocksdb_free(re); rc = -1; }
+	rocksdb_iter_destroy(it);
+	rocksdb_readoptions_destroy(ro);
+	*removed = n;
+	return (rc);
+}
+
 void
 hogan_tag_cursor_fini(struct hogan_tag_cursor *cursor)
 {

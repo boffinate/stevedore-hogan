@@ -143,6 +143,40 @@ main(int argc, char **argv)
 	assert(hogan_tags_scan(ht, ro, NULL, "blue", 4, &resume, 8, visit, &seen,
 	    &err) == 0 && seen.n == 1 && seen.ids[0] == 8);
 
+	/* One id's memberships go through its reverse entries, at most limit
+	 * per batch, and its neighbours keep theirs. */
+	struct hogan_tagset *three = hogan_tags_parse("red,green,teal", 14, 8, 64,
+	    &err);
+	assert(three != NULL && err == NULL);
+	wb = rocksdb_writebatch_create();
+	for (uint64_t id = 20; id <= 22; id++)
+		assert(hogan_tags_put(ht, wb, id, three) == 0);
+	rocksdb_write(db, wo, wb, &err);
+	assert(err == NULL);
+	rocksdb_writebatch_destroy(wb);
+	size_t removed;
+	int more;
+	do {
+		snapshot = rocksdb_create_snapshot(db);
+		wb = rocksdb_writebatch_create();
+		more = hogan_tags_collect_id(ht, snapshot, wb, 21, 2, &removed, &err);
+		assert(more >= 0 && err == NULL && removed == (more ? 2 : 1));
+		rocksdb_write(db, wo, wb, &err);
+		assert(err == NULL);
+		rocksdb_writebatch_destroy(wb);
+		rocksdb_release_snapshot(db, snapshot);
+	} while (more);
+	assert(hogan_tags_collect_id(ht, NULL, NULL, 21, 2, &removed, &err) == 0 &&
+	    removed == 0 && err == NULL);
+	static const char *const reds[] = { "red", "green", "teal" };
+	for (unsigned u = 0; u < 3; u++) {
+		resume = 0; seen.n = 0;
+		assert(hogan_tags_scan(ht, ro, NULL, reds[u], strlen(reds[u]),
+		    &resume, 8, visit, &seen, &err) == 0 && err == NULL &&
+		    seen.n == 2 && seen.ids[0] == 20 && seen.ids[1] == 22);
+	}
+	hogan_tagset_free(three);
+
 	if (argc == 3) {
 		struct hogan_tagset *million = hogan_tags_parse("million", 7, 8, 64,
 		    &err);

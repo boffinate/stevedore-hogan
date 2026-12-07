@@ -98,9 +98,21 @@
  *			<path>.held is created when it starts waiting
  *   test_tag_cleanup_gate=<path>
  *			HOGAN_DEBUG builds only: while the file exists, the
- *			tag cleanup worker waits after each complete sweep,
- *			before it decides whether to sleep; <path>.held is
+ *			tag cleanup worker waits after taking deleted ids off
+ *			its queue and before its snapshot; <path>.held is
  *			created when it starts waiting
+ *   test_tag_sweep_gate=<path>
+ *			HOGAN_DEBUG builds only: while the file exists, the
+ *			tag cleanup worker waits after each complete sweep,
+ *			before it records which sweep requests it covered;
+ *			<path>.held is created when it starts waiting
+ *   test_tag_cleanup_ring=<n>
+ *			HOGAN_DEBUG builds only: the tag cleanup queue holds
+ *			n deleted ids instead of 65536
+ *   test_tag_cleanup_read_fail=<path>
+ *			HOGAN_DEBUG builds only: while the file exists, the
+ *			tag cleanup worker's reads for queued ids fail as if
+ *			RocksDB had returned an error
  *   test_nofile=<n>	HOGAN_DEBUG builds only: set the open file limit to
  *			n instead of raising it
  *   objects=<n>		target for the number of objects hogan serves,
@@ -221,6 +233,9 @@
 #define HOGAN_EVICT_SCAN	64
 #define HOGAN_EVICT_EMPTY	16
 #define HOGAN_BATCH		256
+/* Deleted ids waiting for tag cleanup: 512 KiB. A burst larger than this costs
+ * one full sweep instead. */
+#define HOGAN_TAG_CLEANUP_RING	65536
 /* The loader waits once more records than this are in the queue: 16
  * batches, under 0.5 MB of records. This holds the queue near the limit,
  * not under it: the loader checks after each record it adds, other
@@ -565,6 +580,9 @@ struct hogan_sc {
 	char			*test_tag_save_fail;
 	char			*test_load_gate;
 	char			*test_tag_cleanup_gate;
+	char			*test_tag_sweep_gate;
+	char			*test_tag_cleanup_read_fail;
+	unsigned		test_tag_cleanup_ring;
 #endif
 
 	const struct stevedore	*stv;
@@ -597,10 +615,16 @@ struct hogan_sc {
 	int tag_cleanup_stop;
 	int tag_cleanup_started;
 	pthread_t tag_cleanup;
-	/* Committed writes that deleted primary metadata, under
-	 * tag_cleanup_mtx. Only these make a membership stale, so the worker
-	 * sleeps while this is unchanged since its last complete sweep began.
-	 * idle says the worker waits for it, so a writer signals only then. */
+	/* Under tag_cleanup_mtx. Only a committed delete of primary metadata
+	 * makes a membership stale. Such ids go to the ring, and the worker
+	 * removes their memberships through the reverse index. gen counts
+	 * requests for a full sweep instead: deletes the ring had no room for,
+	 * range deletes, and ids the worker failed to read. idle says the
+	 * worker waits for either, so a writer signals only then. */
+	uint64_t *tag_cleanup_ring;
+	unsigned tag_cleanup_ring_size;
+	unsigned tag_cleanup_ring_head;
+	unsigned tag_cleanup_ring_len;
 	uint64_t tag_cleanup_gen;
 	int tag_cleanup_idle;
 
@@ -2000,19 +2024,50 @@ hogan_attr_check(const char *val, size_t len, uint64_t body_len,
 	return ((size_t)want);
 }
 
-/* Call after every committed write that deletes primary metadata. Started
- * before the writer and the loader, and never destroyed, so a delete written
- * by objfree after close may still call this. */
+/* The cleanup state is set up before the writer and the loader, and never
+ * destroyed, so a delete written by objfree after close may still call these.
+ * Once the worker is stopping nothing is recorded: the next start's first
+ * sweep covers whatever this process leaves. */
 static void
-hogan_tag_cleanup_kick(struct hogan_sc *sc)
+hogan_tag_cleanup_sweep_request(struct hogan_sc *sc)
 {
 
 	if (!sc->tag_cleanup_started)
 		return;
 	PTOK(pthread_mutex_lock(&sc->tag_cleanup_mtx));
-	sc->tag_cleanup_gen++;
-	if (sc->tag_cleanup_idle)
-		PTOK(pthread_cond_signal(&sc->tag_cleanup_cond));
+	if (!sc->tag_cleanup_stop) {
+		sc->tag_cleanup_gen++;
+		if (sc->tag_cleanup_idle)
+			PTOK(pthread_cond_signal(&sc->tag_cleanup_cond));
+	}
+	PTOK(pthread_mutex_unlock(&sc->tag_cleanup_mtx));
+}
+
+/* Call only after the write that deleted these ids' metadata has committed:
+ * the worker trusts a snapshot taken after it takes an id to show the delete. */
+static void
+hogan_tag_cleanup_queue(struct hogan_sc *sc, const uint64_t *ids, unsigned n)
+{
+	unsigned u, room, at;
+
+	if (!sc->tag_cleanup_started || n == 0)
+		return;
+	PTOK(pthread_mutex_lock(&sc->tag_cleanup_mtx));
+	if (!sc->tag_cleanup_stop) {
+		room = sc->tag_cleanup_ring_size - sc->tag_cleanup_ring_len;
+		for (u = 0; u < n && u < room; u++) {
+			at = (sc->tag_cleanup_ring_head + sc->tag_cleanup_ring_len) %
+			    sc->tag_cleanup_ring_size;
+			sc->tag_cleanup_ring[at] = ids[u];
+			sc->tag_cleanup_ring_len++;
+		}
+		if (u < n) {
+			HSTAT_ADD(sc, c_tag_cleanup_overflow, n - u);
+			sc->tag_cleanup_gen++;
+		}
+		if (sc->tag_cleanup_idle)
+			PTOK(pthread_cond_signal(&sc->tag_cleanup_cond));
+	}
 	PTOK(pthread_mutex_unlock(&sc->tag_cleanup_mtx));
 }
 
@@ -2044,7 +2099,7 @@ hogan_db_delete(struct hogan_sc *sc, uint64_t id)
 	 * deletes: the loader's deletes have no saves behind them. */
 	if (err == NULL) {
 		__atomic_add_fetch(&sc->del_seq, 1, __ATOMIC_RELAXED);
-		hogan_tag_cleanup_kick(sc);
+		hogan_tag_cleanup_queue(sc, &id, 1);
 	}
 	if (err != NULL) {
 		HSTAT_ADD(sc, c_persist_fail, 1);
@@ -2630,10 +2685,10 @@ hogan_writer(void *priv)
 	VTAILQ_HEAD(, hogan_rec) batch;
 	rocksdb_writebatch_t *wb;
 	char key[8], *err, *savepoint_error;
-	unsigned nrec, nsave, nmeta, ndel, nmdel, nfail, nbans, nbskip;
+	unsigned nrec, nsave, nmeta, ndel, nfail, nbans, nbskip;
 	uint64_t seq, saved_bytes, queued_bytes, fence, prior_mark;
-	uint64_t tag_saved[HOGAN_BATCH];
-	unsigned ntag_saved;
+	uint64_t tag_saved[HOGAN_BATCH], deleted[HOGAN_BATCH];
+	unsigned ntag_saved, ndeleted;
 	size_t wbsize;
 	int64_t len;
 
@@ -2694,8 +2749,8 @@ hogan_writer(void *priv)
 
 		seq = ++sc->batch_seq;
 		wb = rocksdb_writebatch_create();
-		nsave = nmeta = ndel = nmdel = nfail = nbans = nbskip = 0;
-		ntag_saved = 0;
+		nsave = nmeta = ndel = nfail = nbans = nbskip = 0;
+		ntag_saved = ndeleted = 0;
 		saved_bytes = queued_bytes = 0;
 		fence = 0;
 		VTAILQ_FOREACH(r, &batch, list) {
@@ -2739,7 +2794,7 @@ hogan_writer(void *priv)
 				hogan_key(r->id, key);
 				rocksdb_writebatch_delete_cf(wb, sc->cf_meta,
 				    key, sizeof key);
-				nmdel++;
+				deleted[ndeleted++] = r->id;
 				break;
 			case HR_FENCE:
 				if (r->bound > fence)
@@ -2747,6 +2802,7 @@ hogan_writer(void *priv)
 				break;
 			case HR_DELETE:
 				hogan_wb_delete(sc, wb, r->id);
+				deleted[ndeleted++] = r->id;
 				ndel++;
 				break;
 			case HR_BANS:
@@ -2851,8 +2907,7 @@ hogan_writer(void *priv)
 		if (ndel > 0)
 			__atomic_add_fetch(&sc->del_seq, ndel,
 			    __ATOMIC_RELAXED);
-		if (ndel > 0 || nmdel > 0)
-			hogan_tag_cleanup_kick(sc);
+		hogan_tag_cleanup_queue(sc, deleted, ndeleted);
 		HSTAT_ADD(sc, c_persist, nsave);
 		HSTAT_ADD(sc, c_persist_bytes, saved_bytes);
 		HSTAT_ADD(sc, c_meta_update, nmeta);
@@ -4929,7 +4984,7 @@ hogan_db_clear(struct hogan_sc *sc, uint64_t lo, uint64_t hi, const char *why)
 	fprintf(stderr, "hogan: %s, deleted ids %ju to %ju\n", why,
 	    (uintmax_t)lo, (uintmax_t)(hi - 1));
 	__atomic_add_fetch(&sc->del_seq, 1, __ATOMIC_RELAXED);
-	hogan_tag_cleanup_kick(sc);
+	hogan_tag_cleanup_sweep_request(sc);
 	return (1);
 }
 
@@ -5726,6 +5781,30 @@ hogan_prop(const struct hogan_sc *sc, rocksdb_column_family_handle_t *cf,
 	return (v);
 }
 
+/* Whether the family holds no key. Not rocksdb.estimate-num-keys: the
+ * range deletes that reset the tag families at open count as entries, so the
+ * estimate is not zero for an empty family. A read error counts as not
+ * empty. */
+static int
+hogan_cf_empty(const struct hogan_sc *sc, rocksdb_column_family_handle_t *cf)
+{
+	rocksdb_iterator_t *it;
+	char *err = NULL;
+	int empty;
+
+	it = rocksdb_create_iterator_cf(sc->db, sc->ropt, cf);
+	rocksdb_iter_seek_to_first(it);
+	empty = !rocksdb_iter_valid(it);
+	rocksdb_iter_get_error(it, &err);
+	rocksdb_iter_destroy(it);
+	if (err != NULL) {
+		fprintf(stderr, "hogan: reading the tag index: %s\n", err);
+		rocksdb_free(err);
+		empty = 0;
+	}
+	return (empty);
+}
+
 /* The blocks allocated to the files in the database directory, not their
  * sizes: RocksDB preallocates the WAL, by tens of MB past what it has
  * written. Includes the MANIFEST, the OPTIONS files and the info LOGs. */
@@ -6432,6 +6511,22 @@ hogan_init(struct stevedore *parent, int ac, char * const *av)
 				AN(sc->test_tag_cleanup_gate);
 				e = NULL;
 			}
+		} else if (!strncmp(arg, "test_tag_sweep_gate=", 20)) {
+			if (arg[20] != '/')
+				e = "test_tag_sweep_gate must be an absolute path";
+			else {
+				sc->test_tag_sweep_gate = strdup(arg + 20);
+				AN(sc->test_tag_sweep_gate);
+				e = NULL;
+			}
+		} else if (!strncmp(arg, "test_tag_cleanup_read_fail=", 27)) {
+			if (arg[27] != '/')
+				e = "test_tag_cleanup_read_fail must be an absolute path";
+			else {
+				sc->test_tag_cleanup_read_fail = strdup(arg + 27);
+				AN(sc->test_tag_cleanup_read_fail);
+				e = NULL;
+			}
 		} else if (!strncmp(arg, "test_load_gate=", 15)) {
 			if (arg[15] != '/')
 				e = "test_load_gate must be an absolute path";
@@ -6463,6 +6558,14 @@ hogan_init(struct stevedore *parent, int ac, char * const *av)
 				e = "test_compact_idle must be 1 to 3600 (s)";
 			else
 				sc->compact_idle = (unsigned)lu;
+		} else if (!strncmp(arg, "test_tag_cleanup_ring=", 22)) {
+			errno = 0;
+			u = strtoumax(arg + 22, &p, 10);
+			if (errno != 0 || !hogan_isdigit(arg[22]) ||
+			    *p != '\0' || u == 0 || u > HOGAN_TAG_CLEANUP_RING)
+				e = "test_tag_cleanup_ring must be 1 to 65536";
+			else
+				sc->test_tag_cleanup_ring = (unsigned)u;
 		} else if (!strncmp(arg, "test_read_fail=", 15)) {
 			errno = 0;
 			u = strtoumax(arg + 15, &p, 10);
@@ -6692,13 +6795,21 @@ hogan_open(struct stevedore *st)
 		PTOK(pthread_create(&sc->compactor, NULL, hogan_compactor,
 		    sc));
 	}
-	/* Disabling new tags must not abandon memberships from a previous run.
-	 * Before the writer and the loader, which read tag_cleanup_started
-	 * when they delete. */
-	if (sc->tags_header != NULL || hogan_prop(sc, sc->cf_tag_objects,
-	    "rocksdb.estimate-num-keys") != 0) {
+	/* Turning tags off is a header change, which clears both tag families
+	 * at open, so the index is then empty; the check keeps any membership
+	 * it does still hold from being abandoned. Before the writer and the
+	 * loader, which read tag_cleanup_started when they delete. */
+	if (sc->tags_header != NULL || !hogan_cf_empty(sc, sc->cf_tag_objects)) {
 		PTOK(pthread_mutex_init(&sc->tag_cleanup_mtx, NULL));
 		PTOK(pthread_cond_init(&sc->tag_cleanup_cond, NULL));
+		sc->tag_cleanup_ring_size = HOGAN_TAG_CLEANUP_RING;
+#ifdef HOGAN_DEBUG
+		if (sc->test_tag_cleanup_ring > 0)
+			sc->tag_cleanup_ring_size = sc->test_tag_cleanup_ring;
+#endif
+		sc->tag_cleanup_ring = calloc(sc->tag_cleanup_ring_size,
+		    sizeof *sc->tag_cleanup_ring);
+		AN(sc->tag_cleanup_ring);
 		WRK_BgThread(&sc->tag_cleanup, "hogan-tag-gc", hogan_tag_cleanup,
 		    sc);
 		sc->tag_cleanup_started = 1;

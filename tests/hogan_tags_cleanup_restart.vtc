@@ -1,8 +1,9 @@
 vtest "hogan: tag cleanup sweeps after a restart with no new deletes"
 
-# The gate keeps the cleanup worker from reaching an acknowledged purge's stale
-# membership before kill -9. The next process deletes nothing itself, so only
-# its unconditional first sweep after the loader can remove that membership.
+# The gate holds the cleanup worker with the purged id taken off its queue,
+# before it reads anything, so the stale membership survives kill -9. The next
+# process deletes nothing itself, so only its unconditional first sweep after
+# the loader can remove that membership.
 
 server s1 {
 	rxreq
@@ -37,13 +38,8 @@ vinyl v1 -jail "-jnone" \
 		}
 	} -start
 
-shell {
-	for n in $(seq 1 250); do
-		test -f ${tmpdir}/gate.held && exit 0
-		sleep 0.02
-	done
-	exit 1
-}
+# The first sweep, over the empty index.
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_sweep == 1
 
 client c1 {
 	txreq -url "/a"
@@ -57,6 +53,13 @@ client c1 {
 	expect resp.status == 200
 } -run
 server s1 -wait
+shell {
+	for n in $(seq 1 250); do
+		test -f ${tmpdir}/gate.held && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
 vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_delete == 0
 
 shell {kill -9 $(pgrep -P ${v1_pid})}
@@ -67,6 +70,7 @@ vinyl v1 -start
 vinyl v1 -expect HOGAN.hogan.c_restored == 1
 vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_delete == 1
 vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_scan == 2
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_sweep == 1
 vinyl v1 -expect HOGAN.hogan.c_delete == 0
 
 client c1 {

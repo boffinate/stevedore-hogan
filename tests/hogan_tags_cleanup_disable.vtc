@@ -1,0 +1,68 @@
+vtest "hogan: turning tags off clears the index, and no cleanup worker runs"
+
+# The second process has no tags option. The header change discards the
+# cached records and both tag families at open, so nothing is left for a
+# cleanup worker, and deletes in that process cost no cleanup reads.
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: foo" -body "a-1"
+	rxreq
+	expect req.url == "/b"
+	txresp -hdr "X-Cache-Tags: bar" -body "b-1"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_backend_fetch {
+			hogan.begin_fetch("hogan");
+		}
+		sub vcl_backend_response {
+			set beresp.ttl = 1h;
+		}
+	} -start
+
+client c1 -connect ${v1_sock} {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "a-1"
+	txreq -url "/b"
+	rxresp
+	expect resp.body == "b-1"
+} -run
+vinyl v1 -expect HOGAN.hogan.c_tag_save == 2
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -stop
+
+vinyl v2 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M" \
+	-vcl+backend {
+		sub vcl_recv {
+			if (req.method == "PURGE") {
+				return (purge);
+			}
+		}
+		sub vcl_backend_response {
+			set beresp.ttl = 1h;
+		}
+	} -start
+
+vinyl v2 -expect HOGAN.hogan.c_restored == 0
+
+client c2 -connect ${v2_sock} {
+	txreq -req PURGE -url "/a"
+	rxresp
+	expect resp.status == 200
+} -run
+delay 1
+vinyl v2 -expect HOGAN.hogan.c_tag_cleanup_sweep == 0
+vinyl v2 -expect HOGAN.hogan.c_tag_cleanup_ids == 0
+
+server s1 -wait
+vinyl v2 -vsc HOGAN.*

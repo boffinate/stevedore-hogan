@@ -1,0 +1,46 @@
+vtest "hogan: no tag cleanup worker for a store without tags"
+
+# A fresh store resets the tag families with range deletes, which RocksDB's
+# key estimate counts as entries. With tags off and nothing in the index, no
+# delete may cost a cleanup read.
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: foo" -body "a-1"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M" \
+	-vcl+backend {
+		sub vcl_recv {
+			if (req.method == "PURGE") {
+				return (purge);
+			}
+		}
+		sub vcl_backend_response {
+			set beresp.ttl = 1h;
+		}
+	} -start
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "a-1"
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+
+client c1 {
+	txreq -req PURGE -url "/a"
+	rxresp
+	expect resp.status == 200
+} -run
+vinyl v1 -expect HOGAN.hogan.c_delete == 1
+
+delay 1
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_sweep == 0
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_ids == 0
+
+server s1 -wait
+vinyl v1 -vsc HOGAN.*
