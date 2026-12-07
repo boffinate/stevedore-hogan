@@ -1,0 +1,76 @@
+vtest "hogan: a tag purge fails during a write outage and a durable retry survives a crash"
+
+# A failed fence must not acknowledge an incomplete purge during a write outage.
+# After writes recover, retrying must cover the queued save and prevent its
+# tagged representation from returning after an immediate cache-process crash.
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: foo" -body "old"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_write_fail=${tmpdir}/wfail" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.method == "PURGE") {
+				if (hogan.invalidate("hogan", "foo")) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+	} -start
+
+vinyl v1 -expect HOGAN.hogan.c_ban_export == 1
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+shell {touch ${tmpdir}/wfail}
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "old"
+} -run
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.g_write_failing == 1
+
+client c1 {
+	txreq -req PURGE -url "/a"
+	rxresp
+	expect resp.status == 503
+} -run
+vinyl v1 -expect HOGAN.hogan.c_tag_purge_fail == 1
+vinyl v1 -expect HOGAN.hogan.c_tag_purge_complete == 0
+
+shell {rm ${tmpdir}/wfail}
+vinyl v1 -expect HOGAN.hogan.g_write_failing == 0
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.c_tag_save == 1
+client c1 {
+	txreq -req PURGE -url "/a"
+	rxresp
+	expect resp.status == 200
+} -run
+vinyl v1 -expect HOGAN.hogan.c_tag_purge_complete == 1
+
+shell {kill -9 $(pgrep -P ${v1_pid})}
+vinyl v1 -wait-stopped
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: foo" -body "new"
+} -start
+vinyl v1 -start
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "new"
+} -run
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 1
+vinyl v1 -expectexit 0x40

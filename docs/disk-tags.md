@@ -1,5 +1,7 @@
 # Disk tags
 
+Disk tags are experimental and disabled by default. The correctness tests and measurements below support the prototype contract; production resource and latency acceptance work remains open.
+
 Disk tags use the Hogan extension and its matching VMOD, built against the patched Vinyl revision pinned by `scripts/docker-test.sh`. Load the extension with `-E`, enable a stored response header with `tags=`, and import the VMOD from the same build output directory. The harness applies the Vinyl publication-event and waiting-list patch; an unpatched Vinyl build does not provide this contract.
 
 ```
@@ -66,6 +68,8 @@ scripts/docker-test-tags.sh
 scripts/docker-vary-test.sh
 ```
 
+After `scripts/docker-test.sh` has built the non-ASan Vinyl output, run `HOGAN_IMAGE=hogan-build-tags:latest scripts/docker-layout.sh` to verify allocator classes against that build.
+
 The standalone index test exercises exact matching, atomic publication, cancellation, replacement, snapshot enumeration and bounded cleanup after a live prefix. Its one-million-member run is an index measurement, not an HTTP purge latency measurement. The mixed workload accepts a built-in tag mode:
 
 ```
@@ -76,7 +80,7 @@ It reports request latency, completed purge rate, purge completion percentiles a
 
 ## Measurements from this worktree
 
-The final Docker suites passed 89 debug tests, 65 production tests and 89 ASan tests, with no ASan reports. Coverage includes exact tags, pending saves, a fetch crossing purge completion, a later busy waiter, 304 dependency reuse, tagged Transient fallbacks (including Hogan-backed Transient), two-store isolation, body eviction, restart, acknowledged-purge process kill, loader readiness, enabling tags on an existing database, lazy cleanup and ID-reservation rollback after a failed tag save. The standalone Vary dictionary also passed debug, production and address/undefined-behavior sanitizer runs.
+Docker validation passed 90 debug tests, 65 production tests and 90 ASan tests, with no ASan reports. Each debug and ASan run includes the 89-test suite plus a separate writer-outage regression that checks failed invalidation, a successful retry after recovery and an immediate process kill. Other coverage includes exact tags, pending saves, a fetch crossing purge completion, a later busy waiter, 304 dependency reuse, tagged Transient fallbacks (including Hogan-backed Transient), two-store isolation, body eviction, restart, acknowledged-purge process kill, loader readiness, enabling tags on an existing database, lazy cleanup and ID-reservation rollback after a failed tag save. The standalone Vary dictionary also passed debug, production and address/undefined-behavior sanitizer runs.
 
 A standalone one-million-membership index run took 3.34 s and peaked at 123,668 KiB RSS. Its reverse-index SST held 6,797,221 bytes and its forward-index SST 9,858,187 bytes. Reproduce with `HOGAN_TAG_MILLION=1 scripts/docker-test-tags.sh`. This measurement includes index construction and enumeration, and is distinct from the HTTP purge result.
 
