@@ -99,6 +99,12 @@
  *			HOGAN_DEBUG builds only: while the file exists, the
  *			loader waits before each saved object after the first;
  *			<path>.held is created when it starts waiting
+ *   test_tag_pending_buckets=1
+ *			HOGAN_DEBUG builds only: force pending memberships
+ *			into one collision chain to exercise unlinking
+ *   test_tag_pending_probe=<path>
+ *			HOGAN_DEBUG builds only: while the file exists, record
+ *			pending lookup comparisons and completed drop misses
  *   test_tag_cleanup_gate=<path>
  *			HOGAN_DEBUG builds only: while the file exists, the
  *			tag cleanup worker waits after taking deleted ids off
@@ -316,12 +322,14 @@ struct hogan_fetch_state {
 	VTAILQ_ENTRY(hogan_fetch_state) list;
 };
 
+#define HOGAN_PENDING_BUCKETS 4096
+
 struct hogan_tag_pending {
 	uint64_t		id;
 	uint64_t		reservation;
 	size_t			bytes;
 	struct hogan_tagset	*set;
-	VTAILQ_ENTRY(hogan_tag_pending) list;
+	struct hogan_tag_pending *next;
 };
 
 struct hogan_purge_job {
@@ -588,6 +596,8 @@ struct hogan_sc {
 	char			*test_tag_save_fail;
 	char			*test_tag_gen_fail;
 	char			*test_tag_gen_gate;
+	char			*test_tag_pending_probe;
+	unsigned		test_tag_pending_one_bucket;
 	uint64_t		test_tag_read_fail;
 	uint64_t		test_tag_reads;	/* atomic */
 	char			*test_tag_record_corrupt;
@@ -622,7 +632,7 @@ struct hogan_sc {
 	uint64_t		tag_purge_counter;
 	struct hg_map		*tag_gen;
 	VTAILQ_HEAD(, hogan_fetch_state) tag_fetches;
-	VTAILQ_HEAD(, hogan_tag_pending) tag_pending;
+	struct hogan_tag_pending **tag_pending;
 	pthread_mutex_t tag_purge_mtx;
 	pthread_cond_t tag_purge_cond;
 	VTAILQ_HEAD(, hogan_purge_job) tag_purges;
@@ -906,6 +916,7 @@ hogan_rec_bytes(uint64_t body_len, unsigned vary_len, uint64_t attr_len)
 	    sizeof(struct hogan_attr) + attr_len + body_len);
 }
 
+static inline uint64_t hogan_mix(uint64_t);
 static struct obj_methods hogan_methods;
 static struct VSC_lck *lck_hogan;
 static int hogan_tag_begin_fetch_inner(const struct vrt_ctx *, const char *);
@@ -1314,6 +1325,90 @@ hogan_tag_fetch_locked(struct hogan_sc *sc, const struct busyobj *bo)
 	return (NULL);
 }
 
+#ifdef HOGAN_DEBUG
+/* A file scopes probes to the interleaving under test, so populating a queue
+ * cannot hide the work of a later miss or writer lookup in an aggregate. */
+static void
+hogan_test_pending_probe(struct hogan_sc *sc, uint64_t steps, int drop_result)
+{
+	uint64_t maximum;
+
+	if (sc->test_tag_pending_probe == NULL ||
+	    access(sc->test_tag_pending_probe, F_OK) != 0)
+		return;
+	(void)__atomic_add_fetch(&sc->stats->c_test_tag_pending_lookup_calls,
+	    1, __ATOMIC_RELAXED);
+	(void)__atomic_add_fetch(&sc->stats->c_test_tag_pending_lookup_steps,
+	    steps, __ATOMIC_RELAXED);
+	maximum = __atomic_load_n(&sc->stats->g_test_tag_pending_lookup_max,
+	    __ATOMIC_RELAXED);
+	while (maximum < steps && !__atomic_compare_exchange_n(
+	    &sc->stats->g_test_tag_pending_lookup_max, &maximum, steps, 0,
+	    __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+		continue;
+	if (drop_result == 1)
+		(void)__atomic_add_fetch(&sc->stats->c_test_tag_pending_drop_miss,
+		    1, __ATOMIC_RELEASE);
+	else if (drop_result == 2)
+		(void)__atomic_add_fetch(&sc->stats->c_test_tag_pending_drop_hit,
+		    1, __ATOMIC_RELEASE);
+}
+#define HOGAN_PENDING_PROBE_DECL uint64_t pending_steps = 0
+#define HOGAN_PENDING_PROBE_STEP() (pending_steps++)
+#define HOGAN_PENDING_PROBE_DONE(sc, miss) \
+	hogan_test_pending_probe(sc, pending_steps, miss)
+#else
+#define HOGAN_PENDING_PROBE_DECL
+#define HOGAN_PENDING_PROBE_STEP() ((void)0)
+#define HOGAN_PENDING_PROBE_DONE(sc, miss) ((void)0)
+#endif
+
+/* Mutations hold both order and view; either guard therefore keeps these
+ * borrowed links stable for a reader. No resize introduces another lifetime. */
+static unsigned
+hogan_tag_pending_bucket(const struct hogan_sc *sc, uint64_t id)
+{
+#ifdef HOGAN_DEBUG
+	if (sc->test_tag_pending_one_bucket)
+		return (0);
+#else
+	(void)sc;
+#endif
+	return ((unsigned)hogan_mix(id) & (HOGAN_PENDING_BUCKETS - 1));
+}
+
+static struct hogan_tag_pending **
+hogan_tag_pending_link_locked(struct hogan_sc *sc, uint64_t id, int drop)
+{
+	struct hogan_tag_pending **link;
+	HOGAN_PENDING_PROBE_DECL;
+
+	(void)drop;
+	/* Untagged saves still ask whether a pending tag set exists. */
+	if (sc->tag_pending == NULL) {
+		HOGAN_PENDING_PROBE_DONE(sc, drop);
+		return (NULL);
+	}
+	link = &sc->tag_pending[hogan_tag_pending_bucket(sc, id)];
+	while (*link != NULL) {
+		HOGAN_PENDING_PROBE_STEP();
+		if ((*link)->id == id)
+			break;
+		link = &(*link)->next;
+	}
+	HOGAN_PENDING_PROBE_DONE(sc, !drop ? 0 : (*link == NULL ? 1 : 2));
+	return (link);
+}
+
+static struct hogan_tag_pending *
+hogan_tag_pending_find_locked(struct hogan_sc *sc, uint64_t id)
+{
+	struct hogan_tag_pending **link;
+
+	link = hogan_tag_pending_link_locked(sc, id, 0);
+	return (link == NULL ? NULL : *link);
+}
+
 /* The caller transfers set ownership on success. */
 static int
 hogan_tag_pending_add(struct hogan_sc *sc, uint64_t id, uint64_t reservation,
@@ -1321,6 +1416,7 @@ hogan_tag_pending_add(struct hogan_sc *sc, uint64_t id, uint64_t reservation,
 {
 	struct hogan_tag_pending *p;
 	size_t bytes;
+	unsigned bucket;
 
 	/* hogan_tags_parse() enforces this store's 512-tag maximum. Keep the
 	 * independent guard so a future caller cannot make this accounting wrap. */
@@ -1351,7 +1447,10 @@ hogan_tag_pending_add(struct hogan_sc *sc, uint64_t id, uint64_t reservation,
 		return (0);
 	}
 	PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
-	VTAILQ_INSERT_TAIL(&sc->tag_pending, p, list);
+	AN(sc->tag_pending);
+	bucket = hogan_tag_pending_bucket(sc, id);
+	p->next = sc->tag_pending[bucket];
+	sc->tag_pending[bucket] = p;
 	sc->tag_pending_bytes += bytes;
 	sc->stats->g_tag_pending_bytes = sc->tag_pending_bytes;
 	PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
@@ -1364,17 +1463,15 @@ hogan_tag_pending_add(struct hogan_sc *sc, uint64_t id, uint64_t reservation,
 static void
 hogan_tag_pending_drop(struct hogan_sc *sc, uint64_t id)
 {
-	struct hogan_tag_pending *p;
+	struct hogan_tag_pending *p = NULL, **link;
 
 	PTOK(pthread_mutex_lock(&sc->tag_order_mtx));
 	PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
-	VTAILQ_FOREACH(p, &sc->tag_pending, list) {
-		if (p->id == id) {
-			VTAILQ_REMOVE(&sc->tag_pending, p, list);
-			sc->tag_pending_bytes -= p->bytes;
-			sc->stats->g_tag_pending_bytes = sc->tag_pending_bytes;
-			break;
-		}
+	link = hogan_tag_pending_link_locked(sc, id, 1);
+	if (link != NULL && (p = *link) != NULL) {
+		*link = p->next;
+		sc->tag_pending_bytes -= p->bytes;
+		sc->stats->g_tag_pending_bytes = sc->tag_pending_bytes;
 	}
 	PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
 	PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
@@ -2141,9 +2238,9 @@ hogan_tag_304_source_stale_locked(struct hogan_sc *sc, struct objcore *oc)
 	ho = hogan_ho(oc);
 	if ((oc->flags & OC_F_DYING) || ho->id < hg_map_floor(sc->tag_gen))
 		return (1);
-	VTAILQ_FOREACH(pending, &sc->tag_pending, list)
-		if (pending->id == ho->id)
-			return (hogan_tag_set_stale_locked(sc, ho->id, pending->set));
+	pending = hogan_tag_pending_find_locked(sc, ho->id);
+	if (pending != NULL)
+		return (hogan_tag_set_stale_locked(sc, ho->id, pending->set));
 	if (!(hogan_flags(ho) & HO_F_TAGGED) || ho->id > sc->tag_gen_high)
 		return (0);
 	hogan_key(ho->id, key);
@@ -2572,9 +2669,7 @@ hogan_batch_save(struct hogan_sc *sc, rocksdb_writebatch_t *wb,
 	fixed.vary_len = hogan_vary_len(sc, ho);
 	fixed.fa_flags = ho->fa_flags;
 	PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
-	VTAILQ_FOREACH(pending, &sc->tag_pending, list)
-		if (pending->id == ho->id)
-			break;
+	pending = hogan_tag_pending_find_locked(sc, ho->id);
 	PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
 	if (pending != NULL)
 		fixed.flags |= 1;
@@ -4299,11 +4394,9 @@ hogan_bocdone(struct worker *wrk, struct objcore *oc, struct boc *boc)
 	if (hogan_flags(ho) & HO_F_TAGGED) {
 		struct hogan_tag_pending *pending;
 		PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
-		VTAILQ_FOREACH(pending, &sc->tag_pending, list)
-			if (pending->id == ho->id) {
-				bytes += HG_DIGEST_LEN * pending->set->n;
-				break;
-			}
+		pending = hogan_tag_pending_find_locked(sc, ho->id);
+		if (pending != NULL)
+			bytes += HG_DIGEST_LEN * pending->set->n;
 		PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
 	}
 	/* Without a Content-Length, this is the first time the size is
@@ -6887,6 +6980,21 @@ hogan_init(struct stevedore *parent, int ac, char * const *av)
 				AN(sc->test_write_gate);
 				e = NULL;
 			}
+		} else if (!strncmp(arg, "test_tag_pending_buckets=", 25)) {
+			if (strcmp(arg + 25, "1"))
+				e = "test_tag_pending_buckets must be 1";
+			else {
+				sc->test_tag_pending_one_bucket = 1;
+				e = NULL;
+			}
+		} else if (!strncmp(arg, "test_tag_pending_probe=", 23)) {
+			if (arg[23] != '/')
+				e = "test_tag_pending_probe must be an absolute path";
+			else {
+				sc->test_tag_pending_probe = strdup(arg + 23);
+				AN(sc->test_tag_pending_probe);
+				e = NULL;
+			}
 		} else if (!strncmp(arg, "test_tag_save_fail=", 19)) {
 			if (arg[19] != '/')
 				e = "test_tag_save_fail must be an absolute path";
@@ -7195,7 +7303,13 @@ hogan_open(struct stevedore *st)
 	PTOK(pthread_mutex_init(&sc->tag_order_mtx, NULL));
 	PTOK(pthread_mutex_init(&sc->tag_view_mtx, NULL));
 	VTAILQ_INIT(&sc->tag_fetches);
-	VTAILQ_INIT(&sc->tag_pending);
+	/* The fixed directory costs 32 KiB on 64-bit builds; node/set bytes
+	 * remain separately bounded and return to zero after the writer drains. */
+	if (sc->tags_header != NULL) {
+		sc->tag_pending = calloc(HOGAN_PENDING_BUCKETS,
+		    sizeof *sc->tag_pending);
+		AN(sc->tag_pending);
+	}
 	PTOK(pthread_mutex_init(&sc->q_mtx, NULL));
 	PTOK(pthread_mutex_init(&sc->ring_mtx, NULL));
 	PTOK(pthread_mutex_init(&sc->bans_mtx, NULL));

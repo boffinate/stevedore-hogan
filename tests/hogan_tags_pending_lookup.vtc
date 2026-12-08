@@ -1,0 +1,106 @@
+vtest "hogan: pending membership lookup work stays bounded during writer backlog"
+
+# The persisted victim has no pending membership. Freeing it while unrelated
+# saves wait must not inspect the whole queue under both publication locks.
+server s1 {
+    rxreq
+    expect req.url == "/old"
+    txresp -hdr "X-Cache-Tags: old" -body "old"
+} -start
+
+vinyl v1 -jail "-jnone" \
+    -arg "-E${libhogan}" \
+    -arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_write_gate=${tmpdir}/gate,test_tag_pending_probe=${tmpdir}/probe" \
+    -vcl+backend {
+        import hogan from "${vmodhogan}";
+        sub vcl_recv {
+            if (req.method == "PURGE") { return (purge); }
+            if (req.method == "TAGPURGE") {
+                if (hogan.invalidate("hogan", req.http.X-Purge-Tag)) { return (synth(200)); }
+                return (synth(503));
+            }
+        }
+        sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+        sub vcl_backend_response { set beresp.ttl = 1h; }
+        sub vcl_hit { if (hogan.stale()) { return (restart); } }
+        sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+    } -start
+
+client cold {
+    txreq -url "/old"
+    rxresp
+    expect resp.body == "old"
+} -run
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_tag_save == 1
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+server s1 {
+    rxreq
+    txresp -hdr "X-Cache-Tags: queued" -body "queued"
+} -repeat 129 -start
+shell {touch ${tmpdir}/gate; mkfifo ${tmpdir}/gate.held}
+client canchor {
+    txreq -url "/anchor"
+    rxresp
+    expect resp.body == "queued"
+} -run
+shell {cat ${tmpdir}/gate.held}
+client cfill {
+    loop 128 {
+        txreq -url "/q/${n}"
+        rxresp
+        expect resp.body == "queued"
+    }
+} -run
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 130
+vinyl v1 -expect HOGAN.hogan.g_tag_pending_bytes > 0
+
+shell {touch ${tmpdir}/probe}
+client cdrop {
+    txreq -req PURGE -url "/old"
+    rxresp
+    expect resp.status == 200
+} -run
+
+# Registry removal precedes the pending drop, so an inventory decrease cannot
+# prove that this missing-id lookup has completed. Its own counter does.
+vinyl v1 -expect HOGAN.hogan.c_test_tag_pending_drop_miss == 1
+
+# The unused generation defeats the newer-than-history shortcut. This hit
+# therefore looks up the last queued membership while the writer stays gated.
+client chits {
+    txreq -req TAGPURGE -hdr "X-Purge-Tag: unused"
+    rxresp
+    expect resp.status == 200
+    txreq -url "/q/128"
+    rxresp
+    expect resp.body == "queued"
+} -run
+vinyl v1 -expect HOGAN.hogan.c_tag_stale_queued > 0
+
+# Release the writer before asserting the monotonic work bound, so a failed
+# regression assertion cannot strand shutdown behind the test gate.
+shell {rm ${tmpdir}/gate}
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_pending_bytes == 0
+vinyl v1 -expect HOGAN.hogan.c_tag_save == 130
+vinyl v1 -expect HOGAN.hogan.g_test_tag_pending_lookup_max <= 16
+vinyl v1 -expect HOGAN.hogan.c_persist_fail == 0
+
+server s1 -repeat 1 {
+    rxreq
+    expect req.url == "/q/128"
+    txresp -hdr "X-Cache-Tags: queued" -body "fresh"
+} -start
+client cafter {
+    txreq -req TAGPURGE -hdr "X-Purge-Tag: queued"
+    rxresp
+    expect resp.status == 200
+    txreq -url "/q/128"
+    rxresp
+    expect resp.body == "fresh"
+} -run
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 131

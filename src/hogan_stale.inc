@@ -142,10 +142,7 @@ hogan_tag_stale(const struct vrt_ctx *ctx)
 		hogan_stale_unref(ctx, &held);
 		return (0);
 	}
-	VTAILQ_FOREACH(pending, &sc->tag_pending, list) {
-		if (pending->id == id)
-			break;
-	}
+	pending = hogan_tag_pending_find_locked(sc, id);
 	if (pending != NULL) {
 		stale = hogan_tag_set_stale_locked(sc, id, pending->set);
 		counter = sc->tag_epoch;

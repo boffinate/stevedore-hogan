@@ -1,6 +1,6 @@
 #!/bin/sh
 # Mutate one generational-tag guarantee at a time and prove its VTC fails.
-# HOGAN_MUTANTS selects a space-separated subset; the default runs all eight.
+# HOGAN_MUTANTS selects a space-separated subset; the default runs all nine.
 set -eu
 
 HOGAN_DIR=$(cd "$(dirname "$0")/.." && pwd)
@@ -12,7 +12,7 @@ if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
 fi
 
 exec docker run --rm --label ai.ephemeral=true -v "$HOGAN_DIR:/hogan" -w /hogan \
-	-e HOGAN_MUTANTS="${HOGAN_MUTANTS:-publication history_load next_id restore_tagged queued_tags durability_ack lock_order read_barrier}" \
+	-e HOGAN_MUTANTS="${HOGAN_MUTANTS:-publication history_load next_id restore_tagged queued_tags durability_ack lock_order read_barrier pending_linear}" \
     "$IMAGE" sh -ceu '
 W=/hogan/.work
 SRC=$W/vinyl-src
@@ -32,7 +32,7 @@ mkdir -p "$RESULTS"
 trap "rm -rf $ROOT" EXIT
 for name in $HOGAN_MUTANTS; do
 	case "$name" in
-	publication|history_load|next_id|restore_tagged|queued_tags|durability_ack|lock_order|read_barrier) ;;
+	publication|history_load|next_id|restore_tagged|queued_tags|durability_ack|lock_order|read_barrier|pending_linear) ;;
 	*) echo "unknown mutant: $name" >&2; exit 2 ;;
 	esac
 done
@@ -98,6 +98,9 @@ elif name == "restore_tagged":
     replace(storage, "if (ntags != 0)\n\t\thogan_flag_set(ho, HO_F_TAGGED);", "if (0)\n\t\thogan_flag_set(ho, HO_F_TAGGED);")
 elif name == "queued_tags":
     replace(stale, "pending != NULL", "0")
+elif name == "pending_linear":
+    replace(storage, "\t\tsc->tag_pending = calloc(HOGAN_PENDING_BUCKETS,",
+        "\t\tsc->test_tag_pending_one_bucket = 1;\n\t\tsc->tag_pending = calloc(HOGAN_PENDING_BUCKETS,")
 elif name == "read_barrier":
     text = stale.read_text()
     if "tag_order_mtx" in text or text.count("pthread_mutex_lock(&sc->tag_view_mtx)") != 2:
@@ -117,7 +120,7 @@ PY
 # Baselines prevent an unrelated broken VTC from looking like a caught mutant.
 BASE=$(copy_source baseline)
 build "$BASE"
-run_vtc "$BASE" "hogan_tags_fetch_race.vtc hogan_tags_kill9.vtc hogan_tags_empty_restart.vtc hogan_tags_restart.vtc hogan_tags_pending.vtc hogan_tags_write_fail.vtc hogan_tags_generation_order.vtc hogan_tags_sync_resident.vtc hogan_tags_sync_stub.vtc hogan_tags_deliver_race.vtc hogan_tags_304_race.vtc hogan_tags_floor.vtc hogan_tags_unrelated_fetch.vtc" baseline
+run_vtc "$BASE" "hogan_tags_fetch_race.vtc hogan_tags_kill9.vtc hogan_tags_empty_restart.vtc hogan_tags_restart.vtc hogan_tags_pending.vtc hogan_tags_write_fail.vtc hogan_tags_generation_order.vtc hogan_tags_sync_resident.vtc hogan_tags_sync_stub.vtc hogan_tags_deliver_race.vtc hogan_tags_304_race.vtc hogan_tags_floor.vtc hogan_tags_unrelated_fetch.vtc hogan_tags_pending_lookup.vtc hogan_tags_pending_collision.vtc" baseline
 
 check_mutant() {
 	name=$1 tests=$2
@@ -128,6 +131,13 @@ check_mutant() {
 	if run_vtc "$dir" "$tests" "$name"; then
 		echo "$name mutant unexpectedly passed: $tests" >&2
 		exit 1
+	fi
+	if [ "$name" = pending_linear ]; then
+		if ! grep -Eq "^----.*g_test_tag_pending_lookup_max \(129\) <= 16" "$RESULTS/$name.log" ||
+		    grep -Eiq "^----.*Bad exit|^----.*[Pp]anic|^----.*[Aa]ssert" "$RESULTS/$name.log"; then
+			echo "pending_linear did not fail solely at the expected 129-step lookup bound" >&2
+			exit 1
+		fi
 	fi
 	echo "=== $name mutant rejected"
 }
@@ -140,4 +150,5 @@ check_mutant queued_tags "hogan_tags_pending.vtc"
 check_mutant durability_ack "hogan_tags_write_fail.vtc"
 check_mutant lock_order "hogan_tags_generation_order.vtc"
 check_mutant read_barrier "hogan_tags_sync_resident.vtc hogan_tags_sync_stub.vtc"
+check_mutant pending_linear "hogan_tags_pending_lookup.vtc"
 '

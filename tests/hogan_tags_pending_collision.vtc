@@ -1,0 +1,129 @@
+vtest "hogan: colliding pending ids survive head, interior and repeated removal"
+
+server s1 {
+    rxreq
+    txresp -body "warm"
+} -start
+vinyl v1 -jail "-jnone" \
+    -arg "-E${libhogan}" \
+    -arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_write_gate=${tmpdir}/gate,test_tag_pending_probe=${tmpdir}/probe,test_tag_pending_buckets=1" \
+    -vcl+backend {
+        import hogan from "${vmodhogan}";
+        sub vcl_recv {
+            if (req.method == "PURGE") { return (purge); }
+            if (req.method == "TAGPURGE") {
+                if (hogan.invalidate("hogan", req.http.X-Purge-Tag)) { return (synth(200)); }
+                return (synth(503));
+            }
+        }
+        sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+        sub vcl_backend_response { set beresp.ttl = 1h; }
+        sub vcl_hit { if (hogan.stale()) { return (restart); } }
+        sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+    } -start
+client cwarm {
+    txreq -url "/warm"
+    rxresp
+    expect resp.body == "warm"
+} -run
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_ban_export > 0
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vinyl v1 -expect HOGAN.hogan.c_tag_save == 0
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+server s1 {
+    rxreq
+    txresp -hdr "X-Cache-Tags: queued" -body "queued"
+} -repeat 4 -start
+shell {touch ${tmpdir}/gate; mkfifo ${tmpdir}/gate.held}
+client canchor {
+    txreq -url "/anchor"
+    rxresp
+    expect resp.body == "queued"
+} -run
+# A gate arrival alone might belong to an unrelated batch. Resident
+# accounting changes after copying, so two residents prove the anchor was
+# encoded; release the gate on a bad fixture rather than stranding shutdown.
+shell {
+    cat ${tmpdir}/gate.held
+    copied=$(vinylstat -n ${v1_name} -1 | awk '$1 == "HOGAN.hogan.g_resident" {print $2}')
+    if test "$copied" != 2; then
+        rm ${tmpdir}/gate
+        echo "anchor was not copied before the writer gate: residents=$copied" >&2
+        exit 1
+    fi
+}
+client cfill {
+    txreq -url "/one"
+    rxresp
+    expect resp.body == "queued"
+    txreq -url "/two"
+    rxresp
+    expect resp.body == "queued"
+    txreq -url "/three"
+    rxresp
+    expect resp.body == "queued"
+} -run
+server s1 -wait
+# Receiving body bytes can precede BOC_DONE. These three saves must reach
+# HQ_QUEUED before PURGE can exercise cancellation rather than a prequeue free.
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 4
+shell {touch ${tmpdir}/probe}
+
+# In one bucket the chain is three, two, one, anchor. These completions
+# order interior then head removal before the copied anchor's tail removal.
+client cinterior {
+    txreq -req PURGE -url "/two"
+    rxresp
+    expect resp.status == 200
+} -run
+vinyl v1 -expect HOGAN.hogan.c_test_tag_pending_drop_hit == 1
+client chead {
+    txreq -req PURGE -url "/three"
+    rxresp
+    expect resp.status == 200
+} -run
+vinyl v1 -expect HOGAN.hogan.c_test_tag_pending_drop_hit == 2
+client ctail {
+    txreq -req PURGE -url "/anchor"
+    rxresp
+    expect resp.status == 200
+} -run
+vinyl v1 -expect HOGAN.hogan.c_test_tag_pending_drop_hit == 3
+
+client csurvivor {
+    txreq -req TAGPURGE -hdr "X-Purge-Tag: unused"
+    rxresp
+    expect resp.status == 200
+    txreq -url "/one"
+    rxresp
+    expect resp.body == "queued"
+} -run
+
+# The anchor's encoded batch still commits, so its writer completion must
+# tolerate a second drop without removing the colliding survivor.
+shell {rm ${tmpdir}/gate}
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_pending_bytes == 0
+vinyl v1 -expect HOGAN.hogan.c_cancel == 2
+vinyl v1 -expect HOGAN.hogan.c_tag_save == 2
+vinyl v1 -expect HOGAN.hogan.c_test_tag_pending_drop_miss == 1
+vinyl v1 -expect HOGAN.hogan.g_test_tag_pending_lookup_max >= 2
+vinyl v1 -expect HOGAN.hogan.c_persist_fail == 0
+
+server s1 -repeat 1 {
+    rxreq
+    expect req.url == "/one"
+    txresp -hdr "X-Cache-Tags: queued" -body "fresh"
+} -start
+client cafter {
+    txreq -req TAGPURGE -hdr "X-Purge-Tag: queued"
+    rxresp
+    expect resp.status == 200
+    txreq -url "/one"
+    rxresp
+    expect resp.body == "fresh"
+} -run
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 6

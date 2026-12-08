@@ -40,7 +40,8 @@ client cfill {
     rxresp
     expect resp.body == "other"
 } -run
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.c_tag_save == 2
+vinyl v1 -expect HOGAN.hogan.g_tag_pending_bytes == 0
 client cseed {
     txreq -req PURGE -hdr "X-Purge-Tag: unused"
     rxresp
@@ -122,11 +123,11 @@ with socket.socket(socket.AF_UNIX) as connection:
     assert data == b"ok"
 PYTHON
 }
+shell {rm -f ${tmpdir}/gate}
+client cpurge -wait
 shell {test ! -e ${tmpdir}/hits-blocked}
 vinyl v1 -expect HOGAN.hogan.c_tag_stale_read_resident == 2
 vinyl v1 -expect MAIN.backend_req == 2
-shell {rm ${tmpdir}/gate}
-client cpurge -wait
 
 client cafter {
     txreq -url "/target"

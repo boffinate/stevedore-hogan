@@ -842,4 +842,30 @@
 	:level:	info
 	:oneliner:	Stale fixed lookups that read at least one RocksDB block beyond the cache
 
+.. vinyl_vsc:: c_test_tag_pending_lookup_calls
+	:type:	counter
+	:level:	diag
+	:oneliner:	DEBUG scoped pending membership lookups
+
+.. vinyl_vsc:: c_test_tag_pending_lookup_steps
+	:type:	counter
+	:level:	diag
+	:oneliner:	DEBUG scoped pending membership comparisons
+
+.. vinyl_vsc:: g_test_tag_pending_lookup_max
+	:type:	gauge
+	:level:	diag
+	:format:	integer
+	:oneliner:	DEBUG maximum comparisons in a scoped pending lookup
+
+.. vinyl_vsc:: c_test_tag_pending_drop_miss
+	:type:	counter
+	:level:	diag
+	:oneliner:	DEBUG completed scoped pending drops with no membership
+
+.. vinyl_vsc:: c_test_tag_pending_drop_hit
+	:type:	counter
+	:level:	diag
+	:oneliner:	DEBUG scoped pending drops that found a membership
+
 .. vinyl_vsc_end::	hogan

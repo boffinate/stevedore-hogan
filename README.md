@@ -64,7 +64,7 @@ The RAM size covers bodies and object headers only. RocksDB's write buffers and 
 3 × memtable + 2 × memtable/8 + 2 × memtable/8 + blockcache = 3.5 × memtable + blockcache
 ```
 
-With tags enabled, the two index families and generation history add up to another three quarters of a memtable in write buffers. The purge-history table and temporary pruning list also sit outside the resident budget; their gauges report allocated and peak bytes. Pending tags and the optional object registry add separate costs described in [disk tags](docs/disk-tags.md).
+With tags enabled, the two index families and generation history add up to another three quarters of a memtable in write buffers. The purge-history table and temporary pruning list also sit outside the resident budget; their gauges report allocated and peak bytes. Pending tags add a fixed 4,096-head directory (32 KiB on 64-bit builds) only in stores with tags enabled, plus the live membership nodes and decoded tag sets. `g_tag_pending_bytes` counts those live allocations and returns to zero after they drain; the directory remains allocated. These and the optional object registry are described in [disk tags](docs/disk-tags.md).
 
 At the defaults without tags that is 912M at 2G, 128M at 256M and 72M at 128M or less. The batch the writer is building (up to the queue size in body copies) and Vinyl's own memory come on top of that. The write buffers hold recently saved bodies, which is why the memtable default scales with the RAM size: a fixed 256M next to a 256M budget would serve much of the traffic meant to come from disk out of the memtable.
 
