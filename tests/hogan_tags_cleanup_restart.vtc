@@ -61,6 +61,11 @@ shell {
 	exit 1
 }
 vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_delete == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_queue == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_inflight == 1
+vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_requested == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_covered == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_active == 0
 
 shell {kill -9 $(pgrep -P ${v1_pid})}
 vinyl v1 -wait-stopped
@@ -72,6 +77,12 @@ vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_delete == 1
 vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_scan == 2
 vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_sweep == 1
 vinyl v1 -expect HOGAN.hogan.c_delete == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_queue == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_inflight == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_requested == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_covered == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_active == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_progress == 2
 
 client c1 {
 	txreq -url "/b"

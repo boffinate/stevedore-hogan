@@ -15,6 +15,8 @@
 #                       checks (default: 1)
 #   HOGAN_ASAN          set to 1 to build Vinyl and hogan with
 #                       AddressSanitizer and run the tests under it
+#   HOGAN_WAL_FAULTS    set to 1 to build the one-shot WAL-sync fault shim
+#                       and run selected fault fixtures sequentially
 #   HOGAN_REBUILD_VINYL set to 1 to discard the cached Vinyl build
 #   HOGAN_IMAGE         image tag (default: hogan-build-tags:latest)
 #   HOGAN_SHELL         set to 1 to get a shell in the container instead
@@ -71,6 +73,7 @@ exec docker run --rm \
     -e HOGAN_VTC_JOBS="${HOGAN_VTC_JOBS:-4}" \
     -e HOGAN_CFLAGS="${HOGAN_CFLAGS:-}" \
     -e HOGAN_ASAN="${HOGAN_ASAN:-0}" \
+    -e HOGAN_WAL_FAULTS="${HOGAN_WAL_FAULTS:-0}" \
     -e HOGAN_DEBUG="${HOGAN_DEBUG:-1}" \
     -e HOGAN_REBUILD_VINYL="${HOGAN_REBUILD_VINYL:-0}" \
     "$IMAGE" sh -eu -c '
@@ -90,6 +93,7 @@ else
 	fi
 	VTC_TIMEOUT=300
 fi
+
 SRC=$W/vinyl-src$SFX
 BLD=$W/vinyl-build$SFX
 PFX=$W/vinyl-prefix$SFX
@@ -143,9 +147,30 @@ if [ "$HOGAN_ASAN" = 1 ]; then
 	export ASAN_OPTIONS="detect_leaks=0:abort_on_error=1:halt_on_error=1:allocator_may_return_null=1:handle_segv=0:handle_sigbus=0:use_sigaltstack=0:log_path=$ASAN_LOG/asan"
 fi
 
+KEEP_GOING=-k
+if [ "$HOGAN_WAL_FAULTS" = 1 ]; then
+	# Both fault fixtures own the same arm path, so they must not overlap.
+	HOGAN_VTC_JOBS=1
+	VTC_TIMEOUT=90
+	KEEP_GOING=
+	WAL_CONTROL=$(mktemp -d "$W/wal-faults.XXXXXX")
+	trap '\''rm -f "$WAL_CONTROL/arm"; rmdir "$WAL_CONTROL"'\'' EXIT
+	cc -std=gnu11 -O2 -g -Wall -Wextra -Werror -fPIC -shared -pthread \
+	    -o "$OUT/.build/hogan_wal_fault.so" /hogan/tests/hogan_wal_fault.c -ldl
+	sha256sum "$OUT/.build/hogan_wal_fault.so"
+	export HOGAN_WAL_FAULT_CONTROL="$WAL_CONTROL/arm"
+	LD_PRELOAD="$OUT/.build/hogan_wal_fault.so"
+	if [ "$HOGAN_ASAN" = 1 ]; then
+		LD_PRELOAD="$(cc -print-file-name=libasan.so):$LD_PRELOAD"
+	fi
+	export LD_PRELOAD
+fi
+
 cd /hogan/tests
 if [ -n "$HOGAN_TESTS" ]; then
 	TESTS=$HOGAN_TESTS
+elif [ "$HOGAN_WAL_FAULTS" = 1 ]; then
+	TESTS="hogan_tags_wal_sync_eio.vtc hogan_restore_delete_eio.vtc"
 else
 	TESTS=$(ls hogan_*.vtc)
 fi
@@ -164,12 +189,14 @@ if [ "$HOGAN_DEBUG" = 0 ]; then
 fi
 echo "=== running: $(echo $TESTS)"
 export PATH="$PFX/sbin:$PFX/bin:$PATH"
-# -k keeps going after a failure so one run reports every test. -b: the
-# default 1 MB log buffer overflows on the multi-megabyte body dumps.
+# Ordinary suites collect failures; fault suites stop before another arm.
+# The default 1 MB log buffer overflows on multi-megabyte body dumps.
 rc=0
-vinyltest -k -b 128M -j"$HOGAN_VTC_JOBS" -t "$VTC_TIMEOUT" \
+vinyltest $KEEP_GOING -b 128M -j"$HOGAN_VTC_JOBS" -t "$VTC_TIMEOUT" \
     ${HOGAN_VTC_ARGS:--q} -Dlibhogan="$OUT/libhogan.so" \
     -Dvmodhogan="$OUT/libvmod_hogan.so" $TESTS || rc=$?
+
+unset LD_PRELOAD HOGAN_WAL_FAULT_CONTROL
 
 if [ "$HOGAN_ASAN" = 1 ]; then
 	if [ -n "$(ls -A "$ASAN_LOG")" ]; then

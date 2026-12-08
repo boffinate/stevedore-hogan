@@ -1,0 +1,22 @@
+Subject: [PATCH] cache: warn persistent stores before stopping ban lurker
+
+Persistent stores can hold the ban list while asynchronously restoring
+objects. Let them see the orderly shutdown warning before BAN_Shutdown joins
+the lurker, so a loader can release that hold instead of making clean shutdown
+look like a child crash.
+
+Applies after 0001 and 0002 to Vinyl 8b4fcbe36.
+
+diff --git a/bin/vinyld/cache/cache_main.c b/bin/vinyld/cache/cache_main.c
+--- a/bin/vinyld/cache/cache_main.c
++++ b/bin/vinyld/cache/cache_main.c
+@@ -571,8 +571,8 @@ child_main(struct cli *cli, void *priv)
+ 
+ 	VCA_Shutdown();
+ 	Pool_Stop();
+-	BAN_Shutdown();
+ 	STV_warn();
++	BAN_Shutdown();
+ 	VCL_Shutdown();
+ 	EXP_Shutdown();
+ 	STV_close();

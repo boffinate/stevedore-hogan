@@ -1,0 +1,176 @@
+vtest "hogan: tagged freshness survives disk admission pressure"
+
+# This is a bounded admission-pressure witness, not the 3M-object
+# qualification profile.  The filler is a real directory resident, so Hogan's
+# disk accounting takes the same refusal path used in production.
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: keep" -body "keep-1"
+	rxreq
+	expect req.url == "/b"
+	txresp -hdr "X-Cache-Tags: late" -body "late-1"
+	rxreq
+	expect req.url == "/b"
+	txresp -hdr "X-Cache-Tags: late" -body "late-2"
+	rxreq
+	expect req.url == "/c"
+	txresp -hdr "X-Cache-Tags: resume" -body "resume-1"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=128M,memtable=256K,queue=256K,tags=X-Cache-Tags" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.method == "PURGE") {
+				if (hogan.invalidate("hogan", req.http.X-Purge-Tag)) { return (synth(200)); }
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } set resp.http.X-Hogan-ID = hogan.object_id(); }
+	} -start
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "keep-1"
+	expect resp.http.X-Hogan-ID == "1"
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+shell {
+	head -c 134217728 /dev/urandom > ${tmpdir}/hogan.db/filler
+	for i in $(seq 50); do
+		b=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes | awk '{print $2}')
+		test "$b" -gt 134000000 && exit 0
+		sleep 0.1
+	done
+	echo "disk bytes $b"
+	exit 1
+}
+
+client c1 {
+	txreq -url "/b"
+	rxresp
+	expect resp.body == "late-1"
+	expect resp.http.X-Hogan-ID == "2"
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "keep-1"
+	expect resp.http.X-Hogan-ID == "1"
+} -run
+vinyl v1 -expect HOGAN.hogan.c_disk_full == 1
+vinyl v1 -expect HOGAN.hogan.c_unsaved_kept == 1
+vinyl v1 -expect HOGAN.hogan.g_unsaved_bytes > 0
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vinyl v1 -expect HOGAN.hogan.c_disk_compact > 0
+vinyl v1 -expect MAIN.backend_req == 2
+
+client c1 {
+	txreq -url "/b"
+	rxresp
+	expect resp.body == "late-1"
+	expect resp.http.X-Hogan-ID == "2"
+	txreq -req PURGE -url "/" -hdr "X-Purge-Tag: late"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/b"
+	rxresp
+	expect resp.body == "late-2"
+	expect resp.http.X-Hogan-ID == "4"
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "keep-1"
+	expect resp.http.X-Hogan-ID == "1"
+} -run
+vinyl v1 -expect MAIN.backend_req == 3
+vinyl v1 -expect HOGAN.hogan.c_disk_full == 2
+vinyl v1 -expect HOGAN.hogan.c_unsaved_kept == 2
+vinyl v1 -expect HOGAN.hogan.c_tag_purge_complete == 1
+vinyl v1 -expect HOGAN.hogan.g_tag_history_high == 3
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+
+shell {
+	rm ${tmpdir}/hogan.db/filler
+	for i in $(seq 50); do
+		b=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes | awk '{print $2}')
+		test "$b" -lt 20000000 && exit 0
+		sleep 0.1
+	done
+	echo "disk bytes $b"
+	exit 1
+}
+
+client c1 {
+	txreq -url "/c"
+	rxresp
+	expect resp.body == "resume-1"
+	expect resp.http.X-Hogan-ID == "5"
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 2
+vinyl v1 -expect HOGAN.hogan.c_disk_full == 2
+vinyl v1 -expect HOGAN.hogan.c_write_fail == 0
+vinyl v1 -expect HOGAN.hogan.c_persist_fail == 0
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+vinyl v1 -stop
+
+server s1 {
+	rxreq
+	expect req.url == "/b"
+	txresp -hdr "X-Cache-Tags: late" -body "late-3"
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: keep" -body "keep-2"
+} -start
+
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.c_restored == 2
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "keep-1"
+	expect resp.http.X-Hogan-ID == "1"
+	txreq -url "/c"
+	rxresp
+	expect resp.body == "resume-1"
+	expect resp.http.X-Hogan-ID == "5"
+	txreq -url "/b"
+	rxresp
+	expect resp.body == "late-3"
+	expect resp.http.X-Hogan-ID == "1048577"
+	txreq -req PURGE -url "/" -hdr "X-Purge-Tag: keep"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "keep-2"
+	expect resp.http.X-Hogan-ID == "1048579"
+} -run
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 2
+vinyl v1 -expect HOGAN.hogan.c_tag_purge_complete == 1
+vinyl v1 -expect HOGAN.hogan.c_tag_purge_fail == 0
+vinyl v1 -expect HOGAN.hogan.c_tag_purge_refused == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_uncertain == 0
+
+vinyl v1 -expect HOGAN.hogan.c_persist == 2
+vinyl v1 -expect HOGAN.hogan.c_delete == 1
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_delete == 1
+vinyl v1 -expect HOGAN.hogan.g_objects == 3
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_queue == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_inflight == 0
+vinyl v1 -expect HOGAN.hogan.c_persist_fail == 0
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_sweep >= 1
+vinyl v1 -stop
+shell {python3 -I ${testdir}/hogan_cap_ledger.py ${tmpdir}/hogan.db ${tmpdir}/disk-ledger.jsonl disk}

@@ -1,0 +1,89 @@
+vtest "hogan: an uncommitted ambiguous write fences a held memoized delivery"
+
+# The test hook reports a write error without committing the history
+# batch. A cached hit that has already memoized its vcl_deliver verdict must
+# therefore become unservable before invalidate() returns false.
+
+barrier b_ready sock 3
+barrier b_release sock 3
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: foo" -body "old"
+	rxreq
+	expect req.url == "/u"
+	txresp -body "untagged"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_tag_gen_ambiguous=${tmpdir}/ambiguous" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+		import vtc;
+		sub vcl_recv {
+			if (req.url == "/ready") {
+				if (hogan.ready("hogan")) { return (synth(200)); }
+				return (synth(503));
+			}
+			if (req.method == "PURGE") {
+				if (hogan.invalidate("hogan", "foo")) { return (synth(200)); }
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver {
+			if (hogan.stale()) { return (restart); }
+			if (req.http.X-Hold && req.restarts == 0) {
+				vtc.barrier_sync("${b_ready_sock}");
+				vtc.barrier_sync("${b_release_sock}");
+			}
+			if (hogan.stale()) { return (restart); }
+		}
+	} -start
+
+client cfill {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "old"
+	txreq -url "/u"
+	rxresp
+	expect resp.body == "untagged"
+	txreq -url "/ready"
+	rxresp
+	expect resp.status == 200
+} -run
+client ctag {
+	txreq -url "/a" -hdr "X-Hold: 1"
+	rxresp
+	expect resp.status == 503
+} -start
+client cplain {
+	txreq -url "/u" -hdr "X-Hold: 1"
+	rxresp
+	expect resp.status == 503
+} -start
+barrier b_ready sync
+shell {touch ${tmpdir}/ambiguous.before}
+client cpurge {
+	txreq -req PURGE -url "/a"
+	rxresp
+	expect resp.status == 503
+} -run
+vinyl v1 -expect HOGAN.hogan.g_tag_uncertain == 1
+client cready {
+	txreq -url "/ready"
+	rxresp
+	expect resp.status == 503
+} -run
+
+barrier b_release sync
+client ctag -wait
+client cplain -wait
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_tag_stale_uncertain > 0
+
+vinyl v1 -expect HOGAN.hogan.g_tag_history_entries == 0

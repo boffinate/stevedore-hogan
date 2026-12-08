@@ -18,8 +18,35 @@ vmod_invalidate(VRT_CTX, VCL_STRING store, VCL_STRING tag)
 	return (hogan_tag_invalidate(ctx, store, tag) == 0);
 }
 
+VCL_BOOL v_matchproto_(td_hogan_ready)
+vmod_ready(VRT_CTX, VCL_STRING store)
+{
+	(void)ctx;
+	return (hogan_tag_ready(store));
+}
+
+VCL_STRING v_matchproto_(td_hogan_incarnation)
+vmod_incarnation(VRT_CTX, VCL_STRING store)
+{
+	(void)ctx;
+	return (hogan_tag_incarnation(store));
+}
+
+VCL_BOOL v_matchproto_(td_hogan_reconcile)
+vmod_reconcile(VRT_CTX, VCL_STRING store, VCL_STRING incarnation)
+{
+	(void)ctx;
+	return (hogan_tag_reconcile(store, incarnation) == 0);
+}
+
 VCL_BOOL v_matchproto_(td_hogan_stale)
 vmod_stale(VRT_CTX)
 {
 	return (hogan_tag_stale(ctx));
+}
+
+VCL_STRING v_matchproto_(td_hogan_object_id)
+vmod_object_id(VRT_CTX)
+{
+	return (hogan_tag_object_id(ctx));
 }

@@ -1,0 +1,118 @@
+vtest "hogan: tagged freshness survives object-cap eviction"
+
+# This is a small deterministic pressure witness, not the 3M-object
+# qualification profile.  Waiting for each save makes deletion and tag-index
+# debt attributable to the capped admission path rather than the write queue.
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: replaced" -body "a-1"
+	rxreq
+	expect req.url == "/b"
+	txresp -hdr "X-Cache-Tags: other" -body "b-1"
+	rxreq
+	expect req.url == "/c"
+	txresp -hdr "X-Cache-Tags: survivor" -body "c-1"
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: replaced" -body "a-2"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,objects=2,tags=X-Cache-Tags" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.method == "PURGE") {
+				if (hogan.invalidate("hogan", req.http.X-Purge-Tag)) { return (synth(200)); }
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver {
+			if (hogan.stale()) { return (restart); }
+			set resp.http.X-Hogan-ID = hogan.object_id();
+		}
+	} -start
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "a-1"
+	expect resp.http.X-Hogan-ID == "1"
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+client c1 {
+	txreq -url "/b"
+	rxresp
+	expect resp.body == "b-1"
+	expect resp.http.X-Hogan-ID == "2"
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 2
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+client c1 {
+	txreq -url "/c"
+	rxresp
+	expect resp.body == "c-1"
+	expect resp.http.X-Hogan-ID == "3"
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 3
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.c_cap_nuke_objects == 1
+vinyl v1 -expect HOGAN.hogan.g_objects == 2
+vinyl v1 -expect HOGAN.hogan.c_cap_nuke_disk == 0
+
+# /c is the newest admitted representation.  A cache hit here establishes
+# that the cap removed /a, rather than treating a missing primary as proof.
+client c1 {
+	txreq -url "/c"
+	rxresp
+	expect resp.body == "c-1"
+	expect resp.http.X-Hogan-ID == "3"
+} -run
+vinyl v1 -expect MAIN.backend_req == 3
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "a-2"
+	expect resp.http.X-Hogan-ID == "4"
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 4
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.c_cap_nuke_objects == 2
+
+client c1 {
+	txreq -url "/c"
+	rxresp
+	expect resp.body == "c-1"
+	expect resp.http.X-Hogan-ID == "3"
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "a-2"
+	expect resp.http.X-Hogan-ID == "4"
+} -run
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 4
+vinyl v1 -expect HOGAN.hogan.c_tag_purge_complete == 0
+vinyl v1 -expect HOGAN.hogan.c_tag_purge_fail == 0
+vinyl v1 -expect HOGAN.hogan.c_tag_purge_refused == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_uncertain == 0
+vinyl v1 -expect HOGAN.hogan.c_persist == 4
+vinyl v1 -expect HOGAN.hogan.c_delete == 2
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_delete == 2
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_queue == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_inflight == 0
+vinyl v1 -expect HOGAN.hogan.c_persist_fail == 0
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_sweep >= 1
+vinyl v1 -stop
+shell {python3 -I ${testdir}/hogan_cap_ledger.py ${tmpdir}/hogan.db ${tmpdir}/cap-ledger.jsonl}

@@ -75,10 +75,21 @@ vinyl v1 -expect HOGAN.hogan.c_delete == 2
 vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_overflow >= 1
 vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_delete == 0
 vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_sweep == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_queue == 1
+vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_inflight == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_requested == 1
+vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_covered == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_active == 1
 
 shell {rm ${tmpdir}/gate}
 vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_sweep == 2
 vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_delete == 2
+vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_queue == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_inflight == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_requested == 1
+vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_covered == 1
+vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_active == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_progress == 2
 
 delay 1
 vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_sweep == 2

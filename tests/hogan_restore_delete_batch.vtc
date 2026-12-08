@@ -1,0 +1,82 @@
+vtest "hogan: restart batches interspersed stale tagged records and its tail"
+
+# The purge follows a fully persisted initial population. Odd keys are stale
+# and interspersed with live even keys, forcing one 256-delete loader batch
+# plus a 44-delete tail without treating a missing primary as eviction proof.
+
+server s1 -repeat 600 {
+	rxreq
+	txresp -body "resident-v0"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,sync=1" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.method == "TAGPURGE") {
+				if (hogan.invalidate("hogan", req.http.X-Purge-Tag)) { return (synth(200)); }
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response {
+			set beresp.ttl = 1h;
+			set beresp.http.X-Obj = bereq.url;
+			if (bereq.url ~ "[13579]$") {
+				set beresp.http.X-Cache-Tags = "drop";
+			} else {
+				set beresp.http.X-Cache-Tags = "keep";
+			}
+		}
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver {
+			if (hogan.stale()) { return (restart); }
+			set resp.http.X-Hogan-ID = hogan.object_id();
+		}
+	} -start
+
+shell {python3 -I ${testdir}/hogan_restore_delete_batch.py fill ${v1_addr} ${v1_port} ${tmpdir}/http-witness.json}
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_persist == 600
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_pending_bytes == 0
+
+client cpurge {
+	txreq -req TAGPURGE -url / -hdr "X-Purge-Tag: drop"
+	rxresp
+	expect resp.status == 200
+} -run
+vinyl v1 -expect HOGAN.hogan.g_tag_history_high == 601
+vinyl v1 -expect HOGAN.hogan.g_tag_history_floor == 0
+vinyl v1 -stop
+
+server s1 -repeat 300 {
+	rxreq
+	txresp -body "resident-v1"
+} -start
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.c_restored == 300
+vinyl v1 -expect HOGAN.hogan.c_restore_skip == 300
+vinyl v1 -expect HOGAN.hogan.c_delete == 300
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_delete == 300
+vinyl v1 -expect HOGAN.hogan.g_objects == 300
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_queue == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_inflight == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_active == 0
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_sweep >= 1
+vinyl v1 -expect HOGAN.hogan.c_persist_fail == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_requested == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_covered == 0
+shell {python3 -I ${testdir}/hogan_restore_delete_batch.py check ${v1_addr} ${v1_port} ${tmpdir}/http-witness.json}
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 300
+vinyl v1 -expect HOGAN.hogan.c_persist == 300
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_pending_bytes == 0
+vinyl v1 -expect HOGAN.hogan.c_persist_fail == 0
+vinyl v1 -stop
+shell {python3 -I ${testdir}/hogan_restore_delete_batch.py audit ${tmpdir}/hogan.db ${tmpdir}/http-witness.json ${tmpdir}/ledger.jsonl}

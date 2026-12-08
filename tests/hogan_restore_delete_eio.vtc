@@ -1,0 +1,124 @@
+vtest "hogan: a failed restore delete batch leaves the child quarantined"
+
+feature cmd {test -n "$HOGAN_WAL_FAULT_CONTROL" && test -n "$LD_PRELOAD" && test "$HOGAN_DEBUG" = 1}
+
+server s1 {
+	rxreq
+	expect req.url == "/keep"
+	txresp -hdr "X-Cache-Tags: keep" -body "keep-1"
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: foo" -body "a-1"
+	rxreq
+	expect req.url == "/b"
+	txresp -hdr "X-Cache-Tags: foo" -body "b-1"
+	rxreq
+	expect req.url == "/c"
+	txresp -hdr "X-Cache-Tags: foo" -body "c-1"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,readiness=required,sync=1,test_load_gate=${tmpdir}/load-gate" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+		sub vcl_recv {
+			if (req.method == "PURGE") {
+				if (hogan.invalidate("hogan", "foo")) { return (synth(200)); }
+				return (synth(503));
+			}
+			if (req.url == "/ready") {
+				if (hogan.ready("hogan")) { return (synth(200)); }
+				return (synth(503));
+			}
+			if (!hogan.ready("hogan")) { return (synth(503)); }
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	} -start
+
+shell {test ! -e "$HOGAN_WAL_FAULT_CONTROL"}
+shell {cat >${tmpdir}/probe.vcl <<'EOF'
+vcl 4.1;
+import std;
+import hogan from "${vmodhogan}";
+backend none none;
+sub vcl_init { std.log("HoganIncarnation:" + hogan.incarnation("hogan")); }
+EOF
+}
+vinyl v1 -cliok "vcl.load probe ${tmpdir}/probe.vcl"
+shell {vinyllog -n ${v1_name} -d -g raw -i VCL_Log | sed -n 's/.*HoganIncarnation://p' | tail -1 >${tmpdir}/token; test $(wc -c <${tmpdir}/token) = 33}
+shell {token=$(cat ${tmpdir}/token); cat >${tmpdir}/ready.vcl <<EOF
+vcl 4.1;
+import hogan from "${vmodhogan}";
+import std;
+backend default { .host = "${s1_addr}"; .port = "${s1_port}"; }
+sub vcl_init { if (hogan.reconcile("hogan", "$token")) { std.log("HoganReconciled"); } }
+sub vcl_recv { if (req.method == "PURGE") { if (hogan.invalidate("hogan", "foo")) { return (synth(200)); } return (synth(503)); } if (req.url == "/ready") { if (hogan.ready("hogan")) { return (synth(200)); } return (synth(503)); } if (!hogan.ready("hogan")) { return (synth(503)); } }
+sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+sub vcl_backend_response { set beresp.ttl = 1h; }
+sub vcl_hit { if (hogan.stale()) { return (restart); } }
+sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+EOF
+}
+vinyl v1 -cliok "vcl.load ready ${tmpdir}/ready.vcl"
+vinyl v1 -cliok "vcl.use ready"
+client cfill {
+	txreq -url "/keep"
+	rxresp
+	expect resp.body == "keep-1"
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "a-1"
+	txreq -url "/b"
+	rxresp
+	expect resp.body == "b-1"
+	txreq -url "/c"
+	rxresp
+	expect resp.body == "c-1"
+} -run
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_persist == 4
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_pending_bytes == 0
+client cpurge {
+	txreq -req PURGE -url "/a"
+	rxresp
+	expect resp.status == 200
+} -run
+vinyl v1 -expect HOGAN.hogan.g_tag_history_high == 5
+vinyl v1 -stop
+
+# The saved keep object is visited first. Its move to the newest ban proves
+# that the loader has committed the metadata rewrite before the gate releases
+# the three stale foo records into one delete batch.
+shell {touch ${tmpdir}/load-gate}
+vinyl v1 -start
+shell {i=0; while test ! -f ${tmpdir}/load-gate.held && test $i -lt 100; do sleep 0.1; i=$((i + 1)); done; test -f ${tmpdir}/load-gate.held}
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.c_meta_update >= 1
+shell {printf '%s\n%s\n' '${tmpdir}/hogan.db/' '${tmpdir}/restore-delete-eio-fired' >"$HOGAN_WAL_FAULT_CONTROL"}
+shell {rm ${tmpdir}/load-gate}
+shell {i=0; while test ! -f ${tmpdir}/restore-delete-eio-fired && test $i -lt 100; do sleep 0.1; i=$((i + 1)); done; test -f ${tmpdir}/restore-delete-eio-fired; test ! -e "$HOGAN_WAL_FAULT_CONTROL"}
+
+vinyl v1 -expect HOGAN.hogan.c_persist_fail == 3
+vinyl v1 -expect HOGAN.hogan.c_delete == 0
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_delete == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_queue == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_inflight == 0
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_sweep == 0
+vinyl v1 -expect HOGAN.hogan.c_restored == 1
+vinyl v1 -expect HOGAN.hogan.c_restore_skip == 3
+vinyl v1 -expect HOGAN.hogan.g_tag_startup_unready == 1
+client cunready {
+	txreq -url "/ready"
+	rxresp
+	expect resp.status == 503
+	txreq -url "/a"
+	rxresp
+	expect resp.status == 503
+} -run
+vinyl v1 -expect MAIN.backend_req == 0
+vinyl v1 -stop

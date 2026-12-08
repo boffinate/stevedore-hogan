@@ -1,0 +1,203 @@
+vtest "hogan: a real WAL sync EIO fences cached serving until replay"
+
+feature cmd {test -n "$HOGAN_WAL_FAULT_CONTROL" && test -n "$LD_PRELOAD"}
+
+barrier b_ready sock 2
+barrier b_release sock 2
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: foo" -body "a-v0"
+	rxreq
+	expect req.url == "/u"
+	txresp -body "u-v0"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,readiness=required" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+		import vtc;
+		sub vcl_recv {
+			if (req.method == "PURGE") {
+				if (hogan.invalidate("hogan", "foo")) { return (synth(200)); }
+				return (synth(503));
+			}
+			if (req.url == "/ready") {
+				if (hogan.ready("hogan")) { return (synth(200)); }
+				return (synth(503));
+			}
+			if (!hogan.ready("hogan")) { return (synth(503)); }
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver {
+			if (hogan.stale()) { return (restart); }
+			if (req.http.X-Hold && req.restarts == 0) {
+				vtc.barrier_sync("${b_ready_sock}");
+				vtc.barrier_sync("${b_release_sock}");
+			}
+			if (hogan.stale()) { return (restart); }
+		}
+	} -start
+
+shell {test -n "$HOGAN_WAL_FAULT_CONTROL"; test ! -e "$HOGAN_WAL_FAULT_CONTROL"}
+shell {cat >${tmpdir}/probe.vcl <<'EOF'
+vcl 4.1;
+import std;
+import hogan from "${vmodhogan}";
+backend none none;
+sub vcl_init { std.log("HoganIncarnation:" + hogan.incarnation("hogan")); }
+EOF
+}
+vinyl v1 -cliok "vcl.load probe ${tmpdir}/probe.vcl"
+shell {vinyllog -n ${v1_name} -d -g raw -i VCL_Log | sed -n 's/.*HoganIncarnation://p' | tail -1 >${tmpdir}/token; test $(wc -c <${tmpdir}/token) = 33}
+shell {token=$(cat ${tmpdir}/token); cat >${tmpdir}/ready.vcl <<EOF
+vcl 4.1;
+import hogan from "${vmodhogan}";
+import std;
+import vtc;
+backend default { .host = "${s1_addr}"; .port = "${s1_port}"; }
+sub vcl_init { if (hogan.reconcile("hogan", "$token")) { std.log("HoganReconciled"); } }
+sub vcl_recv { if (req.method == "PURGE") { if (hogan.invalidate("hogan", "foo")) { return (synth(200)); } return (synth(503)); } if (req.url == "/ready") { if (hogan.ready("hogan")) { return (synth(200)); } return (synth(503)); } if (!hogan.ready("hogan")) { return (synth(503)); } }
+sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+sub vcl_backend_response { set beresp.ttl = 1h; }
+sub vcl_hit { if (hogan.stale()) { return (restart); } }
+sub vcl_deliver { if (hogan.stale()) { return (restart); } if (req.http.X-Hold && req.restarts == 0) { vtc.barrier_sync("${b_ready_sock}"); vtc.barrier_sync("${b_release_sock}"); } if (hogan.stale()) { return (restart); } }
+EOF
+}
+vinyl v1 -cliok "vcl.load ready ${tmpdir}/ready.vcl"
+vinyl v1 -cliok "vcl.use ready"
+client cfill {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "a-v0"
+	txreq -url "/u"
+	rxresp
+	expect resp.body == "u-v0"
+} -run
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_persist == 2
+vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_queue == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_pending_bytes == 0
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+client chold {
+	txreq -url "/a" -hdr "X-Hold: 1"
+	rxresp
+	expect resp.status == 503
+} -start
+barrier b_ready sync
+shell {printf '%s\n%s\n' '${tmpdir}/hogan.db/' '${tmpdir}/wal-sync-eio-fired' >"$HOGAN_WAL_FAULT_CONTROL"}
+client cpurge {
+	txreq -req PURGE -url "/a"
+	rxresp
+	expect resp.status == 503
+} -run
+shell {i=0; while test ! -f ${tmpdir}/wal-sync-eio-fired && test $i -lt 100; do sleep 0.1; i=$((i + 1)); done; test -f ${tmpdir}/wal-sync-eio-fired; test ! -e "$HOGAN_WAL_FAULT_CONTROL"}
+vinyl v1 -expect HOGAN.hogan.g_tag_uncertain == 1
+vinyl v1 -expect HOGAN.hogan.c_tag_purge_fail == 1
+client cplain {
+	txreq -url "/u"
+	rxresp
+	expect resp.status == 503
+} -run
+vinyl v1 -expect MAIN.backend_req == 2
+barrier b_release sync
+client chold -wait
+vinyl v1 -stop
+
+vinyl v2 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,readiness=required" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+		sub vcl_recv {
+			if (req.method == "PURGE") {
+				if (hogan.invalidate("hogan", "foo")) { return (synth(200)); }
+				return (synth(503));
+			}
+			if (req.url == "/ready") {
+				if (hogan.ready("hogan")) { return (synth(200)); }
+				return (synth(503));
+			}
+			if (!hogan.ready("hogan")) { return (synth(503)); }
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	} -start
+
+client crestart_unready -connect ${v2_sock} {
+	txreq -url "/ready"
+	rxresp
+	expect resp.status == 503
+	txreq -url "/a"
+	rxresp
+	expect resp.status == 503
+} -run
+vinyl v2 -expect MAIN.backend_req == 0
+vinyl v2 -expect HOGAN.hogan.g_tag_startup_unready == 1
+client creplay -connect ${v2_sock} {
+	txreq -req PURGE -url "/a"
+	rxresp
+	expect resp.status == 200
+} -run
+
+shell {cat >${tmpdir}/probe2.vcl <<'EOF'
+vcl 4.1;
+import std;
+import hogan from "${vmodhogan}";
+backend none none;
+sub vcl_init { std.log("HoganIncarnation:" + hogan.incarnation("hogan")); }
+EOF
+}
+vinyl v2 -cliok "vcl.load probe2 ${tmpdir}/probe2.vcl"
+shell {vinyllog -n ${v2_name} -d -g raw -i VCL_Log | sed -n 's/.*HoganIncarnation://p' | tail -1 >${tmpdir}/token2; test $(wc -c <${tmpdir}/token2) = 33}
+shell {token=$(cat ${tmpdir}/token2); cat >${tmpdir}/ready2.vcl <<EOF
+vcl 4.1;
+import hogan from "${vmodhogan}";
+import std;
+import vtc;
+backend default { .host = "${s1_addr}"; .port = "${s1_port}"; }
+sub vcl_init { if (hogan.reconcile("hogan", "$token")) { std.log("HoganReconciled"); } }
+sub vcl_recv { if (req.method == "PURGE") { if (hogan.invalidate("hogan", "foo")) { return (synth(200)); } return (synth(503)); } if (req.url == "/ready") { if (hogan.ready("hogan")) { return (synth(200)); } return (synth(503)); } if (!hogan.ready("hogan")) { return (synth(503)); } }
+sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+sub vcl_backend_response { set beresp.ttl = 1h; }
+sub vcl_hit { if (hogan.stale()) { return (restart); } }
+sub vcl_deliver { if (!hogan.ready("hogan") || hogan.stale()) { return (restart); } }
+EOF
+}
+vinyl v2 -cliok "vcl.load ready2 ${tmpdir}/ready2.vcl"
+vinyl v2 -cliok "vcl.use ready2"
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: foo" -body "a-v1"
+} -start
+client crecovered -connect ${v2_sock} {
+	txreq -url "/ready"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "a-v1"
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "a-v1"
+} -run
+server s1 -wait
+vinyl v2 -expect MAIN.backend_req == 1
+vinyl v2 -expect HOGAN.hogan.g_tag_startup_unready == 0
+vinyl v2 -expect HOGAN.hogan.g_tag_uncertain == 0
+vinyl v2 -expect HOGAN.hogan.c_tag_purge_complete == 1
+vinyl v2 -expect HOGAN.hogan.c_tag_purge_fail == 0
+vinyl v2 -expect HOGAN.hogan.c_persist == 1
+vinyl v2 -expect HOGAN.hogan.c_persist_fail == 0
+vinyl v2 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v2 -expect HOGAN.hogan.g_tag_pending_bytes == 0
+vinyl v2 -stop

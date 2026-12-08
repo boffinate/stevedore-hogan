@@ -126,8 +126,10 @@ hogan_tag_cleanup_write(struct hogan_sc *sc, rocksdb_writebatch_t *wb)
 		fprintf(stderr, "hogan: tag cleanup write failed, retrying: %s\n",
 		    err);
 		rocksdb_free(err);
-		if (hogan_tag_cleanup_wait(sc, pause))
+		if (hogan_tag_cleanup_wait(sc, pause)) {
+			HSTAT_ADD(sc, c_tag_cleanup_error, 1);
 			return (-1);
+		}
 		if (pause < HOGAN_TAG_CLEANUP_BACKOFF_MAX_US) {
 			pause *= 2;
 			if (pause > HOGAN_TAG_CLEANUP_BACKOFF_MAX_US)
@@ -164,6 +166,8 @@ hogan_tag_cleanup_take(struct hogan_sc *sc, struct hogan_tag_cleanup_ids *q)
 		    sc->tag_cleanup_ring_size;
 		sc->tag_cleanup_ring_len--;
 	}
+	__atomic_store_n(&sc->stats->g_tag_cleanup_queue,
+	    sc->tag_cleanup_ring_len, __ATOMIC_RELAXED);
 }
 
 static void
@@ -249,6 +253,7 @@ hogan_tag_cleanup_ids(struct hogan_sc *sc, struct hogan_tag_cleanup_ids *q)
 		/* Nothing from this batch is written, so a read failure cannot
 		 * turn an unexamined membership into a deletion. */
 		q->n = q->next = 0;
+		HSTAT_ADD(sc, c_tag_cleanup_error, 1);
 	} else if (removed > 0) {
 		if (hogan_tag_cleanup_write(sc, wb) != 0)
 			rc = -2;
@@ -257,6 +262,8 @@ hogan_tag_cleanup_ids(struct hogan_sc *sc, struct hogan_tag_cleanup_ids *q)
 	}
 	rocksdb_writebatch_destroy(wb);
 	HSTAT_ADD(sc, c_tag_cleanup_ids, done);
+	__atomic_store_n(&sc->stats->g_tag_cleanup_inflight,
+	    q->n - q->next, __ATOMIC_RELAXED);
 	return (rc);
 }
 
@@ -281,6 +288,7 @@ hogan_tag_cleanup_sweep(struct hogan_sc *sc, struct hogan_tag_cursor *cursor)
 	rc = hogan_tags_collect(sc->tags, sc->ropt, snapshot, wb,
 	    HOGAN_TAG_CLEANUP_BATCH, cursor, hogan_tag_cleanup_live, &run, &err);
 	HSTAT_ADD(sc, c_tag_cleanup_scan, run.scanned);
+	HSTAT_ADD(sc, g_tag_cleanup_progress, run.scanned);
 	rocksdb_readoptions_destroy(run.ro);
 	rocksdb_release_snapshot(sc->db, snapshot);
 	if (run.err != NULL) {
@@ -295,6 +303,7 @@ hogan_tag_cleanup_sweep(struct hogan_sc *sc, struct hogan_tag_cursor *cursor)
 		rc = -1;
 	}
 	if (rc < 0) {
+		HSTAT_ADD(sc, c_tag_cleanup_error, 1);
 		/* The batch is discarded and the cursor is rewound, so a read
 		 * failure cannot turn an unexamined membership into a deletion. */
 		rocksdb_writebatch_destroy(wb);
@@ -358,6 +367,8 @@ hogan_tag_cleanup(struct worker *wrk, void *priv)
 			if (q.next == q.n) {
 				hogan_tag_cleanup_take(sc, &q);
 				taken = q.n > 0;
+				__atomic_store_n(&sc->stats->g_tag_cleanup_inflight,
+				    q.n - q.next, __ATOMIC_RELAXED);
 			}
 			if (sc->tag_cleanup_gen != swept_gen)
 				sweep = 1;
@@ -393,6 +404,10 @@ hogan_tag_cleanup(struct worker *wrk, void *priv)
 					break;
 				/* Before the sweep's first snapshot. */
 				sweep_gen = hogan_tag_cleanup_gen(sc);
+				__atomic_store_n(&sc->stats->g_tag_cleanup_active, 1,
+				    __ATOMIC_RELAXED);
+				__atomic_store_n(&sc->stats->g_tag_cleanup_progress, 0,
+				    __ATOMIC_RELAXED);
 			}
 			rc = hogan_tag_cleanup_sweep(sc, &cursor);
 			if (rc == -2)
@@ -405,6 +420,10 @@ hogan_tag_cleanup(struct worker *wrk, void *priv)
 #endif
 				swept_gen = sweep_gen;
 				sweep = 0;
+				__atomic_store_n(&sc->stats->g_tag_cleanup_covered,
+				    swept_gen, __ATOMIC_RELAXED);
+				__atomic_store_n(&sc->stats->g_tag_cleanup_active, 0,
+				    __ATOMIC_RELAXED);
 				HSTAT_ADD(sc, c_tag_cleanup_sweep, 1);
 				continue;
 			}
@@ -415,6 +434,8 @@ hogan_tag_cleanup(struct worker *wrk, void *priv)
 			break;
 	}
 done:
+	__atomic_store_n(&sc->stats->g_tag_cleanup_active, 0,
+	    __ATOMIC_RELAXED);
 	hogan_tag_cursor_fini(&cursor);
 	return (NULL);
 }

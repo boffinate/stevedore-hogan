@@ -18,9 +18,45 @@ call stale(); a response already being transmitted can finish. Return false on
 invalid arguments, admission refusal, exhausted IDs or failure. An ambiguous
 RocksDB error refuses further purges until reopening reconciles durable history.
 
+$Function BOOL ready(STRING store)
+
+Return false when cached service for this tagged store is fenced. Use it in
+vcl_recv to select authoritative-origin bypass or an explicit failure; a false
+result must not fall through to another cache. This only reports local state
+and never clears an external invalidation-replay requirement.
+
+$Function STRING incarnation(STRING store)
+
+$Restrict vcl_init
+
+Return the current child incarnation for a `readiness=required` store. An
+external controller must finish its durable outbox replay or empty-store
+rebuild before loading a separate VCL that calls reconcile() with this value.
+Use a read-only probe VCL to log this value. Do not call reconcile() with
+incarnation() in the same VCL: that would automatically trust every child.
+
+$Function BOOL reconcile(STRING store, STRING incarnation)
+
+$Restrict vcl_init
+
+Mark this `readiness=required` store ready only when `incarnation` matches
+the current child. This only clears startup quarantine. It never clears an
+ambiguous-write fence, and it is intended for a controller-loaded VCL rather
+than request processing.
+
 $Function BOOL stale()
 
 Return true when the current object is stale under the published history or
 its copied 304 publication was rejected. Call at the start of both vcl_hit and vcl_deliver, and restart when it
 returns true. Objects outside Hogan and Hogan objects without a stub return
 false, except for a copied 304 explicitly rejected by its Hogan source.
+
+$Function STRING object_id()
+
+$Restrict vcl_hit vcl_deliver
+
+Return the current Hogan object's immutable 64-bit identifier as an unsigned
+decimal string, or null for a non-Hogan object. Use it in a response header or
+log as an external witness for a checkpoint audit. The ID is reserved before
+origin access and does not prove that the object save committed; it is not a
+durable receipt.

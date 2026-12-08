@@ -1,6 +1,6 @@
 #!/bin/sh
 # Mutate one generational-tag guarantee at a time and prove its VTC fails.
-# HOGAN_MUTANTS selects a space-separated subset; the default runs all nine.
+# HOGAN_MUTANTS selects a space-separated subset; the default runs all twelve.
 set -eu
 
 HOGAN_DIR=$(cd "$(dirname "$0")/.." && pwd)
@@ -12,7 +12,7 @@ if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
 fi
 
 exec docker run --rm --label ai.ephemeral=true -v "$HOGAN_DIR:/hogan" -w /hogan \
-	-e HOGAN_MUTANTS="${HOGAN_MUTANTS:-publication history_load next_id restore_tagged queued_tags durability_ack lock_order read_barrier pending_linear}" \
+	-e HOGAN_MUTANTS="${HOGAN_MUTANTS:-publication history_load next_id restore_tagged queued_tags durability_ack lock_order read_barrier pending_linear uncertainty_fence startup_fence}" \
     "$IMAGE" sh -ceu '
 W=/hogan/.work
 SRC=$W/vinyl-src
@@ -32,7 +32,7 @@ mkdir -p "$RESULTS"
 trap "rm -rf $ROOT" EXIT
 for name in $HOGAN_MUTANTS; do
 	case "$name" in
-	publication|history_load|next_id|restore_tagged|queued_tags|durability_ack|lock_order|read_barrier|pending_linear) ;;
+	publication|history_load|next_id|restore_tagged|queued_tags|durability_ack|lock_order|read_barrier|pending_linear|uncertainty_fence|startup_fence) ;;
 	*) echo "unknown mutant: $name" >&2; exit 2 ;;
 	esac
 done
@@ -112,6 +112,10 @@ elif name == "lock_order":
     replace(purge, "rocksdb_write(sc->db, wopt, wb, &err);", "rocksdb_write(sc->db, wopt, wb, &err);\n\tPTOK(pthread_mutex_lock(&sc->tag_order_mtx));")
 elif name == "durability_ack":
     replace(purge, "if (injected)", "(void)injected;\n\tif (0)")
+elif name == "uncertainty_fence":
+    replace(stale, "if (uncertain || startup)", "if (0)")
+elif name == "startup_fence":
+    replace(storage, "sc->tag_startup_unready = 1;", "sc->tag_startup_unready = 0;")
 else:
     raise SystemExit(f"unknown mutant: {name}")
 PY
@@ -120,7 +124,7 @@ PY
 # Baselines prevent an unrelated broken VTC from looking like a caught mutant.
 BASE=$(copy_source baseline)
 build "$BASE"
-run_vtc "$BASE" "hogan_tags_fetch_race.vtc hogan_tags_kill9.vtc hogan_tags_empty_restart.vtc hogan_tags_restart.vtc hogan_tags_pending.vtc hogan_tags_write_fail.vtc hogan_tags_generation_order.vtc hogan_tags_sync_resident.vtc hogan_tags_sync_stub.vtc hogan_tags_deliver_race.vtc hogan_tags_304_race.vtc hogan_tags_floor.vtc hogan_tags_unrelated_fetch.vtc hogan_tags_pending_lookup.vtc hogan_tags_pending_collision.vtc" baseline
+run_vtc "$BASE" "hogan_tags_fetch_race.vtc hogan_tags_kill9.vtc hogan_tags_empty_restart.vtc hogan_tags_restart.vtc hogan_tags_pending.vtc hogan_tags_write_fail.vtc hogan_tags_uncertain_fence.vtc hogan_tags_readiness.vtc hogan_tags_generation_order.vtc hogan_tags_sync_resident.vtc hogan_tags_sync_stub.vtc hogan_tags_deliver_race.vtc hogan_tags_304_race.vtc hogan_tags_floor.vtc hogan_tags_unrelated_fetch.vtc hogan_tags_pending_lookup.vtc hogan_tags_pending_collision.vtc" baseline
 
 check_mutant() {
 	name=$1 tests=$2
@@ -151,4 +155,6 @@ check_mutant durability_ack "hogan_tags_write_fail.vtc"
 check_mutant lock_order "hogan_tags_generation_order.vtc"
 check_mutant read_barrier "hogan_tags_sync_resident.vtc hogan_tags_sync_stub.vtc"
 check_mutant pending_linear "hogan_tags_pending_lookup.vtc"
+check_mutant uncertainty_fence "hogan_tags_uncertain_fence.vtc"
+check_mutant startup_fence "hogan_tags_readiness.vtc"
 '

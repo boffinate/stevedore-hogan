@@ -71,7 +71,7 @@ hogan_tag_generation_write(struct hogan_sc *sc,
 	size_t count, capacity, added = 0, ndrop = 0;
 	unsigned nupdates = 0, i, j;
 	char value[8], *err = NULL;
-	int result = -1, injected = 0;
+	int result = -1, injected = 0, ambiguous = 0;
 
 	assert(njobs > 0 && njobs <= 16);
 	wb = rocksdb_writebatch_create();
@@ -159,15 +159,45 @@ hogan_tag_generation_write(struct hogan_sc *sc,
 #endif
 	if (injected)
 		goto done;
+#ifdef HOGAN_DEBUG
+	/* A write error gives the caller no commit evidence. Exercise both
+	 * durable outcomes through the same failure path. */
+	if (sc->test_tag_gen_ambiguous != NULL) {
+		char before[PATH_MAX];
+		int length;
+
+		length = snprintf(before, sizeof before, "%s.before",
+		    sc->test_tag_gen_ambiguous);
+		if (length > 0 && (size_t)length < sizeof before &&
+		    access(before, F_OK) == 0)
+			err = strdup("injected ambiguous write before commit");
+	}
+	if (err == NULL)
+#endif
 	rocksdb_write(sc->db, wopt, wb, &err);
-	if (err != NULL) {
+#ifdef HOGAN_DEBUG
+	/* Test the client-visible failure after a durable write. The history is
+	 * deliberately left unpublished: serving cannot assume which outcome won. */
+	ambiguous = sc->test_tag_gen_ambiguous != NULL &&
+	    access(sc->test_tag_gen_ambiguous, F_OK) == 0;
+#endif
+	if (err != NULL || ambiguous) {
 		/* RocksDB may have committed despite reporting failure. Until open
 		 * reloads durable history, issuing another purge could overwrite an
-		 * unknown generation. Refuse further purges in this process. */
+		 * unknown generation. Fence cache service before reporting failure. */
 		*uncertain = 1;
-		fprintf(stderr, "hogan: tag history write failed; reopen required "
-		    "before more purges: %s\n", err);
-		rocksdb_free(err);
+		PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
+		sc->tag_uncertain = 1;
+		sc->stats->g_tag_uncertain = 1;
+		sc->tag_epoch++;
+		PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
+		if (err != NULL) {
+			fprintf(stderr, "hogan: tag history write failed; store fenced "
+			    "until reopen: %s\n", err);
+			rocksdb_free(err);
+		} else
+			fprintf(stderr, "hogan: tag history write outcome ambiguous; "
+			    "store fenced until reopen\n");
 		goto done;
 	}
 	/* Readers may use the previous view during sync, but acknowledgment
@@ -246,6 +276,9 @@ hogan_tag_invalidate_inner(const struct vrt_ctx *ctx, const char *store,
 	sc = hogan_tag_store(store);
 	/* History is loaded synchronously at open. Object restoration cannot
 	 * hide a dependency from generation checks, so it is not an admission gate. */
+	/* Startup quarantine blocks cached service and publication, but the
+	 * controller must still replay invalidations before it can reconcile.
+	 * The purger itself serializes an ambiguous outcome behind tag_order_mtx. */
 	if (sc == NULL || sc->tags_header == NULL || !sc->tag_purge_started)
 		return (-1);
 	set = hogan_tags_parse(tag, strlen(tag), 1, sc->tag_max_bytes, NULL);

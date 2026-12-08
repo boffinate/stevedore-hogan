@@ -83,7 +83,7 @@ hogan_tag_stale(const struct vrt_ctx *ctx)
 	size_t len;
 	char *value, *err = NULL;
 	unsigned n;
-	int stale, result;
+	int stale, result, uncertain, startup;
 	char key[8];
 
 	if (ctx == NULL || ctx->req == NULL || (oc = ctx->req->objcore) == NULL)
@@ -110,6 +110,18 @@ hogan_tag_stale(const struct vrt_ctx *ctx)
 	held = oc;
 
 	PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
+	uncertain = sc->tag_uncertain;
+	startup = sc->tag_startup_unready;
+	if (uncertain || startup) {
+		PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
+		if (uncertain)
+			HSTAT_ADD(sc, c_tag_stale_uncertain, 1);
+		else
+			HSTAT_ADD(sc, c_tag_stale_startup, 1);
+		HSH_Kill(oc);
+		hogan_stale_unref(ctx, &held);
+		return (1);
+	}
 	floor = hg_map_floor(sc->tag_gen);
 	counter = sc->tag_epoch;
 	if (hogan_stale_memo_get(ctx, oc, counter, floor, &result)) {
@@ -215,13 +227,20 @@ hogan_tag_stale(const struct vrt_ctx *ctx)
 		return (1);
 	}
 	PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
-	stale = (oc->flags & OC_F_DYING) != 0 || hogan_ho(oc)->id != id ||
+	uncertain = sc->tag_uncertain;
+	startup = sc->tag_startup_unready;
+	stale = uncertain || startup || (oc->flags & OC_F_DYING) != 0 ||
+	    hogan_ho(oc)->id != id ||
 	    hogan_tag_digests_stale_locked(sc, id, digests, n);
 	counter = sc->tag_epoch;
 	floor = hg_map_floor(sc->tag_gen);
 	PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
 	rocksdb_free(value);
-	if (stale)
+	if (uncertain)
+		HSTAT_ADD(sc, c_tag_stale_uncertain, 1);
+	else if (startup)
+		HSTAT_ADD(sc, c_tag_stale_startup, 1);
+	else if (stale)
 		HSTAT_ADD(sc, c_tag_stale_generation, 1);
 	if (stale)
 		HSH_Kill(oc);
