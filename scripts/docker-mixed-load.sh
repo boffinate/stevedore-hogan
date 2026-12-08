@@ -85,6 +85,8 @@ while [ ! -f $D/origin.port ]; do sleep 0.1; done
 			}
 		}
 		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
 		sub vcl_backend_response {
 			set beresp.ttl = 1h;
 			set beresp.grace = 0s;

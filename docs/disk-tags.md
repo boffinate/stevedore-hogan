@@ -2,7 +2,7 @@
 
 Disk tags are experimental and disabled by default. The correctness tests and measurements below support the prototype contract; production resource and latency acceptance work remains open.
 
-Disk tags use the Hogan extension and its matching VMOD, built against the patched Vinyl revision pinned by `scripts/docker-test.sh`. Load the extension with `-E`, enable a stored response header with `tags=`, and import the VMOD from the same build output directory. The harness applies the Vinyl publication-event and waiting-list patch; an unpatched Vinyl build does not provide this contract.
+Disk tags use the Hogan extension and its matching VMOD, built against the patched Vinyl revision pinned by `scripts/docker-test.sh`. Load the extension with `-E`, enable a stored response header with `tags=`, and import the VMOD from the same build output directory. The harness applies the Vinyl publication-event, waiting-list and named publication-rejection-flag patches; an unpatched Vinyl build does not provide this contract.
 
 ```
 vinyld -E /opt/hogan/libhogan.so \
@@ -16,6 +16,14 @@ sub vcl_backend_fetch {
     hogan.begin_fetch("hogan");
 }
 
+sub vcl_hit {
+    if (hogan.stale()) { return (restart); }
+}
+
+sub vcl_deliver {
+    if (hogan.stale()) { return (restart); }
+}
+
 sub vcl_recv {
     if (req.method == "PURGE") {
         if (!hogan.invalidate("hogan", req.http.X-Purge-Tag)) {
@@ -26,31 +34,39 @@ sub vcl_recv {
 }
 ```
 
-Restrict purge requests to trusted callers in your deployment VCL. The store argument is its `-s` identifier. There is no cross-store operation or soft-purge API. Ordinary hits require no VMOD calls.
+Restrict purge requests to trusted callers in your deployment VCL. The store argument is its `-s` identifier. There is no cross-store operation or soft-purge API. `hogan.stale()` is required at the start of both `vcl_hit` and `vcl_deliver`; restart when it returns true. It identifies the store from the selected object, so it takes no store argument.
 
 Enabling tagging on an existing database, or changing the configured tag header, clears its cached objects and derived indexes before restoration. Hogan persists the configuration with that reset and preserves its ID high-water mark. This avoids serving old header-tagged objects that were never indexed under the new configuration. Disabling tags records the disabled state; enabling them again also resets the cache.
 
 The configured response header contains comma-separated, case-sensitive ASCII HTTP tokens, for example `X-Cache-Tags: product-123, catalogue`. Whitespace around tokens is allowed. Empty tokens, repeated header fields, embedded zero bytes and invalid token characters reject reusable tagged publication. `foo`, `Foo` and `foobar` are different tags. The current limits are 512 tokens and 16 KiB per header, 16 MiB of pending membership allocations per store, 4,096 active captured backend tasks and sixteen waiting or running purge jobs per store. Bounds include pending descriptors and tag bytes; allocator bookkeeping costs additional memory.
 
-`begin_fetch()` captures the purge counter before origin access. Repeat calls within a backend task preserve its first counter. Task finalization removes its busyobj association before freeing the state; a retry after task rollback captures again. The prototype uses a conservative store-wide counter: any intervening tag purge rejects an older tagged fetch, including a purge of an unrelated tag. It does not maintain unbounded per-tag purge history. A tagged result without capture is served to its originating request but is unavailable for cache reuse. Private responses are excluded.
+`begin_fetch()` reserves a unique object ID before origin access. Repeat calls within a backend task preserve that reservation. Task finalization removes its busyobj association before freeing the state; a retry after task rollback reserves again. Object IDs and purge generations come from the same allocator. A purge of an unrelated tag leaves the fetch reusable; a purge of one of its tags after reservation rejects publication. Tagged publication without a matching reservation fails closed. Private responses are excluded.
 
-Tagged responses allocated in Transient, including short-lived responses and allocation fallbacks, are also unavailable for reuse. The storage-neutral publication event rejects them before visibility; insertion removes their newly acquired expiry reference. This preserves invalidation coverage without maintaining a second registry for Transient objects. Ordinary 304 header merging retains the source tags, and a dying revalidation source cannot publish a reusable replacement.
+Tagged responses allocated in Transient, including short-lived responses and allocation fallbacks, are unavailable for reuse. The storage-neutral publication event rejects them before visibility; insertion removes their newly acquired expiry reference. For a 304 refresh, the copied body's source is checked against its own ID and original tags, even if the replacement changes or drops them. The replacement must also pass its own reservation check. A source rejected during 304 publication sets Vinyl’s named `OF_PUBLISH_REJECTED` object flag through `ObjSetFlag`; `hogan.stale()` checks that explicit reason before dispatching by storage. It therefore refuses a held copied response even when VCL moved it to malloc, Transient or another Hogan store. Ordinary objects in those stores without a Hogan stub still return false.
 
 ## Completion and recovery
 
-`invalidate()` returns true only after the loader has completed successfully, matching live objects have been marked dying, every matching recovery `meta` record has been deleted through the ordered writer, and the WAL has been synchronized. It returns false while loading, on invalid arguments, when the bounded job queue is full, or when the operation cannot complete. A failed operation may already have invalidated some objects; repeating it is safe. False is never an acknowledgement of completion.
+`invalidate()` queues one digest in a bounded generation writer and waits. The writer groups waiting jobs, reserves generations, and writes the tag generations, history floor changes and allocator high-water mark together in a RocksDB batch with WAL synchronization, regardless of `sync=`. Only after success does it publish the new history view and acknowledge the purges. It neither walks objects nor waits for ordinary queued saves. It returns false on invalid arguments, exhausted IDs, admission refusal or write failure. A real RocksDB write error can have an ambiguous outcome; this process then refuses further purges until reopening reconciles its durable history. The debug pre-write failure hook has a known outcome and permits retry. History loads before reads, fetch reservations or purges are admitted, so purges can succeed during object restoration.
 
-A response selected before completion may finish. Later lookups cannot select the invalidated object. The Vinyl patch applies this check to requests rushed from a busy waiting list as well. Purging does not read bodies or remove body records while existing readers can need them. Final object destruction retains responsibility for body deletion.
+The writer holds the publication barrier through WAL synchronization, so fetch reservations and publication checks cannot overtake a purge. Hit checks use a separate mutex for the published RAM view. They can complete against the previous view while a purge is syncing; the writer installs the entire new view before acknowledgement. Fixed-record I/O runs outside the view mutex, then the check validates against the current view again.
 
-The purge worker takes a RocksDB snapshot and copies matching pending IDs under the publication ordering mutex, then releases it before scanning. The writer retains pending memberships until their atomic save commits. Each selected membership therefore appears in the snapshot, the pending copy, or both. New tagged publications must validate their captured counter against the incremented counter. Registry entries hold raw pointers protected until expiry removes its reference; resolving an ID obtains a temporary object reference with a nonblocking objhead-lock attempt.
+At the final `hogan.stale()` call, any matching purge acknowledged before that decision makes an older object stale. A response already being transmitted can finish. Both VCL checks are needed: an object selected before a purge may still be waiting to deliver after acknowledgement. A stale check kills the old object and asks VCL to restart; repeated metadata failures can exhaust the restart limit and produce a synthetic 503.
 
-A per-object invalidation flag and metadata stripe prevent delayed save and TTL/ban producers from recreating deleted metadata. Writer fences acknowledge completed operations, rather than an empty queue. Each purge deletion batch is bounded, and the final WAL sync follows the fence. Ordinary saves retain their existing `sync=` behavior. This purge protocol requests power-loss durability from RocksDB; process-kill tests alone do not demonstrate hardware power-loss behavior or change the durability of unrelated ban, expiry or URL-purge operations.
+The hit check compares the history floor before all shortcuts, including the known-untagged shortcut. An object newer than every published purge needs no tag read. Otherwise, tagged objects take their packed tags from the pending save while it has not committed, including saves that failed and left a live RAM object. Committed objects read the packed record from `fixed` through RocksDB, outside the purge lock, then compare against one consistent history view. No decoded tag list stays with resident objects or stubs. A request may reuse its hit verdict at deliver only for the same live object ID with an unchanged purge counter and floor. Missing, malformed or unreadable records fail closed.
+
+A bounded RAM table stores only purged digests and their latest generation. Its default usable capacity follows `objects=`; with no object cap, it uses 1,048,576 entries. `tag_history=<n>` selects a separate capacity, including deliberately small floor tests. Re-purging an existing tag overwrites its entry. When history must be trimmed, its dropped generations raise a durable floor in the same write that removes those entries. Every older object is then stale, including unrelated and untagged content. Entries are never discarded merely because they are old.
+
+At open, Hogan validates history and raises its allocator above the saved ID mark, every object key, the purge high-water mark and the floor before setting the restoration boundary. Corrupt history prevents open. The loader deletes stale primary records without reading bodies and reconstructs the tagged flag from validated packed metadata. Format and tag-header resets retain history and allocator ordering.
+
+Purged objects remain counted against `objects=` and `disk=` until a stale hit, expiry or cap eviction removes them. Physical disk space returns after compaction. A background walker and history retirement are later work; both tag indexes and the existing cleanup queue remain enabled in this first step.
+
+Process-kill tests establish recovery ordering. They do not establish hardware power-loss durability; that needs storage fault testing.
 
 ## Storage and resource accounting
 
-Format 4 adds `tag_objects` and `object_tags` column families. Membership publication shares the batch that writes `meta`, `fixed` and `body`. The fixed record's reserved flag byte records whether the object has tags. Existing incompatible object formats are cleared according to Hogan's format-reset policy; IDs retain their durable high-water mark.
+Format 5 keeps `tag_objects` and `object_tags` and adds `tag_gen`. The `fixed` record has a versioned packed suffix containing sorted, distinct 128-bit tag digests, or an explicit untagged encoding. Membership publication shares the batch that writes `meta`, `fixed` and `body`. The fixed record's reserved flag byte records whether the object has tags. Existing incompatible object formats are cleared according to Hogan's format-reset policy; IDs retain their durable high-water mark.
 
-Tag-ordered keys never enter the array of ID-keyed range-deletion families. Obsolete memberships are reclaimed lazily from a consistent view of committed primary metadata, including tags that are never purged again. Missing runtime registry entries alone cannot establish that a membership is obsolete. After a write that deleted primary metadata commits (an object's deletion by expiry, URL purge, replacement or cap nuke, or a tag purge), the writer queues the deleted ids for a background worker. The worker checks in a snapshot that each id's metadata is gone and removes both directions of its memberships through its `object_tags` entries, so cleanup cost follows the number of deletes and their tags, not the size of the index. The queue holds 65,536 ids (512 KiB). The worker sweeps the whole index once after the loader finishes, which covers the loader's own deletes and memberships an earlier process left behind, and again only when ids could not be queued or read: a burst larger than the queue, a range delete, or a read error. A sweep waits 100 ms first, so requests made in that window share it, and it alternates bounded batches with queued ids. Without deletes the worker does no work. Ids queued when the process stops are dropped; the next start's first sweep covers them.
+Tag-ordered keys never enter the array of ID-keyed range-deletion families. Obsolete memberships are reclaimed lazily from a consistent view of committed primary metadata, including tags that are never purged again. Missing runtime registry entries alone cannot establish that a membership is obsolete. After a write that deleted primary metadata commits (an object's deletion by expiry, URL purge, replacement or cap nuke, or a stale hit), the writer queues the deleted ids for a background worker. The worker checks in a snapshot that each id's metadata is gone and removes both directions of its memberships through its `object_tags` entries, so cleanup cost follows the number of deletes and their tags, not the size of the index. The queue holds 65,536 ids (512 KiB). The worker sweeps the whole index once after the loader finishes, which covers the loader's own deletes and memberships an earlier process left behind, and again only when ids could not be queued or read: a burst larger than the queue, a range delete, or a read error. A sweep waits 100 ms first, so requests made in that window share it, and it alternates bounded batches with queued ids. Without deletes the worker does no work. Ids queued when the process stops are dropped; the next start's first sweep covers them.
 
 The permanent stub is 48 bytes; its resident pointer lives in the 80-byte allocation wrapper. The shared-Vary dictionary keeps at most 4,096 exact encoded strings and 1 MiB including its table allocations; saturation falls back to inline bytes. Disk records retain raw Vary encodings. Dictionary entries remain valid for process lifetime, including late object destruction after storage close. `scripts/docker-layout.sh` verifies the allocator classes in the Docker build: 48→48, 56→64, 72→80 and 80→80 requested→allocated bytes. These are structure and allocator measurements, not total service RAM measurements.
 
@@ -65,6 +81,9 @@ scripts/docker-test.sh
 HOGAN_DEBUG=0 scripts/docker-test.sh
 HOGAN_ASAN=1 scripts/docker-test.sh
 scripts/docker-test-tags.sh
+scripts/docker-test-generations.sh
+HOGAN_GEN_ASAN=1 scripts/docker-test-generations.sh
+scripts/docker-test-generation-mutants.sh
 scripts/docker-vary-test.sh
 ```
 
@@ -78,7 +97,23 @@ scripts/docker-mixed-load.sh 256M 100000 30 5 hogan
 
 It reports request latency, completed purge rate, purge completion percentiles and scheduling delay. Run identical baselines and repeat at 20, 100 and 500 requested purges per second before drawing capacity conclusions. A growing scheduling delay means the synchronous driver cannot sustain its requested rate. Resource and latency budgets, eager-versus-lazy cleanup comparisons, directory-based ID resolution, hardware power-loss fault testing and full production workload measurements remain acceptance work; this prototype does not establish those results.
 
-## Measurements from this worktree
+## Generation validation
+
+Astra approved the first-step code after reviewing history durability, ID exhaustion, queued saves, record validation and 304 publication across storage destinations. Docker validation passed the 121-test debug and ASan suites, plus the deterministic generation-lock test in both builds (122 distinct tests); ASan reported no errors. The production suite passed its 87 eligible tests. The tag-index and generation unit tests passed, including ASan/UBSan for generations.
+
+The mutation harness covers eight deliberate faults: removed publication checks, loading no history, reusing IDs after an empty-store purge, missing restored tagged flags, ignoring queued tags, acknowledging an injected failed history write, releasing the publication mutex before sync, and routing hit readers through that mutex. Baseline VTCs must pass before any mutation counts; build failures and timeouts alone do not count as caught faults. The lock test uses a second thread’s try-lock at the gated write, independently of the write-failure check.
+
+The hit-cost follow-up passed the 88-test production suite, all 49 selected tag/SST tests, and 20 repeated busy-waiter/304 ordering tests. Nine distinct targeted ASan tests passed across runs without ASan reports. An earlier ASan attempt was interrupted while its test supervisor waited after the requests finished; the corrected socket-watchdog fixtures passed. The new resident/stub tests fail against the original reader barrier and its deliberate mutation. SST tests create actual fixed-family SSTs and reopen through binary, fixed-only and global two-level layouts.
+
+A remote 1M-object steady-churn decision round compared five controls with three selected observations at the same configured 437 MiB resident budget, 16 MiB memtable and shared 16 MiB block cache. With the reader lock split and `sst_index=fixed`, median service CPU fell from 439.08 to 187.13 seconds per million measured completed hits, hit p99 from 8.988 to 0.526 ms, and service read bytes from 154.82 to 7.86 GB per two-minute interval. Both later independent pairs confirmed the improvements; tag-purge p99 remained about 10.17 ms. One selected observation also contributed to setting selection. Actual RSS was measured separately, so these are equal-configured-budget results. The workspace report is `investigations/20261208-hogan-hit-optimizations/findings.md`.
+
+The [broader acceptance attempt](generational-tags-acceptance.md) passed the 50% headroom purge cell but stopped at 100% coverage because persistence backpressure violated the pacing gate. Its cap, recovery and larger-scale slots remain unrun.
+
+The [generation benchmark protocol](generational-tags-benchmark.md) records the broader measurement scope. Further workload and scale acceptance, storage power-loss testing and the later walker remain outside this hit-cost decision round. `sst_index=fixed` is opt-in; binary indexes remain the default.
+
+## Measurements of the preceding purge-walk implementation
+
+The observations below predate generations and do not measure this implementation. Run a fresh control cohort before comparing latency or memory.
 
 Docker validation passed 90 debug tests, 65 production tests and 90 ASan tests, with no ASan reports. Each debug and ASan run includes the 89-test suite plus a separate writer-outage regression that checks failed invalidation, a successful retry after recovery and an immediate process kill. Other coverage includes exact tags, pending saves, a fetch crossing purge completion, a later busy waiter, 304 dependency reuse, tagged Transient fallbacks (including Hogan-backed Transient), two-store isolation, body eviction, restart, acknowledged-purge process kill, loader readiness, enabling tags on an existing database, lazy cleanup and ID-reservation rollback after a failed tag save. The standalone Vary dictionary also passed debug, production and address/undefined-behavior sanitizer runs.
 

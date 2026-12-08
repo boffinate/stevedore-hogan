@@ -26,6 +26,9 @@ vinyl v1 -jail "-jnone" \
 	-vcl+backend {
 		import hogan from "${vmodhogan}";
 
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+
 		sub vcl_recv {
 			if (req.url == "/invalidate") {
 				if (hogan.invalidate("hogan", "release")) {
@@ -76,7 +79,11 @@ server s1 {
 } -start
 vinyl v1 -start
 
+vinyl v1 -expect HOGAN.hogan.c_restored == 4
 client c1 {
+	txreq -url "/v" -hdr "X-Variant: a"
+	rxresp
+	expect resp.body == "a-1"
 	txreq -url "/invalidate"
 	rxresp
 	expect resp.status == 200

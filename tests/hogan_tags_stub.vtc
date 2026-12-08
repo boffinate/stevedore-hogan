@@ -1,0 +1,66 @@
+vtest "hogan: a generation purge rejects an evicted tagged stub"
+
+# /a is saved then evicted under the 1 MiB resident cap. Its first later hit
+# must read the packed tags from fixed, see foo's generation and refetch.
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: foo" -body "a-1"
+	rxreq
+	expect req.url == "/fill/1"
+	txresp -bodylen 700000
+	rxreq
+	expect req.url == "/fill/2"
+	txresp -bodylen 700000
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: foo" -body "a-2"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M,tags=X-Cache-Tags" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+		sub vcl_recv {
+			if (req.url == "/invalidate") {
+				if (hogan.invalidate("hogan", "foo")) { return (synth(200)); }
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+	} -start
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "a-1"
+	txreq -url "/fill/1"
+	rxresp
+	txreq -url "/fill/2"
+	rxresp
+} -run
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.c_attr_evict > 0
+
+client c1 {
+	txreq -url "/invalidate"
+	rxresp
+	expect resp.status == 200
+} -run
+vinyl v1 -expect HOGAN.hogan.c_tag_purge_kill == 0
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "a-2"
+} -run
+
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 4
+vinyl v1 -vsc HOGAN.*

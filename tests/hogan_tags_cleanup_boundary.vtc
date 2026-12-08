@@ -1,7 +1,7 @@
 vtest "hogan: a delete queued while the cleanup worker is busy is not lost"
 
-# The gate holds the cleanup worker after it has taken foo's purged id off
-# its queue and before it reads anything. Bar's purge commits and queues its
+# The gate holds the cleanup worker after it has taken /a's deleted id off
+# its queue and before it reads anything. /b's delete commits and queues its
 # id while the worker is held, never waiting for it. The worker must find that
 # id after the batch it holds, not sleep with it queued.
 
@@ -25,10 +25,12 @@ vinyl v1 -jail "-jnone" \
 
 		sub vcl_recv {
 			if (req.url == "/invalidate") {
-				if (hogan.invalidate("hogan", req.http.X-Purge-Tag)) {
-					return (synth(200));
+				if (req.http.X-Purge-Tag == "foo") {
+					set req.url = "/a";
+				} else {
+					set req.url = "/b";
 				}
-				return (synth(503));
+				return (purge);
 			}
 		}
 		sub vcl_backend_fetch {
@@ -37,6 +39,8 @@ vinyl v1 -jail "-jnone" \
 		sub vcl_backend_response {
 			set beresp.ttl = 1h;
 		}
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
 	} -start
 
 vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_sweep == 1

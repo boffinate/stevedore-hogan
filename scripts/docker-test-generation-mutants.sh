@@ -1,0 +1,143 @@
+#!/bin/sh
+# Mutate one generational-tag guarantee at a time and prove its VTC fails.
+# HOGAN_MUTANTS selects a space-separated subset; the default runs all eight.
+set -eu
+
+HOGAN_DIR=$(cd "$(dirname "$0")/.." && pwd)
+IMAGE=${HOGAN_IMAGE:-hogan-build-tags:latest}
+
+if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+	echo "missing $IMAGE; run scripts/docker-test.sh first" >&2
+	exit 2
+fi
+
+exec docker run --rm --label ai.ephemeral=true -v "$HOGAN_DIR:/hogan" -w /hogan \
+	-e HOGAN_MUTANTS="${HOGAN_MUTANTS:-publication history_load next_id restore_tagged queued_tags durability_ack lock_order read_barrier}" \
+    "$IMAGE" sh -ceu '
+W=/hogan/.work
+SRC=$W/vinyl-src
+BLD=$W/vinyl-build
+PFX=$W/vinyl-prefix
+ROOT=$W/generation-mutants
+RESULTS=$W/generation-mutants-results
+
+if [ ! -d "$SRC" ] || [ ! -d "$BLD" ] || [ ! -x "$PFX/bin/vinyltest" ]; then
+	echo "missing cached debug Vinyl build; run scripts/docker-test.sh first" >&2
+	exit 2
+fi
+
+mkdir -p "$ROOT"
+mkdir -p "$RESULTS"
+: >"$RESULTS/summary.log"
+trap "rm -rf $ROOT" EXIT
+for name in $HOGAN_MUTANTS; do
+	case "$name" in
+	publication|history_load|next_id|restore_tagged|queued_tags|durability_ack|lock_order|read_barrier) ;;
+	*) echo "unknown mutant: $name" >&2; exit 2 ;;
+	esac
+done
+
+copy_source() {
+	name=$1
+	dir=$ROOT/$name
+	mkdir -p "$dir"
+	cp -a /hogan/Makefile /hogan/src "$dir/"
+	echo "$dir"
+}
+
+build() {
+	dir=$1
+	make -B -C "$dir" VINYLSRC="$SRC" VINYLBUILD="$BLD" O="$dir/out" HOGAN_DEBUG=1
+}
+
+run_vtc() {
+	dir=$1 tests=$2 label=$3 log=$dir/$3.log
+	for test in $tests; do
+		[ -f "/hogan/tests/$test" ] || { echo "missing VTC $test" >&2; exit 1; }
+	done
+	set +e
+	(cd /hogan/tests && PATH="$PFX/sbin:$PFX/bin:$PATH" vinyltest -k -b 128M -j1 -t 60 -v \
+		-Dlibhogan="$dir/out/libhogan.so" -Dvmodhogan="$dir/out/libvmod_hogan.so" \
+		$tests) >"$log" 2>&1
+	rc=$?
+	set -e
+	cp "$log" "$RESULTS/$label.log"
+	printf "%s rc=%s tests=%s\n" "$label" "$rc" "$tests" >>"$RESULTS/summary.log"
+	if [ "$rc" -eq 0 ]; then return 0; fi
+	grep "^----" "$log" >&2 || true
+	if grep -Eiq "^----.*[Tt]imeout|FAIL VCL does not compile|Cannot stat file" "$log"; then
+		echo "$label timed out; it did not demonstrate the mutation" >&2
+		exit 1
+	fi
+	return "$rc"
+}
+
+mutate() {
+	name=$1 dir=$2
+	python3 - "$name" "$dir/src/hogan_storage.c" "$dir/src/hogan_purge.inc" "$dir/src/hogan_stale.inc" <<"PY"
+import pathlib
+import sys
+
+name = sys.argv[1]
+storage, purge, stale = map(pathlib.Path, sys.argv[2:])
+
+def replace(path, old, new):
+    text = path.read_text()
+    if text.count(old) != 1:
+        raise SystemExit(f"{name}: missing or ambiguous anchor in {path.name}")
+    path.write_text(text.replace(old, new, 1))
+
+if name == "publication":
+    replace(storage, "hogan_tag_set_stale_locked(sc, fs->reservation, set)", "0")
+    replace(storage, "hogan_tag_set_stale_locked(sc, reservation, set)", "0")
+elif name == "history_load":
+    replace(storage, "sc->tag_gen != NULL && !hg_map_set", "0 && !hg_map_set")
+elif name == "next_id":
+    replace(storage, "sc->tag_gen_high >= sc->next_id", "0")
+elif name == "restore_tagged":
+    replace(storage, "if (ntags != 0)\n\t\thogan_flag_set(ho, HO_F_TAGGED);", "if (0)\n\t\thogan_flag_set(ho, HO_F_TAGGED);")
+elif name == "queued_tags":
+    replace(stale, "pending != NULL", "0")
+elif name == "read_barrier":
+    text = stale.read_text()
+    if "tag_order_mtx" in text or text.count("pthread_mutex_lock(&sc->tag_view_mtx)") != 2:
+        raise SystemExit(f"{name}: missing or ambiguous reader lock anchors")
+    stale.write_text(text.replace("tag_view_mtx", "tag_order_mtx"))
+elif name == "lock_order":
+    replace(purge, "#ifdef HOGAN_DEBUG\n\tif (sc->test_tag_gen_gate != NULL)", "PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));\n#ifdef HOGAN_DEBUG\n\tif (sc->test_tag_gen_gate != NULL)")
+    replace(purge, "if (!probe.held)\n\t\t\tgoto done;", "if (!probe.held) {\n\t\t\tPTOK(pthread_mutex_lock(&sc->tag_order_mtx));\n\t\t\tgoto done;\n\t\t}")
+    replace(purge, "rocksdb_write(sc->db, wopt, wb, &err);", "rocksdb_write(sc->db, wopt, wb, &err);\n\tPTOK(pthread_mutex_lock(&sc->tag_order_mtx));")
+elif name == "durability_ack":
+    replace(purge, "if (injected)", "(void)injected;\n\tif (0)")
+else:
+    raise SystemExit(f"unknown mutant: {name}")
+PY
+}
+
+# Baselines prevent an unrelated broken VTC from looking like a caught mutant.
+BASE=$(copy_source baseline)
+build "$BASE"
+run_vtc "$BASE" "hogan_tags_fetch_race.vtc hogan_tags_kill9.vtc hogan_tags_empty_restart.vtc hogan_tags_restart.vtc hogan_tags_pending.vtc hogan_tags_write_fail.vtc hogan_tags_generation_order.vtc hogan_tags_sync_resident.vtc hogan_tags_sync_stub.vtc hogan_tags_deliver_race.vtc hogan_tags_304_race.vtc hogan_tags_floor.vtc hogan_tags_unrelated_fetch.vtc" baseline
+
+check_mutant() {
+	name=$1 tests=$2
+	case " $HOGAN_MUTANTS " in *" $name "*) ;; *) return 0 ;; esac
+	dir=$(copy_source "$1")
+	mutate "$name" "$dir"
+	build "$dir"
+	if run_vtc "$dir" "$tests" "$name"; then
+		echo "$name mutant unexpectedly passed: $tests" >&2
+		exit 1
+	fi
+	echo "=== $name mutant rejected"
+}
+
+check_mutant publication "hogan_tags_fetch_race.vtc"
+check_mutant history_load "hogan_tags_kill9.vtc"
+check_mutant next_id "hogan_tags_empty_restart.vtc"
+check_mutant restore_tagged "hogan_tags_restart.vtc"
+check_mutant queued_tags "hogan_tags_pending.vtc"
+check_mutant durability_ack "hogan_tags_write_fail.vtc"
+check_mutant lock_order "hogan_tags_generation_order.vtc"
+check_mutant read_barrier "hogan_tags_sync_resident.vtc hogan_tags_sync_stub.vtc"
+'

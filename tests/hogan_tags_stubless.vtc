@@ -1,0 +1,61 @@
+vtest "hogan: stale ignores malloc and Hogan Transient objects without stubs"
+
+# A staleness check only judges Hogan objects with permanent stubs. A response
+# placed in malloc and one placed in a Hogan-backed Transient store both lack
+# that record, so the VCL check must let their originating delivery finish.
+
+server s1 {
+	rxreq
+	expect req.url == "/malloc"
+	txresp -hdr "X-Cache-Tags: foo" -body "malloc"
+	rxreq
+	expect req.url == "/transient"
+	txresp -hdr "X-Cache-Tags: foo" -body "transient"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-smalloc=malloc,16M" \
+	-arg "-sA=hogan,${tmpdir}/a.db,16M,tags=X-Cache-Tags" \
+	-arg "-sTransient=hogan,${tmpdir}/transient.db,16M" \
+	-arg "-pshortlived=60" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver {
+			if (hogan.stale()) {
+				set resp.http.X-Hogan-Stale = "true";
+			} else {
+				set resp.http.X-Hogan-Stale = "false";
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("A"); }
+		sub vcl_backend_response {
+			if (bereq.url == "/malloc") {
+				set beresp.storage = storage.malloc;
+				set beresp.ttl = 1h;
+			} else {
+				set beresp.ttl = 1s;
+				set beresp.grace = 0s;
+				set beresp.keep = 0s;
+			}
+		}
+	} -start
+
+client c1 {
+	txreq -url "/malloc"
+	rxresp
+	expect resp.body == "malloc"
+	expect resp.http.X-Hogan-Stale == "false"
+	txreq -url "/transient"
+	rxresp
+	expect resp.body == "transient"
+	expect resp.http.X-Hogan-Stale == "false"
+} -run
+
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 2
+vinyl v1 -expect HOGAN.A.c_persist == 0
+vinyl v1 -expect HOGAN.Transient.c_persist == 0
+vinyl v1 -vsc HOGAN.*

@@ -1,9 +1,8 @@
-vtest "hogan: a tag purge's memberships go while a reader still holds the object"
+vtest "hogan: URL purge queues memberships while a reader holds the object"
 
-# The second request for /a holds the object in vcl_deliver. Foo's purge kills
-# it and deletes its metadata, but its records are deleted only when the
-# reader lets go. The memberships must not wait for that: the metadata delete
-# itself queues the id.
+# A URL purge makes the selected object unavailable for reuse, while its
+# current reader keeps it alive. Final destruction must queue primary deletion
+# and then membership cleanup when that reader releases it.
 
 server s1 {
 	rxreq
@@ -19,11 +18,8 @@ vinyl v1 -jail "-jnone" \
 		import vtc;
 
 		sub vcl_recv {
-			if (req.url == "/invalidate") {
-				if (hogan.invalidate("hogan", req.http.X-Purge-Tag)) {
-					return (synth(200));
-				}
-				return (synth(503));
+			if (req.method == "PURGE") {
+				return (purge);
 			}
 		}
 		sub vcl_backend_fetch {
@@ -32,7 +28,10 @@ vinyl v1 -jail "-jnone" \
 		sub vcl_backend_response {
 			set beresp.ttl = 1h;
 		}
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
 		sub vcl_deliver {
+			# The request deliberately holds a selected object while URL purge
+			# tests deferred destruction. Generation checks run in other VTCs.
 			if (req.http.X-Hold) {
 				vtc.sleep(3s);
 			}
@@ -57,11 +56,11 @@ client c2 {
 delay 0.5
 
 client c3 {
-	txreq -url "/invalidate" -hdr "X-Purge-Tag: foo"
+	txreq -req PURGE -url "/a"
 	rxresp
 	expect resp.status == 200
 } -run
-vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_delete == 2
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_delete == 0
 vinyl v1 -expect HOGAN.hogan.c_delete == 0
 
 client c2 -wait

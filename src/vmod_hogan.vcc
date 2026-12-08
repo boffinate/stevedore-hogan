@@ -5,14 +5,22 @@ $Synopsis auto
 
 $Function VOID begin_fetch(STRING store)
 
-Capture the selected store's purge counter before accessing the origin.
+Reserve the selected store's unique object ID before accessing the origin.
 Call in vcl_backend_fetch for every backend attempt. Failure fails the VCL
-operation; a tagged response without a valid capture cannot be reused.
+operation; a tagged response without a valid reservation cannot be reused.
 
 $Function BOOL invalidate(STRING store, STRING tag)
 
 Synchronously invalidate one exact, case-sensitive tag in the named store.
-Return true only after live invalidation and durable recovery-metadata deletion.
-Return false if startup has not completed or the operation could not complete.
-Previously selected responses may finish. A false result may have invalidated
-some objects; retrying is safe.
+Return true after the generation and any history floor change are WAL-synced
+and published. Purges can run during restoration. Final delivery decisions must
+call stale(); a response already being transmitted can finish. Return false on
+invalid arguments, admission refusal, exhausted IDs or failure. An ambiguous
+RocksDB error refuses further purges until reopening reconciles durable history.
+
+$Function BOOL stale()
+
+Return true when the current object is stale under the published history or
+its copied 304 publication was rejected. Call at the start of both vcl_hit and vcl_deliver, and restart when it
+returns true. Objects outside Hogan and Hogan objects without a stub return
+false, except for a copied 304 explicitly rejected by its Hogan source.

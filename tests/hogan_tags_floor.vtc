@@ -1,0 +1,84 @@
+vtest "hogan: bounded history raises a durable floor for tagged and untagged objects"
+
+# Unique purges fill a two-entry table. Dropping history must conservatively
+# reject all older IDs, including objects which never carried a purged tag.
+server s1 {
+    rxreq
+    txresp -body "old-untagged"
+    rxreq
+    txresp -hdr "X-Cache-Tags: keep" -body "keep"
+} -start
+
+vinyl v1 -jail "-jnone" \
+    -arg "-E${libhogan}" \
+    -arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,tag_history=2" \
+    -vcl+backend {
+        import hogan from "${vmodhogan}";
+
+        sub vcl_recv {
+            if (req.method == "PURGE") {
+                if (hogan.invalidate("hogan", req.http.X-Purge-Tag)) { return (synth(200)); }
+                return (synth(503));
+            }
+        }
+        sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+        sub vcl_backend_response { set beresp.ttl = 1h;  }
+        sub vcl_hit {
+            if (hogan.stale()) { return (restart); }
+
+        }
+        sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+    } -start
+
+
+client cfill {
+    txreq -url "/a"
+    rxresp
+    expect resp.body == "old-untagged"
+    txreq -url "/keep"
+    rxresp
+    expect resp.body == "keep"
+} -run
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_persist == 2
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+client cpurge {
+    txreq -req PURGE -url "/" -hdr "X-Purge-Tag: first"
+    rxresp
+    expect resp.status == 200
+    txreq -req PURGE -url "/" -hdr "X-Purge-Tag: second"
+    rxresp
+    expect resp.status == 200
+    txreq -req PURGE -url "/" -hdr "X-Purge-Tag: third"
+    rxresp
+    expect resp.status == 200
+} -run
+vinyl v1 -expect HOGAN.hogan.c_tag_purge_kill == 0
+server s1 {
+    rxreq
+    expect req.url == "/a"
+    txresp -body "new-untagged"
+} -start
+client c1 {
+    txreq -url "/a"
+    rxresp
+    expect resp.body == "new-untagged"
+} -run
+server s1 -wait
+vinyl v1 -stop
+server s1 {
+    rxreq
+    expect req.url == "/keep"
+    txresp -hdr "X-Cache-Tags: keep" -body "new-keep"
+} -start
+vinyl v1 -start
+client c2 {
+    txreq -url "/keep"
+    rxresp
+    expect resp.body == "new-keep"
+    txreq -url "/keep"
+    rxresp
+    expect resp.body == "new-keep"
+} -run
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 1

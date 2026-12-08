@@ -1,0 +1,234 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
+/* This is included after Hogan's storage types so it can validate a fixed
+ * record without exposing those private layouts to the VMOD. */
+
+struct hogan_stale_memo {
+	const struct objcore *oc;
+	uint64_t id;
+	uint64_t purge_counter;
+	uint64_t floor;
+	unsigned magic;
+#define HOGAN_STALE_MEMO_MAGIC 0x30547a91
+	int result;
+};
+
+static const char hogan_stale_priv_key;
+
+static void
+hogan_stale_unref(const struct vrt_ctx *ctx, struct objcore **oc)
+{
+	(void)HSH_DerefObjCore(ctx->req->wrk, oc);
+}
+
+/* Return a request-local answer only while its object is still selectable and
+ * the full published purge view is unchanged. next_id cannot certify this:
+ * ordinary saves advance it without changing which cached verdict is valid. */
+static int
+hogan_stale_memo_get(const struct vrt_ctx *ctx, const struct objcore *oc,
+    uint64_t counter, uint64_t floor, int *result)
+{
+	struct vmod_priv *priv;
+	struct hogan_stale_memo *memo;
+
+	priv = VRT_priv_task(ctx, &hogan_stale_priv_key);
+	if (priv == NULL || priv->priv == NULL)
+		return (0);
+	CAST_OBJ_NOTNULL(memo, priv->priv, HOGAN_STALE_MEMO_MAGIC);
+	if (memo->oc != oc || memo->id != hogan_ho(oc)->id ||
+	    (oc->flags & OC_F_DYING) || memo->purge_counter != counter ||
+	    memo->floor != floor)
+		return (0);
+	*result = memo->result;
+	return (1);
+}
+
+static void
+hogan_stale_memo_put(const struct vrt_ctx *ctx, const struct objcore *oc,
+    uint64_t counter, uint64_t floor, int result)
+{
+	struct vmod_priv *priv;
+	struct hogan_stale_memo *memo;
+
+	priv = VRT_priv_task(ctx, &hogan_stale_priv_key);
+	if (priv == NULL)
+		return;
+	memo = priv->priv;
+	if (memo == NULL) {
+		memo = WS_Alloc(ctx->ws, sizeof *memo);
+		if (memo == NULL)
+			return;
+		INIT_OBJ(memo, HOGAN_STALE_MEMO_MAGIC);
+		priv->priv = memo;
+	}
+	CAST_OBJ_NOTNULL(memo, priv->priv, HOGAN_STALE_MEMO_MAGIC);
+	memo->oc = oc;
+	memo->id = hogan_ho(oc)->id;
+	memo->purge_counter = counter;
+	memo->floor = floor;
+	memo->result = result;
+}
+
+int
+hogan_tag_stale(const struct vrt_ctx *ctx)
+{
+	struct objcore *oc, *held;
+	struct hogan_sc *sc;
+	struct hogan_obj *ho;
+	struct hogan_tag_pending *pending;
+	struct hogan_fixed fixed;
+	rocksdb_perfcontext_t *perf;
+	const struct hg_digest *digests;
+	uint64_t floor, counter, id;
+	uint64_t block_reads;
+	size_t len;
+	char *value, *err = NULL;
+	unsigned n;
+	int stale, result;
+	char key[8];
+
+	if (ctx == NULL || ctx->req == NULL || (oc = ctx->req->objcore) == NULL)
+		return (0);
+	CHECK_OBJ_NOTNULL(oc, OBJCORE_MAGIC);
+	/* Only this explicit copied-304 rejection overrides the generic
+	 * stubless/non-Hogan false result. Ordinary dying responses retain it. */
+	if ((oc->flags & OC_F_DYING) && ObjHasAttr(ctx->req->wrk, oc, OA_FLAGS) &&
+	    ObjCheckFlag(ctx->req->wrk, oc, OF_PUBLISH_REJECTED))
+		return (1);
+	if (oc->stobj->stevedore == NULL || oc->stobj->priv2 == 0 ||
+	    oc->stobj->stevedore->methods != &hogan_methods)
+		return (0);
+	sc = hogan_sc_of(oc);
+	ho = hogan_ho(oc);
+	if (sc->tags_header == NULL || sc->tag_gen == NULL)
+		return (0);
+	HSTAT_ADD(sc, c_tag_stale, 1);
+	if (oc->flags & OC_F_DYING)
+		return (1);
+	/* Take the extra lifetime reference before tag_view_mtx: publication can
+	 * reach that mutex while holding an object lock. */
+	HSH_Ref(oc);
+	held = oc;
+
+	PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
+	floor = hg_map_floor(sc->tag_gen);
+	counter = sc->tag_epoch;
+	if (hogan_stale_memo_get(ctx, oc, counter, floor, &result)) {
+		PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
+		HSTAT_ADD(sc, c_tag_stale_memo, 1);
+		hogan_stale_unref(ctx, &held);
+		return (result);
+	}
+	id = ho->id;
+	if (id < floor || id == 0) {
+		PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
+		HSTAT_ADD(sc, c_tag_stale_floor, 1);
+		HSH_Kill(oc);
+		hogan_stale_unref(ctx, &held);
+		return (1);
+	}
+	/* The floor precedes this shortcut: an untagged record below a forced
+	 * floor is deliberately no longer safe to serve. */
+	if (!(hogan_flags(ho) & HO_F_TAGGED)) {
+		PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
+		HSTAT_ADD(sc, c_tag_stale_skip, 1);
+		hogan_stale_memo_put(ctx, oc, counter, floor, 0);
+		hogan_stale_unref(ctx, &held);
+		return (0);
+	}
+	if (id > sc->tag_gen_high) {
+		PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
+		HSTAT_ADD(sc, c_tag_stale_skip, 1);
+		hogan_stale_memo_put(ctx, oc, counter, floor, 0);
+		hogan_stale_unref(ctx, &held);
+		return (0);
+	}
+	VTAILQ_FOREACH(pending, &sc->tag_pending, list) {
+		if (pending->id == id)
+			break;
+	}
+	if (pending != NULL) {
+		stale = hogan_tag_set_stale_locked(sc, id, pending->set);
+		counter = sc->tag_epoch;
+		floor = hg_map_floor(sc->tag_gen);
+		PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
+		if (stale)
+			HSTAT_ADD(sc, c_tag_stale_generation, 1);
+		if (stale)
+			HSH_Kill(oc);
+		HSTAT_ADD(sc, c_tag_stale_queued, 1);
+		hogan_stale_memo_put(ctx, oc, counter, floor, stale);
+		hogan_stale_unref(ctx, &held);
+		return (stale);
+	}
+	PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
+	hogan_key(id, key);
+#ifdef HOGAN_DEBUG
+	if (sc->test_tag_read_fail > 0 && __atomic_add_fetch(&sc->test_tag_reads,
+	    1, __ATOMIC_RELAXED) == sc->test_tag_read_fail) {
+		HSTAT_ADD(sc, c_tag_stale_read_fail, 1);
+		HSH_Kill(oc);
+		hogan_stale_unref(ctx, &held);
+		return (1);
+	}
+	if (sc->test_tag_record_missing != NULL &&
+	    access(sc->test_tag_record_missing, F_OK) == 0) {
+		HSTAT_ADD(sc, c_tag_stale_missing, 1);
+		HSH_Kill(oc);
+		hogan_stale_unref(ctx, &held);
+		return (1);
+	}
+#endif
+	HSTAT_ADD(sc, c_tag_stale_read, 1);
+	if (hogan_flags(ho) & HO_F_EVICTED)
+		HSTAT_ADD(sc, c_tag_stale_read_stub, 1);
+	else
+		HSTAT_ADD(sc, c_tag_stale_read_resident, 1);
+	/* PerfContext is thread-local, so body reloads on other workers cannot
+	 * be mistaken for I/O caused by this fixed-record lookup. */
+	perf = rocksdb_perfcontext_create();
+	rocksdb_set_perf_level(rocksdb_enable_count);
+	rocksdb_perfcontext_reset(perf);
+	value = rocksdb_get_cf(sc->db, sc->ropt, sc->cf_fixed, key, sizeof key,
+	    &len, &err);
+	block_reads = rocksdb_perfcontext_metric(perf, rocksdb_block_read_count);
+	rocksdb_set_perf_level(rocksdb_disable);
+	rocksdb_perfcontext_destroy(perf);
+	HSTAT_ADD(sc, c_tag_stale_block_read, block_reads);
+	if (block_reads != 0)
+		HSTAT_ADD(sc, c_tag_stale_read_io, 1);
+#ifdef HOGAN_DEBUG
+	if (value != NULL && sc->test_tag_record_corrupt != NULL &&
+	    access(sc->test_tag_record_corrupt, F_OK) == 0)
+		len = 0;
+#endif
+	if (err != NULL || value == NULL ||
+	    hogan_fixed_tags(value, len, &fixed, &digests, &n) != 0 || n == 0) {
+		if (err != NULL)
+			HSTAT_ADD(sc, c_tag_stale_read_fail, 1);
+		else if (value == NULL)
+			HSTAT_ADD(sc, c_tag_stale_missing, 1);
+		else
+			HSTAT_ADD(sc, c_tag_stale_bad_record, 1);
+		if (err != NULL)
+			rocksdb_free(err);
+		if (value != NULL)
+			rocksdb_free(value);
+		HSH_Kill(oc);
+		hogan_stale_unref(ctx, &held);
+		return (1);
+	}
+	PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
+	stale = (oc->flags & OC_F_DYING) != 0 || hogan_ho(oc)->id != id ||
+	    hogan_tag_digests_stale_locked(sc, id, digests, n);
+	counter = sc->tag_epoch;
+	floor = hg_map_floor(sc->tag_gen);
+	PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
+	rocksdb_free(value);
+	if (stale)
+		HSTAT_ADD(sc, c_tag_stale_generation, 1);
+	if (stale)
+		HSH_Kill(oc);
+	hogan_stale_unref(ctx, &held);
+	hogan_stale_memo_put(ctx, oc, counter, floor, stale);
+	return (stale);
+}

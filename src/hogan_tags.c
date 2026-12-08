@@ -94,21 +94,35 @@ hogan_tags_parse(const void *v, size_t l, unsigned max_tags, size_t max_bytes,
 	r = malloc(alloc);
 	if (r == NULL)
 		return (NULL);
-	r->n = n;
-	r->bytes = bytes;
+	r->allocated_bytes = alloc;
+	/* Keep the allocation sized for the validated header, then compact the
+	 * copied representation. The bounds above deliberately apply before this
+	 * pass: a repeated token cannot bypass the configured input limits. */
+	r->n = 0;
+	r->bytes = 0;
 	unsigned char *dst = (unsigned char *)(r->tag + n);
 	i = n = 0;
 	while (i < l) {
+		bool duplicate = false;
 		while (i < l && (p[i] == ' ' || p[i] == '\t')) i++;
 		start = i;
 		while (i < l && p[i] != ',' && p[i] != ' ' && p[i] != '\t') i++;
 		end = i;
 		while (i < l && (p[i] == ' ' || p[i] == '\t')) i++;
-		r->tag[n].ptr = dst;
-		r->tag[n].len = end - start;
-		memcpy(dst, p + start, end - start);
-		dst += end - start;
-		n++;
+		for (unsigned u = 0; u < r->n; u++)
+			if (r->tag[u].len == end - start &&
+			    memcmp(r->tag[u].ptr, p + start, end - start) == 0) {
+				duplicate = true;
+				break;
+			}
+		if (!duplicate) {
+			r->tag[r->n].ptr = dst;
+			r->tag[r->n].len = end - start;
+			memcpy(dst, p + start, end - start);
+			dst += end - start;
+			r->n++;
+			r->bytes += end - start;
+		}
 		if (i < l) i++;
 	}
 	return (r);

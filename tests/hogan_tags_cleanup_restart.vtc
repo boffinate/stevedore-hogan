@@ -1,6 +1,6 @@
 vtest "hogan: tag cleanup sweeps after a restart with no new deletes"
 
-# The gate holds the cleanup worker with the purged id taken off its queue,
+# The gate holds the cleanup worker with the deleted id taken off its queue,
 # before it reads anything, so the stale membership survives kill -9. The next
 # process deletes nothing itself, so only its unconditional first sweep after
 # the loader can remove that membership.
@@ -24,10 +24,8 @@ vinyl v1 -jail "-jnone" \
 
 		sub vcl_recv {
 			if (req.url == "/invalidate") {
-				if (hogan.invalidate("hogan", "foo")) {
-					return (synth(200));
-				}
-				return (synth(503));
+				set req.url = "/a";
+				return (purge);
 			}
 		}
 		sub vcl_backend_fetch {
@@ -36,6 +34,8 @@ vinyl v1 -jail "-jnone" \
 		sub vcl_backend_response {
 			set beresp.ttl = 1h;
 		}
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
 	} -start
 
 # The first sweep, over the empty index.

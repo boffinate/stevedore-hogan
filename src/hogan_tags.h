@@ -24,6 +24,7 @@ struct hogan_tag {
 struct hogan_tagset {
 	unsigned		n;
 	size_t			bytes;
+	size_t			allocated_bytes;
 	struct hogan_tag	tag[];
 };
 

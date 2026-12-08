@@ -24,10 +24,12 @@ vinyl v1 -jail "-jnone" \
 
 		sub vcl_recv {
 			if (req.url == "/invalidate") {
-				if (hogan.invalidate("hogan", req.http.X-Purge-Tag)) {
-					return (synth(200));
+				if (req.http.X-Purge-Tag == "t1") {
+					set req.url = "/w";
+				} else {
+					set req.url = "/k";
 				}
-				return (synth(503));
+				return (purge);
 			}
 		}
 		sub vcl_backend_fetch {
@@ -36,6 +38,8 @@ vinyl v1 -jail "-jnone" \
 		sub vcl_backend_response {
 			set beresp.ttl = 1h;
 		}
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
 	} -start
 
 # The first sweep, over the empty index.
@@ -55,7 +59,7 @@ client c1 {
 vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_delete == 300
 vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_scan == 0
 
-# /k's t2 membership survived: purging t2 kills it.
+# /k's t2 membership survived: deleting it removes that last membership.
 client c1 {
 	txreq -url "/invalidate" -hdr "X-Purge-Tag: t2"
 	rxresp
@@ -64,7 +68,7 @@ client c1 {
 	rxresp
 	expect resp.body == "k-2"
 } -run
-vinyl v1 -expect HOGAN.hogan.c_tag_purge_kill == 2
+vinyl v1 -expect HOGAN.hogan.c_delete == 2
 vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_delete == 301
 
 server s1 -wait

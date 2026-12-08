@@ -1,0 +1,34 @@
+vtest "hogan: generation publication holds the reservation lock until sync"
+
+# The gated writer asks another thread to try the publication mutex just
+# before sync. Dropping the lock there must fail the purge rather than expose
+# a partial order between reservations, old hits and the pending generation.
+shell {touch ${tmpdir}/gate}
+vinyl v1 -jail "-jnone" \
+    -arg "-E${libhogan}" \
+    -arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_tag_gen_gate=${tmpdir}/gate" \
+    -vcl {
+        import hogan from "${vmodhogan}";
+        backend default none;
+        sub vcl_recv {
+            if (hogan.invalidate("hogan", "foo")) { return (synth(200)); }
+            return (synth(503));
+        }
+        sub vcl_hit { if (hogan.stale()) { return (restart); } }
+        sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+    } -start
+client cpurge {
+    txreq -req PURGE
+    rxresp
+    expect resp.status == 200
+} -start
+shell {
+    for n in $(seq 1 250); do
+        test -f ${tmpdir}/gate.held && exit 0
+        sleep 0.02
+    done
+    exit 1
+}
+shell {rm ${tmpdir}/gate}
+client cpurge -wait
+vinyl v1 -expect HOGAN.hogan.c_tag_purge_complete == 1

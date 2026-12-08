@@ -1,6 +1,6 @@
 vtest "hogan: close does not wait for queued tag cleanup"
 
-# The gate holds the cleanup worker with foo's purged id taken off its queue.
+# The gate holds the cleanup worker with /a's deleted id taken off its queue.
 # An orderly stop must not wait for it, and drops the id. The next start's
 # first sweep removes the stale membership.
 
@@ -21,10 +21,8 @@ vinyl v1 -jail "-jnone" \
 
 		sub vcl_recv {
 			if (req.url == "/invalidate") {
-				if (hogan.invalidate("hogan", req.http.X-Purge-Tag)) {
-					return (synth(200));
-				}
-				return (synth(503));
+				set req.url = "/a";
+				return (purge);
 			}
 		}
 		sub vcl_backend_fetch {
@@ -33,6 +31,8 @@ vinyl v1 -jail "-jnone" \
 		sub vcl_backend_response {
 			set beresp.ttl = 1h;
 		}
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
 	} -start
 
 vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_sweep == 1

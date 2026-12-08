@@ -84,6 +84,14 @@ main(int argc, char **argv)
 	ht = hogan_tags_new(db, tag, obj);
 	tags = hogan_tags_parse(" blue,green\t", 12, 8, 64, &err);
 	assert(tags != NULL && err == NULL && tags->n == 2);
+	struct hogan_tagset *duplicates = hogan_tags_parse("blue,blue,green,blue",
+	    20, 8, 64, &err);
+	assert(duplicates != NULL && err == NULL && duplicates->n == 2 &&
+	    duplicates->bytes == 9 && duplicates->tag[0].len == 4 &&
+	    duplicates->tag[1].len == 5);
+	/* Raw input bounds still apply before duplicate compaction. */
+	assert(hogan_tags_parse("blue,blue", 9, 1, 64, &err) == NULL);
+	free(err); err = NULL;
 	assert(hogan_tags_parse("blue,,green", 11, 8, 64, &err) == NULL);
 	free(err); err = NULL;
 	assert(hogan_tags_parse("blue,", 5, 8, 64, &err) == NULL);
@@ -213,7 +221,7 @@ main(int argc, char **argv)
 	}
 
 	hogan_tag_cursor_fini(&cursor);
-	hogan_tagset_free(blue); hogan_tagset_free(tags); hogan_tags_destroy(ht);
+	hogan_tagset_free(duplicates); hogan_tagset_free(blue); hogan_tagset_free(tags); hogan_tags_destroy(ht);
 	rocksdb_readoptions_destroy(ro); rocksdb_writeoptions_destroy(wo);
 	rocksdb_column_family_handle_destroy(meta); rocksdb_column_family_handle_destroy(obj);
 	rocksdb_column_family_handle_destroy(tag); rocksdb_column_family_handle_destroy(def);

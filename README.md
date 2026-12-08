@@ -16,8 +16,11 @@ Built-in disk tags are described in [docs/disk-tags.md](docs/disk-tags.md), incl
 |---|---|---|
 | `memtable=<bytes>` | RAM/8, at least 16M and at most 256M | Body write buffer, up to three of them. The meta and fixed column families get an eighth of it each, up to two. |
 | `blockcache=<bytes>` | 16M | RocksDB block cache, one LRU shared by every column family. It holds data blocks of the `meta`, `fixed` and `body` SST files, and their index and filter blocks too. Hogan sets no blob cache, so blob reads do not go through it. |
+| `sst_index=binary\|fixed\|partitioned` | binary | RocksDB SST index layout. `fixed` uses two-level indexes only for fixed records; `partitioned` uses them for every column family. All share the `blockcache=` budget. Existing SST files remain readable when changing this setting; new files use the chosen layout. |
 | `min_blob=<bytes>` | 0 | Smallest body column family value stored as a blob. The value is the attribute block (56 bytes, plus the headers and any ESI data) followed by the body. Refused above 0 with `disk=`: a body kept in an SST file is rewritten by every compaction of its level, so one body compaction could rewrite up to all live bytes, more than the reserve allows for. |
-| `tags=<header>` | off | Enable exact, case-sensitive disk tags from this stored response header. Requires `hogan.begin_fetch()` and the patched Vinyl publication hook; see [disk tags](docs/disk-tags.md). |
+| `tags=<header>` | off | Enable exact, case-sensitive disk tags from this stored response header. Requires `hogan.begin_fetch()`, `hogan.stale()` in hit and deliver, and the patched Vinyl publication hook; see [disk tags](docs/disk-tags.md). |
+| `tag_index=0\|1` | 1 | Measurement option: with 0, skip writing both tag membership families while retaining generation checks. The default keeps both indexes and their cleanup queue. |
+| `tag_history=<n>` | `objects=`, or 1,048,576 when off | Maximum retained purge generations. Trimming raises a durable floor which also invalidates unrelated older objects. |
 | `sync=0\|1` | 0 | fsync the WAL on every batch. |
 | `direct_reads=0\|1` | 1 | Open SST and blob files for reading with O_DIRECT. It is on by default because buffered reads make the page cache a second cache outside the RAM size, so the RAM size no longer describes the memory hogan uses. Fellow reads with direct I/O too, and every 3M-object benchmark ran with direct reads. The cost: when the whole data set fits in the page cache, buffered reads are faster. At 100k objects and a 256M RAM size, buffered reads gave 117,214 warm-hit RPS against 111,662, and 21,963 mixed-read RPS against 20,459. |
 | `direct_writes=0\|1` | 1 | Write the SST and blob files of flushes and compactions with O_DIRECT, bypassing the page cache. The WAL stays buffered. It is on by default because buffered writes filled about 12 GiB of page cache after a fill of 3M objects, and direct writes cost nothing measurable in throughput, CPU or latency. |
@@ -28,7 +31,12 @@ Built-in disk tags are described in [docs/disk-tags.md](docs/disk-tags.md), incl
 | `queue=<bytes>` | min(64M, RAM/8) | Most bytes of saves waiting for the writer, counting each save's records: body, headers and metadata. A finished fetch waits for room beyond it. With `disk=`, also the largest object saved. |
 | `linger=<µs>` | 1000 | How long the writer lets a short batch fill, from the arrival of its first record. 0 turns it off. |
 | `test_read_fail=<n>` | off | Test builds (`HOGAN_DEBUG=1`) only: the *n*th RocksDB read of a reload, counted from 1, fails as if RocksDB had returned an error. |
+| `test_tag_gen_gate=<path>` | off | Test builds only: hold the generation writer before sync while the file exists, then have a second thread verify the publication mutex is still held. |
+| `test_tag_gen_fail=<path>` | off | Test builds only: fail a generation batch before the RocksDB write, without publishing history. |
 | `test_tag_save_fail=<path>` | off | Test builds only: while the file exists, fail tagged saves after their primary records and ID reservation enter the batch, exercising rollback. |
+| `test_tag_read_fail=<n>` | off | Test builds only: fail the *n*th fixed tag-record read made by `hogan.stale()`. |
+| `test_tag_record_corrupt=<path>` | off | Test builds only: while the file exists, make `hogan.stale()` reject its fixed tag record as malformed. |
+| `test_tag_record_missing=<path>` | off | Test builds only: while the file exists, make `hogan.stale()` reject its fixed tag record as missing. |
 | `test_write_fail=<path>` | off | Test builds only: while the file exists, every batch write fails as if RocksDB had returned an error. |
 | `test_ban_fail=<path>` | off | Test builds only: while the file exists, the key of every new ban fails to be written, as if RocksDB had returned an error. Vinyl then exports its whole ban list. |
 | `test_export_delay=<µs>` | off | Test builds only: sleep this long at the start of every ban list export, after Vinyl has taken its snapshot of the list. |
@@ -56,7 +64,7 @@ The RAM size covers bodies and object headers only. RocksDB's write buffers and 
 3 × memtable + 2 × memtable/8 + 2 × memtable/8 + blockcache = 3.5 × memtable + blockcache
 ```
 
-With tags enabled, the two index column families add up to another half memtable in write buffers. Pending tags and the optional object registry add separate costs described in [disk tags](docs/disk-tags.md).
+With tags enabled, the two index families and generation history add up to another three quarters of a memtable in write buffers. The purge-history table and temporary pruning list also sit outside the resident budget; their gauges report allocated and peak bytes. Pending tags and the optional object registry add separate costs described in [disk tags](docs/disk-tags.md).
 
 At the defaults without tags that is 912M at 2G, 128M at 256M and 72M at 128M or less. The batch the writer is building (up to the queue size in body copies) and Vinyl's own memory come on top of that. The write buffers hold recently saved bodies, which is why the memtable default scales with the RAM size: a fixed 256M next to a 256M budget would serve much of the traffic meant to come from disk out of the memtable.
 
@@ -205,19 +213,21 @@ After `disk=` is lowered across a restart, the filesystem itself needs free room
 
 ## On-disk format
 
-This is format 4. Every saved object has one primary record in each of three column families, all keyed by the object's id as 8 bytes, big-endian. The three are written in one batch when the object is saved and deleted in one batch when it is freed. Records are in host byte order.
+This is format 5. Every saved object has one primary record in each of three column families, all keyed by the object's id as 8 bytes, big-endian. The three are written in one batch when the object is saved and deleted in one batch when it is freed. Records are in host byte order.
 
 | Column family | Record | Size | Written |
 |---|---|---|---|
-| `meta` | magic `HGM4`, version, `t_origin`, `ttl`, `grace`, `keep`, ban time | 40 B | at the save, again on every TTL or ban change that alters them, and by the loader for each object it attaches to the newest ban |
-| `fixed` | magic `HGF4`, version, `oa_present`, digest, body length (OA_LEN), VXID, Vary length, object flags (OA_FLAGS), one byte of Hogan flags (bit 0 means tagged), the length of the headers and ESI data in the body record, then the Vary string | 64 B plus Vary | once, at the save |
-| `body` | magic `HGA4`, version, headers length, ESI data length, gzip bits, last-modified time (56 B), then the stored headers, the ESI data and the body | 56 B plus headers, ESI data and body | once, at the save |
+| `meta` | magic `HGM5`, version, `t_origin`, `ttl`, `grace`, `keep`, ban time | 40 B | at the save, again on every TTL or ban change that alters them, and by the loader for each object it attaches to the newest ban |
+| `fixed` | magic `HGF5`, version, `oa_present`, digest, body length (OA_LEN), VXID, Vary length, object flags (OA_FLAGS), one byte of Hogan flags (bit 0 means tagged), the length of the headers and ESI data in the body record, then the Vary string and versioned packed tag digests (or explicit untagged record) | 64 B plus Vary and packed tags | once, at the save |
+| `body` | magic `HGA5`, version, headers length, ESI data length, gzip bits, last-modified time (56 B), then the stored headers, the ESI data and the body | 56 B plus headers, ESI data and body | once, at the save |
 
 A TTL or ban change rewrites only the 40 B meta record, built from the objcore without touching the object's headers. `meta` and `fixed` keep their records in SST files, and only `body` uses BlobDB, so the Vary string can be read without touching a blob.
 
+The `tag_gen` family stores purge digest generations; floor and sequence records are committed with them. Purges sync their own WAL batch before acknowledgement, independently of ordinary save `sync=`. Hits and deliveries must check `hogan.stale()`; see [disk tags](docs/disk-tags.md).
+
 Tagged saves also atomically publish the `tag_objects` reverse index and `object_tags` forward index. Both are reclaimed by the bounded cleanup worker after primary metadata disappears. See [disk tags](docs/disk-tags.md) for their ordering and resource costs.
 
-The default column family holds the bans and `id_mark`, a number above every id ever written. Ids are issued from it, so no id that reached disk is issued again, even after the newest objects are deleted, or a database in another format is cleared, and the cache restarts. Each save that reaches the mark moves it 1,048,576 ids ahead in the same batch. At startup the mark is also written if the newest record is above it, which is the case for a database from a build without the mark.
+The default column family holds the bans and `id_mark`, a number above every id ever written. On restart the allocator also advances above the purge high-water mark and floor. IDs are issued from it, so no id that reached disk is issued again, even after the newest objects are deleted, or a database in another format is cleared, and the cache restarts. Each save that reaches the mark moves it 1,048,576 ids ahead in the same batch. At startup the mark is also written if the newest record is above it, which is the case for a database from a build without the mark.
 
 At startup the loader reads `meta` and `fixed` side by side in one pass, and that is all it reads: each live object comes back as a stub. A reload is one Get of the `body` value; a reload of the body alone, for an object whose headers are already in RAM, copies only the body out of it. The loader logs how long it took: `hogan: restored N objects (K moved to the newest ban), skipped M, in S s`.
 

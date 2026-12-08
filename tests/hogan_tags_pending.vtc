@@ -1,8 +1,8 @@
 vtest "hogan: a purge covers a tagged save held before its RocksDB commit"
 
-# The save reaches the writer queue before the index batch is committed.
-# invalidate() must include that pending membership and must not acknowledge
-# before the writer gate opens and the matching recovery metadata is removed.
+# With the ordinary writer blocked, a hit must use queued tags. An unrelated
+# purge forces the generation check without making this object stale. A purge
+# of its own tag must acknowledge before the ordinary writer is released.
 
 server s1 {
 	rxreq
@@ -19,9 +19,12 @@ vinyl v1 -jail "-jnone" \
 	-vcl+backend {
 		import hogan from "${vmodhogan}";
 
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+
 		sub vcl_recv {
 			if (req.url == "/invalidate") {
-				if (hogan.invalidate("hogan", "foo")) {
+				if (hogan.invalidate("hogan", req.http.X-Purge-Tag)) {
 					return (synth(200));
 				}
 				return (synth(503));
@@ -49,14 +52,22 @@ shell {
 	exit 1
 }
 
-client cpurge {
-	txreq -url "/invalidate"
+client cqueued {
+	txreq -url "/invalidate" -hdr "X-Purge-Tag: unrelated"
 	rxresp
 	expect resp.status == 200
-} -start
-shell {sleep 0.1; test -f ${tmpdir}/gate.held}
-shell {rm ${tmpdir}/gate}
-client cpurge -wait
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "a-1"
+} -run
+
+client cpurge {
+	txreq -url "/invalidate" -hdr "X-Purge-Tag: foo"
+	rxresp
+	expect resp.status == 200
+} -run
+vinyl v1 -expect HOGAN.hogan.c_tag_purge_kill == 0
+shell {test -f ${tmpdir}/gate.held; rm ${tmpdir}/gate}
 
 client c1 {
 	txreq -url "/a"

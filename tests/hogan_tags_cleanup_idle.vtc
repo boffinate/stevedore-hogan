@@ -1,8 +1,8 @@
 vtest "hogan: tag cleanup removes a deleted object's memberships without a sweep"
 
 # Saves and hits never make a membership stale, so the cleanup worker must do
-# nothing while only they happen. A tag purge deletes /c's metadata, then its
-# records when the killed object is freed. Each queues /c's id, and the worker
+# nothing while only they happen. A URL purge deletes /c's metadata, then its
+# records when the object is freed. Each queues /c's id, and the worker
 # removes /c's two memberships through its reverse entries, leaving the four
 # live ones unread. The only sweep is the first, over the empty index.
 
@@ -26,10 +26,8 @@ vinyl v1 -jail "-jnone" \
 
 		sub vcl_recv {
 			if (req.url == "/invalidate") {
-				if (hogan.invalidate("hogan", req.http.X-Purge-Tag)) {
-					return (synth(200));
-				}
-				return (synth(503));
+				set req.url = "/c";
+				return (purge);
 			}
 		}
 		sub vcl_backend_fetch {
@@ -38,6 +36,8 @@ vinyl v1 -jail "-jnone" \
 		sub vcl_backend_response {
 			set beresp.ttl = 1h;
 		}
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
 	} -start
 
 vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_sweep == 1

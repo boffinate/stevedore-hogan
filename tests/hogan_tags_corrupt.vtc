@@ -1,0 +1,55 @@
+vtest "hogan: a corrupt fixed tag record fails closed"
+
+# An unrelated purge forces a metadata read without invalidating this tag.
+# The read failure itself must kill the old copy and restart to new bytes.
+server s1 {
+    rxreq
+    txresp -hdr "X-Cache-Tags: foo" -body "old"
+    rxreq
+    txresp -hdr "X-Cache-Tags: foo" -body "new"
+} -start
+
+vinyl v1 -jail "-jnone" \
+    -arg "-E${libhogan}" \
+    -arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_tag_record_corrupt=${tmpdir}/fault" \
+    -vcl+backend {
+        import hogan from "${vmodhogan}";
+
+        sub vcl_recv {
+            if (req.method == "PURGE") {
+                if (hogan.invalidate("hogan", req.http.X-Purge-Tag)) { return (synth(200)); }
+                return (synth(503));
+            }
+        }
+        sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+        sub vcl_backend_response { set beresp.ttl = 1h;  }
+        sub vcl_hit {
+            if (hogan.stale()) { return (restart); }
+
+        }
+        sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+    } -start
+
+
+client cfill {
+    txreq -url "/a"
+    rxresp
+    expect resp.body == "old"
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+shell {touch ${tmpdir}/fault}
+client c1 {
+    txreq -req PURGE -url "/" -hdr "X-Purge-Tag: other"
+    rxresp
+    expect resp.status == 200
+    txreq -url "/a"
+    rxresp
+    expect resp.body == "new"
+    txreq -url "/a"
+    rxresp
+    expect resp.body == "new"
+} -run
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 2
+vinyl v1 -expect HOGAN.hogan.c_tag_stale_bad_record == 1

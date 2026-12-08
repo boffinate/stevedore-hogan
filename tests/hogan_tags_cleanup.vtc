@@ -1,8 +1,8 @@
 vtest "hogan: lazy tag cleanup removes an orphan without touching a prefix tag"
 
-# Purging foo deletes its primary record but deliberately leaves foo's reverse
-# membership. The collector must remove that stale key without an additional
-# foo purge, while foo-live remains a distinct, live tag.
+# A URL purge deletes /dead's primary record but deliberately leaves its
+# membership. The collector must remove that stale key while foo-live remains
+# a distinct, live tag.
 
 server s1 {
 	rxreq
@@ -21,10 +21,8 @@ vinyl v1 -jail "-jnone" \
 
 		sub vcl_recv {
 			if (req.url == "/invalidate") {
-				if (hogan.invalidate("hogan", "foo")) {
-					return (synth(200));
-				}
-				return (synth(503));
+				set req.url = "/dead";
+				return (purge);
 			}
 		}
 		sub vcl_backend_fetch {
@@ -33,6 +31,8 @@ vinyl v1 -jail "-jnone" \
 		sub vcl_backend_response {
 			set beresp.ttl = 1h;
 		}
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
 	} -start
 
 client c1 {
@@ -47,9 +47,8 @@ client c1 {
 	expect resp.status == 200
 } -run
 
-# The worker scans at most 256 memberships per paced pass. This is not another
-# invalidate request: the counter proves it independently removed foo's stale
-# reverse membership after the primary metadata record disappeared.
+# The cleanup counter proves it independently removed the stale reverse
+# membership after the primary metadata record disappeared.
 delay 1
 vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_delete > 0
 

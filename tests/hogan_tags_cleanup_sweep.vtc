@@ -1,6 +1,6 @@
 vtest "hogan: a sweep request counted as a sweep ends gets another sweep"
 
-# With a one-id queue, foo's purge fills the queue and the rest of the deletes
+# With a one-id queue, /a's delete fills the queue and the rest of the deletes
 # become requests for a full sweep. They are counted while the gate holds the
 # worker after its first, empty sweep, before it records which requests that
 # sweep covered. It must not count these: its snapshots predate them, so bar's
@@ -28,10 +28,12 @@ vinyl v1 -jail "-jnone" \
 
 		sub vcl_recv {
 			if (req.url == "/invalidate") {
-				if (hogan.invalidate("hogan", req.http.X-Purge-Tag)) {
-					return (synth(200));
+				if (req.http.X-Purge-Tag == "foo") {
+					set req.url = "/a";
+				} else {
+					set req.url = "/b";
 				}
-				return (synth(503));
+				return (purge);
 			}
 		}
 		sub vcl_backend_fetch {
@@ -40,6 +42,8 @@ vinyl v1 -jail "-jnone" \
 		sub vcl_backend_response {
 			set beresp.ttl = 1h;
 		}
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
 	} -start
 
 shell {
@@ -68,7 +72,7 @@ client c1 {
 	expect resp.status == 200
 } -run
 vinyl v1 -expect HOGAN.hogan.c_delete == 2
-vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_overflow >= 2
+vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_overflow >= 1
 vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_delete == 0
 vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_sweep == 0
 

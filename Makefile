@@ -60,7 +60,7 @@ ALL_CFLAGS	:= $(CFLAGS) $(DEBUG_DEFS) -std=gnu11 -fPIC -pthread \
 		   -DNOT_IN_A_VMOD $(WFLAGS) $(INCLUDES)
 LDLIBS		:= -lrocksdb
 
-OBJS		:= $(BUILDDIR)/hogan_storage.o $(BUILDDIR)/hogan_tags.o $(BUILDDIR)/hogan_vary.o $(BUILDDIR)/VSC_hogan.o
+OBJS		:= $(BUILDDIR)/hogan_storage.o $(BUILDDIR)/hogan_tags.o $(BUILDDIR)/hogan_generations.o $(BUILDDIR)/hogan_vary.o $(BUILDDIR)/VSC_hogan.o
 
 # Rebuild when the compiler, flags or Vinyl tree change. A library built
 # against another Vinyl tree would load and then misbehave, because Vinyl
@@ -84,12 +84,17 @@ $(BUILDDIR)/VSC_hogan.c $(BUILDDIR)/VSC_hogan.h: \
 $(BUILDDIR)/hogan_storage.o: $(HOGAN_SRCDIR)src/hogan_storage.c \
 	$(HOGAN_SRCDIR)src/hogan_api.h $(HOGAN_SRCDIR)src/hogan_tags.h \
 	$(HOGAN_SRCDIR)src/hogan_vary.h $(HOGAN_SRCDIR)src/hogan_purge.inc \
-	$(HOGAN_SRCDIR)src/hogan_cleanup.inc \
+	$(HOGAN_SRCDIR)src/hogan_cleanup.inc $(HOGAN_SRCDIR)src/hogan_stale.inc \
     $(BUILDDIR)/VSC_hogan.h $(FLAGS_STAMP)
 	$(CC) $(ALL_CFLAGS) -c -o $@ $<
 
 $(BUILDDIR)/hogan_tags.o: $(HOGAN_SRCDIR)src/hogan_tags.c \
     $(HOGAN_SRCDIR)src/hogan_tags.h $(FLAGS_STAMP)
+	$(CC) $(ALL_CFLAGS) -c -o $@ $<
+
+$(BUILDDIR)/hogan_generations.o: $(HOGAN_SRCDIR)src/hogan_generations.c \
+    $(HOGAN_SRCDIR)src/hogan_generations.h $(HOGAN_SRCDIR)src/hogan_tags.h \
+    $(FLAGS_STAMP)
 	$(CC) $(ALL_CFLAGS) -c -o $@ $<
 
 $(BUILDDIR)/hogan_vary.o: $(HOGAN_SRCDIR)src/hogan_vary.c \

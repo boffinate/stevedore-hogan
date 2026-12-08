@@ -661,7 +661,72 @@
 .. vinyl_vsc:: c_tag_save
 	:type:	counter
 	:level:	info
-	:oneliner:	Tagged objects whose memberships committed with their primary records
+	:oneliner:	Tagged objects whose packed tag metadata committed with their primary records
+
+.. vinyl_vsc:: c_tag_reject
+	:type:	counter
+	:level:	info
+	:oneliner:	Tagged publications rejected by a purge generation
+
+.. vinyl_vsc:: c_tag_stale
+	:type:	counter
+	:level:	diag
+	:oneliner:	Hogan tag freshness checks
+
+.. vinyl_vsc:: c_tag_stale_memo
+	:type:	counter
+	:level:	diag
+	:oneliner:	Freshness checks answered from the request memo
+
+.. vinyl_vsc:: c_tag_stale_skip
+	:type:	counter
+	:level:	diag
+	:oneliner:	Freshness checks that needed no tag-record read
+
+.. vinyl_vsc:: c_tag_stale_queued
+	:type:	counter
+	:level:	diag
+	:oneliner:	Freshness checks that used queued-save tags
+
+.. vinyl_vsc:: c_tag_stale_read
+	:type:	counter
+	:level:	diag
+	:oneliner:	Fixed tag records read for freshness checks
+
+.. vinyl_vsc:: c_tag_stale_read_stub
+	:type:	counter
+	:level:	diag
+	:oneliner:	Fixed tag records read for stub objects
+
+.. vinyl_vsc:: c_tag_stale_read_resident
+	:type:	counter
+	:level:	diag
+	:oneliner:	Fixed tag records read for resident objects
+
+.. vinyl_vsc:: c_tag_stale_floor
+	:type:	counter
+	:level:	info
+	:oneliner:	Objects rejected below the tag history floor
+
+.. vinyl_vsc:: c_tag_stale_generation
+	:type:	counter
+	:level:	info
+	:oneliner:	Objects rejected by a recorded tag generation
+
+.. vinyl_vsc:: c_tag_stale_read_fail
+	:type:	counter
+	:level:	info
+	:oneliner:	Objects rejected after a tag-record read error
+
+.. vinyl_vsc:: c_tag_stale_missing
+	:type:	counter
+	:level:	info
+	:oneliner:	Objects rejected with no fixed tag record
+
+.. vinyl_vsc:: c_tag_stale_bad_record
+	:type:	counter
+	:level:	info
+	:oneliner:	Objects rejected with a malformed fixed tag record
 
 .. vinyl_vsc:: c_tag_cleanup_scan
 	:type:	counter
@@ -691,12 +756,17 @@
 .. vinyl_vsc:: c_tag_purge_complete
 	:type:	counter
 	:level:	info
-	:oneliner:	Tag purges completed after ordered metadata deletion and WAL sync
+	:oneliner:	Tag purges acknowledged after generation history WAL sync
 
 .. vinyl_vsc:: c_tag_purge_fail
 	:type:	counter
 	:level:	info
 	:oneliner:	Accepted tag purge jobs that did not complete successfully
+
+.. vinyl_vsc:: c_tag_purge_refused
+	:type:	counter
+	:level:	info
+	:oneliner:	Tag purges refused because the bounded admission queue was full
 
 .. vinyl_vsc:: c_tag_purge_kill
 	:type:	counter
@@ -713,5 +783,63 @@
 	:level:	info
 	:format: bytes
 	:oneliner:	Allocated pointer slots in the non-owning object registry
+
+.. vinyl_vsc:: g_rocksdb_cache_bytes
+	:type:	gauge
+	:level:	info
+	:format: bytes
+	:oneliner:	Bytes in the shared RocksDB block cache
+
+.. vinyl_vsc:: g_rocksdb_cache_pinned_bytes
+	:type:	gauge
+	:level:	info
+	:format: bytes
+	:oneliner:	Pinned bytes in the shared RocksDB block cache
+
+.. vinyl_vsc:: g_rocksdb_memtable_bytes
+	:type:	gauge
+	:level:	info
+	:format: bytes
+	:oneliner:	Bytes in active and immutable RocksDB memtables across all families
+
+.. vinyl_vsc:: g_rocksdb_table_reader_bytes
+	:type:	gauge
+	:level:	info
+	:format: bytes
+	:oneliner:	Estimated RocksDB table reader memory across all families
+
+.. vinyl_vsc:: g_tag_history_entries
+	:type:	gauge
+	:level:	info
+	:format: integer
+	:oneliner:	Retained digest generation entries
+
+.. vinyl_vsc:: g_tag_history_bytes
+	:type:	gauge
+	:level:	info
+	:format: bytes
+	:oneliner:	Allocated purge history table memory
+
+.. vinyl_vsc:: g_tag_history_floor
+	:type:	gauge
+	:level:	info
+	:format: integer
+	:oneliner:	Durable purge history floor
+
+.. vinyl_vsc:: g_tag_history_peak_bytes
+	:type:	gauge
+	:level:	info
+	:format: bytes
+	:oneliner:	Peak history table and pruning scratch bytes
+
+.. vinyl_vsc:: c_tag_stale_block_read
+	:type:	counter
+	:level:	info
+	:oneliner:	RocksDB blocks read beyond the block cache by stale fixed lookups
+
+.. vinyl_vsc:: c_tag_stale_read_io
+	:type:	counter
+	:level:	info
+	:oneliner:	Stale fixed lookups that read at least one RocksDB block beyond the cache
 
 .. vinyl_vsc_end::	hogan

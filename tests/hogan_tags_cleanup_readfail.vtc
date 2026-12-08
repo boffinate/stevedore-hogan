@@ -1,6 +1,6 @@
 vtest "hogan: a failed read for a queued id falls back to a full sweep"
 
-# While the file exists, the worker's reads for queued ids fail. Foo's purged
+# While the file exists, the worker's reads for queued ids fail. /a's delete
 # id is dropped, and only the full sweep that the failure requests can remove
 # its stale membership.
 
@@ -23,10 +23,8 @@ vinyl v1 -jail "-jnone" \
 
 		sub vcl_recv {
 			if (req.url == "/invalidate") {
-				if (hogan.invalidate("hogan", req.http.X-Purge-Tag)) {
-					return (synth(200));
-				}
-				return (synth(503));
+				set req.url = "/a";
+				return (purge);
 			}
 		}
 		sub vcl_backend_fetch {
@@ -35,6 +33,8 @@ vinyl v1 -jail "-jnone" \
 		sub vcl_backend_response {
 			set beresp.ttl = 1h;
 		}
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
 	} -start
 
 vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_sweep == 1

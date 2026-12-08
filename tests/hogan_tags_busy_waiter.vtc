@@ -1,0 +1,74 @@
+vtest "hogan: a purge rejects a waiter already joined to a tagged fetch"
+
+# Both the originator and the busy waiter must reject the crossed fetch.
+# Publication rejection is asserted separately from the delivery check.
+
+barrier b_ready cond 2
+barrier b_release cond 2
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	barrier b_ready sync
+	barrier b_release sync
+	# A rejected fetch can wake a reader before its backend socket returns
+	# to the pool. Accept the refetch on a fresh connection in either order.
+	txresp -hdr "Connection: close" -hdr "X-Cache-Tags: foo" -body "old"
+	accept
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: foo" -body "new"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+
+		sub vcl_recv {
+			if (req.url == "/invalidate") {
+				if (hogan.invalidate("hogan", "foo")) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch {
+			hogan.begin_fetch("hogan");
+		}
+		sub vcl_backend_response {
+			set beresp.ttl = 1h;
+		}
+	} -start
+
+client coriginator {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "new"
+} -start
+
+barrier b_ready sync
+
+client cwaiter {
+    txreq -url "/a"
+    rxresp
+    expect resp.body == "new"
+} -start
+vinyl v1 -expect MAIN.busy_sleep > 0
+client cpurge {
+    txreq -url "/invalidate"
+    rxresp
+    expect resp.status == 200
+} -run
+
+barrier b_release sync
+client coriginator -wait
+client cwaiter -wait
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 2
+vinyl v1 -expect HOGAN.hogan.c_tag_reject > 0
+vinyl v1 -vsc HOGAN.*

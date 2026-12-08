@@ -1,8 +1,7 @@
-vtest "hogan: invalidate reports not-ready while tagged objects are loading"
+vtest "hogan: invalidate is ready before tagged objects finish restoring"
 
-# Starting the scan before the loader completes would miss memberships it has
-# not restored. The API must report failure instead of claiming a completed
-# purge; after the gate opens the same request succeeds.
+# History is loaded before the loader starts. The restored first object must
+# fail its hit check, and the gated second object must be deleted by the loader.
 
 server s1 {
 	rxreq
@@ -16,6 +15,9 @@ vinyl v1 -jail "-jnone" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_load_gate=${tmpdir}/gate" \
 	-vcl+backend {
 		import hogan from "${vmodhogan}";
+
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
 		sub vcl_recv {
 			if (req.url == "/invalidate") {
 				if (hogan.invalidate("hogan", "foo")) {
@@ -49,13 +51,27 @@ shell {
 client c1 {
 	txreq -url "/invalidate"
 	rxresp
-	expect resp.status == 503
-} -run
-shell {rm ${tmpdir}/gate}
-vinyl v1 -expect HOGAN.hogan.c_restored == 2
-client c1 {
-	txreq -url "/invalidate"
-	rxresp
 	expect resp.status == 200
 } -run
+server s1 {
+    rxreq
+    expect req.url == "/a"
+    txresp -hdr "X-Cache-Tags: foo" -body "new-a"
+    rxreq
+    expect req.url == "/b"
+    txresp -hdr "X-Cache-Tags: foo" -body "new-b"
+} -start
+client cfirst {
+    txreq -url "/a"
+    rxresp
+    expect resp.body == "new-a"
+} -run
+shell {rm ${tmpdir}/gate}
+vinyl v1 -expect HOGAN.hogan.c_restore_skip >= 1
+client clast {
+    txreq -url "/b"
+    rxresp
+    expect resp.body == "new-b"
+} -run
+server s1 -wait
 vinyl v1 -vsc HOGAN.*

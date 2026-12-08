@@ -1,235 +1,230 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
-/* Included after the queue and object lifetime helpers: the purge worker
- * needs the same private locks and FIFO as ordinary persistence producers. */
-struct hogan_purge_run {
+
+#ifdef HOGAN_DEBUG
+struct hogan_gen_lock_probe {
 	struct hogan_sc *sc;
-	struct worker *wrk;
-	unsigned queued;
-	uint64_t *pending;
-	size_t npending;
+	int held;
+};
+
+static void *
+hogan_gen_lock_probe(void *priv)
+{
+	struct hogan_gen_lock_probe *probe = priv;
+	int error = pthread_mutex_trylock(&probe->sc->tag_order_mtx);
+
+	probe->held = error == EBUSY;
+	if (error == 0)
+		PTOK(pthread_mutex_unlock(&probe->sc->tag_order_mtx));
+	return (NULL);
+}
+#endif
+
+struct hogan_gen_entry {
+	struct hg_digest digest;
+	uint64_t generation;
+};
+
+struct hogan_gen_collect {
+	struct hogan_gen_entry *entries;
+	size_t count;
+	const struct hogan_gen_entry *updates;
+	unsigned nupdates;
 };
 
 static int
-hogan_tag_id_cmp(const void *a, const void *b)
+hogan_gen_collect(const struct hg_digest *digest, uint64_t generation,
+    void *priv)
 {
-	uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
-	return ((x > y) - (x < y));
-}
+	struct hogan_gen_collect *c = priv;
 
-static int
-hogan_tag_fence(struct hogan_sc *sc)
-{
-	struct hogan_rec *r;
-	uint64_t fence;
-	int wake, ok;
-
-	ALLOC_OBJ(r, HOGAN_REC_MAGIC);
-	if (r == NULL)
-		return (-1);
-	r->kind = HR_FENCE;
-	PTOK(pthread_mutex_lock(&sc->q_mtx));
-	if (!sc->q_running || sc->closing || sc->tag_writer_failed) {
-		PTOK(pthread_mutex_unlock(&sc->q_mtx));
-		FREE_OBJ(r);
-		return (-1);
-	}
-	fence = ++sc->tag_fence_next;
-	r->bound = fence;
-	wake = hogan_enqueue_locked(sc, r);
-	PTOK(pthread_mutex_unlock(&sc->q_mtx));
-	hogan_wake(sc, wake);
-	PTOK(pthread_mutex_lock(&sc->q_mtx));
-	while (sc->tag_fence_done < fence && sc->q_running &&
-	    !sc->q_failing && !sc->tag_writer_failed && !sc->closing)
-		PTOK(pthread_cond_wait(&sc->q_done, &sc->q_mtx));
-	ok = sc->tag_fence_done >= fence && !sc->tag_writer_failed;
-	PTOK(pthread_mutex_unlock(&sc->q_mtx));
-	return (ok ? 0 : -1);
-}
-
-static int
-hogan_tag_kill_id(uint64_t id, void *priv)
-{
-	struct hogan_purge_run *run = priv;
-	struct hogan_sc *sc = run->sc;
-	struct objcore *oc;
-	struct hogan_obj *ho;
-	struct hogan_rec *r;
-	struct hogan_mstripe *ms;
-	int contended, wake;
-
-	ALLOC_OBJ(r, HOGAN_REC_MAGIC);
-	if (r == NULL)
-		return (-1);
-	r->kind = HR_META_DELETE;
-	r->id = id;
-	for (;;) {
-		oc = hogan_reg_ref(sc, id, &contended);
-		if (!contended)
-			break;
-		PTOK(pthread_mutex_lock(&sc->q_mtx));
-		wake = sc->closing;
-		PTOK(pthread_mutex_unlock(&sc->q_mtx));
-		if (wake) {
-			FREE_OBJ(r);
-			return (-1);
-		}
-		/* An unrelated ban may hold this objhead over a header reload.
-		 * Drop every registry lock before waiting and resolve the id anew. */
-		VTIM_sleep(0.001);
-	}
-	ms = &sc->meta_stripes[id % HOGAN_STRIPES];
-	if (oc != NULL) {
-		HSH_Kill(oc);
-		HSTAT_ADD(sc, c_tag_purge_kill, 1);
-		ho = hogan_ho(oc);
-		PTOK(pthread_mutex_lock(&ms->mtx));
-		hogan_flag_set(ho, HO_F_TAG_INVALID);
-	} else
-		PTOK(pthread_mutex_lock(&ms->mtx));
-	/* The stripe orders this deletion after every metadata decision already
-	 * made for the id. Later producers see TAG_INVALID before enqueueing. */
-	if (!hogan_enqueue(sc, r, &wake)) {
-		PTOK(pthread_mutex_unlock(&ms->mtx));
-		FREE_OBJ(r);
-		if (oc != NULL)
-			(void)HSH_DerefObjCore(run->wrk, &oc);
-		return (-1);
-	}
-	PTOK(pthread_mutex_unlock(&ms->mtx));
-	hogan_wake(sc, wake);
-	if (oc != NULL)
-		(void)HSH_DerefObjCore(run->wrk, &oc);
-	if (++run->queued == HOGAN_BATCH) {
-		run->queued = 0;
-		return (hogan_tag_fence(sc));
-	}
+	for (unsigned i = 0; i < c->nupdates; i++)
+		if (hg_digest_cmp(digest, &c->updates[i].digest) == 0)
+			return (0);
+	c->entries[c->count].digest = *digest;
+	c->entries[c->count++].generation = generation;
 	return (0);
 }
 
 static int
-hogan_tag_scan_kill(uint64_t id, void *priv)
+hogan_gen_cmp(const void *a, const void *b)
 {
-	struct hogan_purge_run *run = priv;
+	const struct hogan_gen_entry *ea = a, *eb = b;
 
-	/* A commit between the fence and snapshot can place an id in both sets. */
-	if (run->npending != 0 && bsearch(&id, run->pending, run->npending,
-	    sizeof id, hogan_tag_id_cmp) != NULL)
-		return (0);
-	return (hogan_tag_kill_id(id, priv));
+	return ((ea->generation > eb->generation) -
+	    (ea->generation < eb->generation));
 }
 
+/* The ordering barrier keeps reservations and publication behind the sync.
+ * Hit decisions use the RAM view, published before the barrier is released.
+ * Only a full history allocates a temporary list; normal purges cost at most
+ * sixteen table updates, independent of object fan-out and history size. */
 static int
-hogan_tag_matches(const struct hogan_tagset *set, const char *tag)
+hogan_tag_generation_write(struct hogan_sc *sc,
+    struct hogan_purge_job **jobs, unsigned njobs, int *uncertain)
 {
-	size_t len = strlen(tag);
-	unsigned i;
+	struct hogan_gen_entry updates[16], *trim = NULL;
+	struct hogan_gen_collect collect;
+	struct hg_digest digest;
+	rocksdb_writebatch_t *wb;
+	rocksdb_writeoptions_t *wopt;
+	uint64_t generation = 0, floor;
+	size_t count, capacity, added = 0, ndrop = 0;
+	unsigned nupdates = 0, i, j;
+	char value[8], *err = NULL;
+	int result = -1, injected = 0;
 
-	for (i = 0; i < set->n; i++)
-		if (set->tag[i].len == len &&
-		    memcmp(set->tag[i].ptr, tag, len) == 0)
-			return (1);
-	return (0);
-}
-
-static int
-hogan_tag_purge(struct worker *wrk, struct hogan_sc *sc, const char *tag)
-{
-	struct hogan_tag_pending *p;
-	struct hogan_purge_run run = {sc, wrk, 0, NULL, 0};
-	const rocksdb_snapshot_t *snapshot;
-	uint64_t *ids = NULL, resume = 0;
-	size_t n = 0, i;
-	char *err = NULL;
-	int rc = -1;
-
-	if (!__atomic_load_n(&sc->tag_load_ready, __ATOMIC_ACQUIRE))
-		return (-1);
-	/* Fence first, rather than observing an empty queue: the writer may
-	 * already own a batch. Failed writes never acquire a successful view. */
-	if (hogan_tag_fence(sc) != 0)
-		return (-1);
+	assert(njobs > 0 && njobs <= 16);
+	wb = rocksdb_writebatch_create();
+	wopt = rocksdb_writeoptions_create();
+	rocksdb_writeoptions_set_sync(wopt, 1);
 	PTOK(pthread_mutex_lock(&sc->tag_order_mtx));
-	VTAILQ_FOREACH(p, &sc->tag_pending, list)
-		if (hogan_tag_matches(p->set, tag))
-			n++;
-	if (n != 0) {
-		ids = malloc(n * sizeof *ids);
-		if (ids == NULL) {
-			PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
-			return (-1);
+	/* UINT64_MAX remains an exhausted sentinel, never an allocated ID. */
+	if (sc->next_id > UINT64_MAX - njobs || sc->tag_epoch == UINT64_MAX)
+		goto done;
+	for (i = 0; i < njobs; i++) {
+		hg_digest_tag(jobs[i]->tag, strlen(jobs[i]->tag), &digest);
+		generation = sc->next_id++;
+		for (j = 0; j < nupdates; j++)
+			if (hg_digest_cmp(&updates[j].digest, &digest) == 0)
+				break;
+		if (j == nupdates) {
+			updates[j].digest = digest;
+			nupdates++;
+			if (!hg_map_get(sc->tag_gen, &digest, NULL))
+				added++;
 		}
+		updates[j].generation = generation;
 	}
-	i = 0;
-	VTAILQ_FOREACH(p, &sc->tag_pending, list)
-		if (hogan_tag_matches(p->set, tag))
-			ids[i++] = p->id;
-	/* A writer removes pending memberships only after committing. Under
-	 * this lock each membership is in the snapshot, the pending copy, or
-	 * both. New registrations observe the increment before publishing. */
-	snapshot = rocksdb_create_snapshot(sc->db);
-	if (sc->tag_epoch == UINT64_MAX) {
-		PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
-		rocksdb_release_snapshot(sc->db, snapshot);
-		free(ids);
-		return (-1);
+	floor = hg_map_floor(sc->tag_gen);
+	capacity = hg_map_capacity(sc->tag_gen);
+	count = hg_map_count(sc->tag_gen);
+	if (sc->stats->g_tag_history_peak_bytes < hg_map_bytes(sc->tag_gen))
+		sc->stats->g_tag_history_peak_bytes = hg_map_bytes(sc->tag_gen);
+	if (added > capacity - count) {
+		/* Trim in chunks to amortize the scan, and never forget a generation
+		 * without durably making every object below it stale. */
+		if (count > SIZE_MAX / sizeof *trim - nupdates)
+			goto done;
+		trim = malloc((count + nupdates) * sizeof *trim);
+		if (trim == NULL)
+			goto done;
+		if (sc->stats->g_tag_history_peak_bytes < hg_map_bytes(sc->tag_gen) +
+		    (count + nupdates) * sizeof *trim)
+			sc->stats->g_tag_history_peak_bytes = hg_map_bytes(sc->tag_gen) +
+			    (count + nupdates) * sizeof *trim;
+		memset(&collect, 0, sizeof collect);
+		collect.entries = trim;
+		collect.updates = updates;
+		collect.nupdates = nupdates;
+		AZ(hg_map_visit(sc->tag_gen, hogan_gen_collect, &collect));
+		for (i = 0; i < nupdates; i++)
+			trim[collect.count++] = updates[i];
+		qsort(trim, collect.count, sizeof *trim, hogan_gen_cmp);
+		ndrop = collect.count - (capacity - capacity / 4);
+		assert(ndrop > 0);
+		if (trim[ndrop - 1].generation > floor)
+			floor = trim[ndrop - 1].generation;
+		for (size_t k = 0; k < ndrop; k++)
+			rocksdb_writebatch_delete_cf(wb, sc->cf_tag_gen,
+			    (const char *)trim[k].digest.bytes, HG_DIGEST_LEN);
 	}
-	sc->tag_epoch++;
-	PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
-	if (n != 0)
-		qsort(ids, n, sizeof *ids, hogan_tag_id_cmp);
-	run.pending = ids;
-	run.npending = n;
-	for (i = 0; i < n; i++)
-		if (hogan_tag_kill_id(ids[i], &run) != 0)
-			goto out;
-	do {
-		rc = hogan_tags_scan(sc->tags, sc->ropt, snapshot, tag,
-		    strlen(tag), &resume, HOGAN_BATCH, hogan_tag_scan_kill, &run, &err);
-	} while (rc > 0);
-	if (rc != 0 || hogan_tag_fence(sc) != 0) {
-		rc = -1;
-		goto out;
+	for (i = 0; i < nupdates; i++) {
+		if (updates[i].generation <= floor)
+			continue;
+		hogan_key(updates[i].generation, value);
+		rocksdb_writebatch_put_cf(wb, sc->cf_tag_gen,
+		    (const char *)updates[i].digest.bytes, HG_DIGEST_LEN,
+		    value, sizeof value);
 	}
-	/* Purge durability is independent of ordinary save sync=. The ordered
-	 * fence proves all selected metadata deletes preceded this WAL sync. */
-	rocksdb_flush_wal(sc->db, 1, &err);
-	rc = err == NULL ? 0 : -1;
-out:
+	hogan_key(floor, value);
+	rocksdb_writebatch_put_cf(wb, sc->cf_default, hogan_taggen_floor_key,
+	    sizeof hogan_taggen_floor_key - 1, value, sizeof value);
+	hogan_key(generation, value);
+	rocksdb_writebatch_put_cf(wb, sc->cf_default, hogan_taggen_high_key,
+	    sizeof hogan_taggen_high_key - 1, value, sizeof value);
+#ifdef HOGAN_DEBUG
+	if (sc->test_tag_gen_gate != NULL) {
+		struct hogan_gen_lock_probe probe = { .sc = sc, .held = 0 };
+		pthread_t thread;
+		/* A different thread distinguishes a held mutex from a recursive
+		 * self-lock check, without timing assumptions about request scheduling. */
+		hogan_test_gate(sc->test_tag_gen_gate);
+		PTOK(pthread_create(&thread, NULL, hogan_gen_lock_probe, &probe));
+		PTOK(pthread_join(thread, NULL));
+		if (!probe.held)
+			goto done;
+	}
+	injected = sc->test_tag_gen_fail != NULL &&
+	    access(sc->test_tag_gen_fail, F_OK) == 0;
+#endif
+	if (injected)
+		goto done;
+	rocksdb_write(sc->db, wopt, wb, &err);
 	if (err != NULL) {
-		fprintf(stderr, "hogan: tag purge failed: %s\n", err);
+		/* RocksDB may have committed despite reporting failure. Until open
+		 * reloads durable history, issuing another purge could overwrite an
+		 * unknown generation. Refuse further purges in this process. */
+		*uncertain = 1;
+		fprintf(stderr, "hogan: tag history write failed; reopen required "
+		    "before more purges: %s\n", err);
 		rocksdb_free(err);
+		goto done;
 	}
-	rocksdb_release_snapshot(sc->db, snapshot);
-	free(ids);
-	return (rc);
+	/* Readers may use the previous view during sync, but acknowledgment
+	 * must follow publication of the complete durable generation. */
+	PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
+	for (size_t k = 0; k < ndrop; k++)
+		(void)hg_map_remove(sc->tag_gen, &trim[k].digest, NULL);
+	for (i = 0; i < nupdates; i++)
+		if (updates[i].generation > floor)
+			AN(hg_map_set(sc->tag_gen, &updates[i].digest,
+			    updates[i].generation));
+	hg_map_set_floor(sc->tag_gen, floor);
+	sc->tag_gen_high = generation;
+	sc->tag_epoch++;
+	PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
+	result = 0;
+done:
+	PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
+	free(trim);
+	rocksdb_writeoptions_destroy(wopt);
+	rocksdb_writebatch_destroy(wb);
+	return (result);
 }
 
 static void *
-hogan_tag_purger(struct worker *wrk, void *priv)
+hogan_tag_gen_writer(struct worker *wrk, void *priv)
 {
 	struct hogan_sc *sc = priv;
-	struct hogan_purge_job *job;
-	int result;
+	struct hogan_purge_job *jobs[16], *job;
+	unsigned n;
+	int result, uncertain = 0;
 
+	(void)wrk;
 	PTOK(pthread_mutex_lock(&sc->tag_purge_mtx));
 	for (;;) {
 		while (VTAILQ_EMPTY(&sc->tag_purges) && !sc->tag_purge_stop)
-			PTOK(pthread_cond_wait(&sc->tag_purge_cond, &sc->tag_purge_mtx));
+			PTOK(pthread_cond_wait(&sc->tag_purge_cond,
+			    &sc->tag_purge_mtx));
 		if (VTAILQ_EMPTY(&sc->tag_purges) && sc->tag_purge_stop)
 			break;
-		job = VTAILQ_FIRST(&sc->tag_purges);
-		VTAILQ_REMOVE(&sc->tag_purges, job, list);
+		n = 0;
+		while ((job = VTAILQ_FIRST(&sc->tag_purges)) != NULL) {
+			assert(n < 16);
+			jobs[n++] = job;
+			VTAILQ_REMOVE(&sc->tag_purges, job, list);
+		}
 		PTOK(pthread_mutex_unlock(&sc->tag_purge_mtx));
-		result = hogan_tag_purge(wrk, sc, job->tag);
-		if (result == 0)
-			HSTAT_ADD(sc, c_tag_purge_complete, 1);
-		else
-			HSTAT_ADD(sc, c_tag_purge_fail, 1);
+		result = uncertain ? -1 :
+		    hogan_tag_generation_write(sc, jobs, n, &uncertain);
+		HSTAT_ADD(sc, c_tag_purge_complete, result == 0 ? n : 0);
+		HSTAT_ADD(sc, c_tag_purge_fail, result == 0 ? 0 : n);
 		PTOK(pthread_mutex_lock(&sc->tag_purge_mtx));
-		job->result = result;
-		job->done = 1;
-		sc->tag_purge_count--;
+		for (unsigned i = 0; i < n; i++) {
+			jobs[i]->result = result;
+			jobs[i]->done = 1;
+		}
+		sc->tag_purge_count -= n;
 		sc->stats->g_tag_purge_jobs = sc->tag_purge_count;
 		PTOK(pthread_cond_broadcast(&sc->tag_purge_cond));
 	}
@@ -249,8 +244,9 @@ hogan_tag_invalidate_inner(const struct vrt_ctx *ctx, const char *store,
 	if (ctx == NULL || ctx->req == NULL || tag == NULL)
 		return (-1);
 	sc = hogan_tag_store(store);
-	if (sc == NULL || sc->tags_header == NULL || !sc->tag_purge_started ||
-	    !__atomic_load_n(&sc->tag_load_ready, __ATOMIC_ACQUIRE))
+	/* History is loaded synchronously at open. Object restoration cannot
+	 * hide a dependency from generation checks, so it is not an admission gate. */
+	if (sc == NULL || sc->tags_header == NULL || !sc->tag_purge_started)
 		return (-1);
 	set = hogan_tags_parse(tag, strlen(tag), 1, sc->tag_max_bytes, NULL);
 	if (set == NULL || set->n != 1 || set->tag[0].len != strlen(tag)) {
@@ -265,6 +261,7 @@ hogan_tag_invalidate_inner(const struct vrt_ctx *ctx, const char *store,
 	PTOK(pthread_mutex_lock(&sc->tag_purge_mtx));
 	if (sc->tag_purge_stop || sc->tag_purge_count >= 16) {
 		PTOK(pthread_mutex_unlock(&sc->tag_purge_mtx));
+		HSTAT_ADD(sc, c_tag_purge_refused, 1);
 		free(job.tag);
 		return (-1);
 	}

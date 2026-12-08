@@ -1,0 +1,56 @@
+vtest "hogan: duplicate response tags persist as one generation set"
+
+server s1 {
+	rxreq
+	expect req.url == "/dup"
+	txresp -hdr "X-Cache-Tags: foo, foo, bar, foo" -body "old"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+		sub vcl_recv {
+			if (req.url == "/invalidate") {
+				if (hogan.invalidate("hogan", "foo")) { return (synth(200)); }
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+	} -start
+
+client c1 {
+	txreq -url "/dup"
+	rxresp
+	expect resp.body == "old"
+} -run
+
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -stop
+server s1 {
+    rxreq
+    expect req.url == "/dup"
+    txresp -hdr "X-Cache-Tags: foo" -body "new"
+} -start
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.c_restored == 1
+
+client c1 {
+	txreq -url "/invalidate"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/dup"
+	rxresp
+	expect resp.body == "new"
+} -run
+
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 1
+vinyl v1 -vsc HOGAN.*

@@ -1,0 +1,102 @@
+vtest "hogan: a purged 304 source cannot move to malloc"
+
+# A's tagged source is stale while the 304 is held. The replacement drops the
+# tag and routes to malloc, so only the source-rejected publication flag can
+# carry the rejection across the storage move. An untagged source makes the
+# same move and remains reusable.
+barrier b_ready cond 2
+barrier b_release cond 2
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr {ETag: "a"} -hdr "X-Cache-Tags: foo" -body "old"
+	rxreq
+	expect req.url == "/other"
+	txresp -hdr {ETag: "other"} -body "other-old"
+	rxreq
+	expect req.url == "/a"
+	expect req.http.If-None-Match == {"a"}
+	barrier b_ready sync
+	barrier b_release sync
+	# A restarted request can open before the 304 socket is recycled.
+	txresp -status 304 -nolen -hdr "Connection: close"
+	accept
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr {ETag: "a-new"} -hdr "X-Cache-Tags: foo" -body "new"
+	rxreq
+	expect req.url == "/other"
+	expect req.http.If-None-Match == {"other"}
+	txresp -status 304 -nolen
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+    -arg "-smalloc=malloc,16M" \
+	-arg "-sA=hogan,${tmpdir}/a.db,16M,tags=X-Cache-Tags" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+		sub vcl_recv {
+			if (req.method == "PURGE") {
+				if (hogan.invalidate("A", req.http.X-Purge-Tag)) { return (synth(200)); }
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("A"); }
+		sub vcl_backend_response {
+			set beresp.ttl = 1s;
+			set beresp.grace = 0s;
+			set beresp.keep = 1h;
+			if (beresp.was_304) {
+				unset beresp.http.X-Cache-Tags;
+				set beresp.storage = storage.malloc;
+			} else {
+				set beresp.storage = storage.A;
+			}
+		}
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	} -start
+
+client cfill {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "old"
+	txreq -url "/other"
+	rxresp
+	expect resp.body == "other-old"
+} -run
+delay 1.2
+client cheld {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "new"
+} -start
+barrier b_ready sync
+client cpurge {
+	txreq -req PURGE -url "/a" -hdr "X-Purge-Tag: foo"
+	rxresp
+	expect resp.status == 200
+} -run
+barrier b_release sync
+client cheld -wait
+client chit {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "new"
+} -run
+
+# The third request for /other is a hit of its malloc 304 replacement.
+client cother {
+	txreq -url "/other"
+	rxresp
+	expect resp.body == "other-old"
+	txreq -url "/other"
+	rxresp
+	expect resp.body == "other-old"
+} -run
+
+server s1 -wait
+vinyl v1 -expect HOGAN.A.c_tag_reject > 0
+vinyl v1 -expect MAIN.backend_req == 5
+vinyl v1 -vsc HOGAN.*

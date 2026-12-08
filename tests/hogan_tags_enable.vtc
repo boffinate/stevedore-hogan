@@ -43,6 +43,9 @@ vinyl v2 -jail "-jnone" \
 	-vcl+backend {
 		import hogan from "${vmodhogan}";
 
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+
 		sub vcl_recv {
 			if (req.url == "/invalidate") {
 				if (hogan.invalidate("hogan", "foo")) { return (synth(200)); }

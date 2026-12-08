@@ -1,0 +1,53 @@
+vtest "hogan: an unrelated purge preserves an in-flight tagged fetch"
+
+barrier b_ready cond 2
+barrier b_release cond 2
+server s1 {
+    rxreq
+    barrier b_ready sync
+    barrier b_release sync
+    txresp -hdr "X-Cache-Tags: foo" -body "old"
+} -start
+
+vinyl v1 -jail "-jnone" \
+    -arg "-E${libhogan}" \
+    -arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags" \
+    -vcl+backend {
+        import hogan from "${vmodhogan}";
+
+        sub vcl_recv {
+            if (req.method == "PURGE") {
+                if (hogan.invalidate("hogan", req.http.X-Purge-Tag)) { return (synth(200)); }
+                return (synth(503));
+            }
+        }
+        sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+        sub vcl_backend_response { set beresp.ttl = 1h;  }
+        sub vcl_hit {
+            if (hogan.stale()) { return (restart); }
+
+        }
+        sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+    } -start
+
+client cfetch {
+    txreq -url "/a"
+    rxresp
+    expect resp.body == "old"
+} -start
+barrier b_ready sync
+client cpurge {
+    txreq -req PURGE -url "/a" -hdr "X-Purge-Tag: other"
+    rxresp
+    expect resp.status == 200
+} -run
+barrier b_release sync
+client cfetch -wait
+client chit {
+    txreq -url "/a"
+    rxresp
+    expect resp.body == "old"
+} -run
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 1
+vinyl v1 -expect HOGAN.hogan.c_tag_reject == 0

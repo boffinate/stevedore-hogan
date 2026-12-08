@@ -17,3 +17,9 @@ vmod_invalidate(VRT_CTX, VCL_STRING store, VCL_STRING tag)
 {
 	return (hogan_tag_invalidate(ctx, store, tag) == 0);
 }
+
+VCL_BOOL v_matchproto_(td_hogan_stale)
+vmod_stale(VRT_CTX)
+{
+	return (hogan_tag_stale(ctx));
+}
