@@ -226,12 +226,19 @@
 #define HOGAN_EVICT_SCAN	64
 #define HOGAN_EVICT_EMPTY	16
 #define HOGAN_BATCH		256
-/* The loader waits once more records than this are in the queue: 16
- * batches, under 0.5 MB of records. This holds the queue near the limit,
+/* A batch of nothing but metadata updates may grow to this. At sync=1 a
+ * restart is bound by the writer's syncs, one per batch, and the loader
+ * queues one update per object it attaches to the newest ban. Any other
+ * record kind holds a batch to HOGAN_BATCH, so a save never shares a sync
+ * with more than HOGAN_BATCH - 1 other records. */
+#define HOGAN_META_BATCH	2048
+/* The loader waits once more records than this are in the queue: two
+ * metadata batches, at 128 bytes of heap a record, so that one is ready
+ * while the writer syncs the other. This holds the queue near the limit,
  * not under it: the loader checks after each record it adds, other
  * producers do not wait here, and the batch the writer has taken is no
  * longer counted. */
-#define HOGAN_LOAD_QUEUE	(16 * HOGAN_BATCH)
+#define HOGAN_LOAD_QUEUE	(2 * HOGAN_META_BATCH)
 /* New bans remembered for finding the bound of an export (struct
  * hogan_bannew). */
 #define HOGAN_BAN_RING		1024
@@ -2954,7 +2961,8 @@ hogan_writer(void *priv)
 	VTAILQ_HEAD(, hogan_rec) batch;
 	rocksdb_writebatch_t *wb;
 	char key[8], *err, *savepoint_error;
-	unsigned nrec, nsave, nmeta, ndel, nfail, nbans, nbskip;
+	unsigned nrec, nother, nsave, nmeta, ndel, nfail, nbans, nbskip;
+	int onlymeta;
 	uint64_t seq, saved_bytes, queued_bytes, prior_mark;
 	uint64_t tag_saved[HOGAN_BATCH];
 	unsigned ntag_saved;
@@ -2996,9 +3004,20 @@ hogan_writer(void *priv)
 			PTOK(pthread_mutex_unlock(&sc->q_mtx));
 			break;
 		}
-		nrec = 0;
-		while (nrec < HOGAN_BATCH &&
-		    (r = VTAILQ_FIRST(&sc->queue)) != NULL) {
+		/* Past HOGAN_BATCH only while every record, the next one
+		 * included, is a metadata update: the batch stops in front of
+		 * a save rather than taking it into a longer sync. Lingering
+		 * still ends at HOGAN_BATCH, so no save waits for a large
+		 * batch to fill. */
+		nrec = nother = 0;
+		onlymeta = 1;
+		while ((r = VTAILQ_FIRST(&sc->queue)) != NULL) {
+			if (r->kind != HR_META)
+				onlymeta = 0;
+			if (nrec >= (onlymeta ? HOGAN_META_BATCH : HOGAN_BATCH))
+				break;
+			if (r->kind != HR_META)
+				nother++;
 			VTAILQ_REMOVE(&sc->queue, r, list);
 			VTAILQ_INSERT_TAIL(&batch, r, list);
 			if (r == sc->q_bans)
@@ -3011,6 +3030,8 @@ hogan_writer(void *priv)
 			}
 			nrec++;
 		}
+		assert(nrec <= HOGAN_META_BATCH);
+		assert(nother == 0 || nrec <= HOGAN_BATCH);
 		/* Records left behind keep q_first_t: they have waited at
 		 * least that long, so the next batch does not linger. */
 		sc->q_len -= nrec;
@@ -3039,8 +3060,10 @@ hogan_writer(void *priv)
 					sc->id_mark = prior_mark;
 				} else {
 					rocksdb_writebatch_pop_save_point(wb, &savepoint_error);
-					if (hogan_flags(ho) & HO_F_TAGGED)
+					if (hogan_flags(ho) & HO_F_TAGGED) {
+						assert(ntag_saved < HOGAN_BATCH);
 						tag_saved[ntag_saved++] = ho->id;
+					}
 				}
 				AZ(savepoint_error);
 				r->copied = len >= 0;
@@ -5630,7 +5653,7 @@ hogan_loader(struct worker *wrk, void *priv)
 	const char *v, *fv;
 	size_t vl, fvl;
 	vtim_real t_now;
-	vtim_mono t_start;
+	vtim_mono t_start, t_scanned = 0, t_waited = 0, t_end;
 	uint64_t id, fid = 0, restored = 0, skipped = 0, moved = 0, cut, capped;
 	rocksdb_writebatch_t *delete_wb;
 	unsigned ndeleted = 0;
@@ -5666,6 +5689,7 @@ hogan_loader(struct worker *wrk, void *priv)
 			goto loader_done;
 		}
 	}
+	t_scanned = VTIM_mono();
 	hogan_key(cut, ckey);
 
 	/* Records naming the newest ban go into the queue only once that ban
@@ -5681,6 +5705,7 @@ hogan_loader(struct worker *wrk, void *priv)
 	while (!sc->load_ban_saved && !hogan_closing(sc))
 		PTOK(pthread_cond_wait(&sc->q_done, &sc->q_mtx));
 	PTOK(pthread_mutex_unlock(&sc->q_mtx));
+	t_waited = VTIM_mono();
 
 	it = rocksdb_create_iterator_cf(sc->db, sc->ropt, sc->cf_meta);
 	fit = rocksdb_create_iterator_cf(sc->db, sc->ropt, sc->cf_fixed);
@@ -5816,9 +5841,23 @@ loader_done:
 	HSTAT_ADD(sc, c_restore_newest, moved);
 	HSTAT_ADD(sc, c_restore_skip, skipped);
 	HSTAT_ADD(sc, c_restored, restored);
+	/* After the counts above: an external driver takes 1 to mean they
+	 * are final, which c_restored alone cannot say for an empty store.
+	 * The gauge starts at 0 because the statistics are visible from the
+	 * moment they are allocated, before anything could be set in them. */
+	__atomic_store_n(&sc->stats->g_loaded, 1, __ATOMIC_RELEASE);
+	/* The three parts add up to the total. A load given up before the
+	 * wait for the newest ban spent all of its time in the first. */
+	t_end = VTIM_mono();
+	if (t_scanned == 0)
+		t_scanned = t_end;
+	if (t_waited == 0)
+		t_waited = t_end;
 	fprintf(stderr, "hogan: restored %ju objects (%ju moved to the newest "
-	    "ban), skipped %ju, in %.3f s\n", (uintmax_t)restored,
-	    (uintmax_t)moved, (uintmax_t)skipped, VTIM_mono() - t_start);
+	    "ban), skipped %ju, in %.3f s: %.3f s cap scan, %.3f s waiting "
+	    "for the newest ban, %.3f s loading\n", (uintmax_t)restored,
+	    (uintmax_t)moved, (uintmax_t)skipped, t_end - t_start,
+	    t_scanned - t_start, t_waited - t_scanned, t_end - t_waited);
 	return (NULL);
 }
 

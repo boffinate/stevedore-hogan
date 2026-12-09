@@ -1,0 +1,137 @@
+vtest "hogan: restore updates share large batches, saves stay in ordinary ones"
+
+# The batch limits are read from the source by hogan_batch_limits.sh, so
+# that the counts below follow them: M is HOGAN_META_BATCH, the limit for a
+# batch of metadata updates only, and B is HOGAN_BATCH, the limit for any
+# other batch.
+#
+# 2M objects are saved, then the cache restarts with the loader held after
+# the first object. Once that object's update is written, batch writes are
+# held too, and one new object is fetched: its save is the batch held at
+# the gate, the only record queued. The loader is let go and queues 2M - 1
+# updates, which the cap of 2M lets through without waiting, and then 300
+# new objects are fetched, so the queue holds 2M - 1 updates followed by
+# 300 saves when the gate opens. The writer must then make exactly
+#
+#   1 (the held save) + 2 (M updates, then M - 1 that stop at the first
+#   save) + ceil(300 / B) (the saves)
+#
+# batches. A batch of updates limited to B, one that went on past a save,
+# or one larger than M changes that count; the last two also trip the
+# writer's own assertions.
+
+shell {exec 2>/dev/null; yes 01234567 | tr -d '\n' | head -c 64 > ${tmpdir}/body.bin}
+
+shell {
+	l=$(sh ${testdir}/hogan_batch_limits.sh) || exit 1
+	set -- $l
+	echo $1 > ${tmpdir}/b
+	echo $((2 * $2)) > ${tmpdir}/n
+}
+
+shell {
+	python3 -I ${testdir}/hogan_backend.py ${tmpdir}/origin.port \
+	    ${tmpdir}/body.bin </dev/null >/dev/null 2>&1 &
+	echo $! > ${tmpdir}/origin.pid
+	for i in $(seq 50); do
+		test -f ${tmpdir}/origin.port && break
+		sleep 0.1
+	done
+	cat > ${tmpdir}/fill.vcl <<-EOV
+	vcl 4.1;
+	backend origin {
+		.host = "127.0.0.1";
+		.port = "$(cat ${tmpdir}/origin.port)";
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+	EOV
+	cat > ${tmpdir}/get.py <<-'EOP'
+	import http.client, sys
+	conn = http.client.HTTPConnection(sys.argv[1], int(sys.argv[2]), timeout=30)
+	bad = 0
+	for i in range(int(sys.argv[4])):
+	    conn.request("GET", "/%s%d" % (sys.argv[3], i), headers={"Host": "127.0.0.1"})
+	    resp = conn.getresponse()
+	    if resp.status != 200 or len(resp.read()) != 64:
+	        bad += 1
+	print("%d bad" % bad)
+	sys.exit(1 if bad else 0)
+	EOP
+}
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,64M,test_write_gate=${tmpdir}/wgate,test_load_gate=${tmpdir}/lgate" \
+	-vcl {
+	backend none none;
+} -start
+# An empty store: nothing to restore, and c_restored stays 0.
+vinyl v1 -expect HOGAN.hogan.g_loaded == 1
+vinyl v1 -expect HOGAN.hogan.c_restored == 0
+vinyl v1 -cliok "vcl.load fill ${tmpdir}/fill.vcl"
+vinyl v1 -cliok "vcl.use fill"
+vinyl v1 -cliok "param.set vsl_mask none"
+
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_churn.py ${v1_addr} ${v1_port} \
+	    ${tmpdir}/body.bin ${tmpdir}/urls.json fill 8 $(cat ${tmpdir}/n)
+}
+shell {sh ${testdir}/hogan_stat.sh ${v1_name} c_persist $(cat ${tmpdir}/n)}
+
+vinyl v1 -stop
+shell {touch ${tmpdir}/lgate}
+vinyl v1 -start
+vinyl v1 -cliok "param.set vsl_mask none"
+
+# The loader holds after queueing the first object's update; let that and
+# the start's ban list reach the disk.
+shell {
+	for i in $(seq 300); do
+		test -f ${tmpdir}/lgate.held && exit 0
+		sleep 0.1
+	done
+	exit 1
+}
+vinyl v1 -expect HOGAN.hogan.c_meta_update == 1
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.g_loaded == 0
+
+# One save, alone in the batch held at the gate.
+shell {touch ${tmpdir}/wgate}
+shell -exit 0 {python3 -I ${tmpdir}/get.py ${v1_addr} ${v1_port} h 1}
+shell {
+	for i in $(seq 300); do
+		test -f ${tmpdir}/wgate.held && exit 0
+		sleep 0.1
+	done
+	exit 1
+}
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 1
+
+shell {rm ${tmpdir}/lgate}
+shell {sh ${testdir}/hogan_stat.sh ${v1_name} c_restored $(cat ${tmpdir}/n)}
+vinyl v1 -expect HOGAN.hogan.g_loaded == 1
+shell {sh ${testdir}/hogan_stat.sh ${v1_name} g_queue_items $(cat ${tmpdir}/n)}
+
+shell -exit 0 {python3 -I ${tmpdir}/get.py ${v1_addr} ${v1_port} s 300}
+shell {sh ${testdir}/hogan_stat.sh ${v1_name} g_queue_items $(($(cat ${tmpdir}/n) + 300))}
+
+shell {
+	vinylstat -n ${v1_name} -1 -f HOGAN.hogan.c_batch |
+	    awk '{print $2}' > ${tmpdir}/batches
+}
+shell {rm ${tmpdir}/wgate}
+
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.c_persist == 301
+vinyl v1 -expect HOGAN.hogan.c_persist_fail == 0
+shell {sh ${testdir}/hogan_stat.sh ${v1_name} c_meta_update $(cat ${tmpdir}/n)}
+shell {
+	b=$(cat ${tmpdir}/b)
+	want=$(($(cat ${tmpdir}/batches) + 1 + 2 + (300 + b - 1) / b))
+	sh ${testdir}/hogan_stat.sh ${v1_name} c_batch $want
+}
+
+shell {kill $(cat ${tmpdir}/origin.pid)}

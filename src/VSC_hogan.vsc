@@ -397,6 +397,19 @@
 	update naming it. They are part of c_restored, and their updates
 	are counted in c_meta_update once written.
 
+.. vinyl_vsc:: g_loaded
+	:type:	gauge
+	:level:	info
+	:oneliner:	1 once the loader has ended
+
+	0 from the start, and set once the loader has ended, after
+	c_restored, c_restore_skip and c_restore_newest hold their final
+	values, including for a store with nothing to restore. It says the
+	loader ended, not that it succeeded: a load cut short by a read
+	failure or by stopping also sets it. The writer may still be writing
+	the loader's metadata updates; wait for g_queue_items to reach 0 as
+	well before relying on them being on disk.
+
 .. vinyl_vsc:: g_objects
 	:type:	gauge
 	:level:	info
