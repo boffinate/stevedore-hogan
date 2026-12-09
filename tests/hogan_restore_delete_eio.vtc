@@ -105,10 +105,6 @@ shell {i=0; while test ! -f ${tmpdir}/restore-delete-eio-fired && test $i -lt 10
 
 vinyl v1 -expect HOGAN.hogan.c_persist_fail == 3
 vinyl v1 -expect HOGAN.hogan.c_delete == 0
-vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_delete == 0
-vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_queue == 0
-vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_inflight == 0
-vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_sweep == 0
 vinyl v1 -expect HOGAN.hogan.c_restored == 1
 vinyl v1 -expect HOGAN.hogan.c_restore_skip == 3
 vinyl v1 -expect HOGAN.hogan.g_tag_startup_unready == 1

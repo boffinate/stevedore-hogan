@@ -13,7 +13,7 @@ import sqlite3
 import struct
 import tempfile
 
-FAMILIES = ('default', 'meta', 'fixed', 'body', 'tag_objects', 'object_tags', 'tag_gen')
+FAMILIES = ('default', 'meta', 'fixed', 'body', 'tag_gen')
 TOKEN = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 MASK = (1 << 64) - 1
 
@@ -205,9 +205,7 @@ def audit(store, ledger_path, store_id):
                 PRAGMA synchronous=OFF;
                 PRAGMA cache_size=-16384;
                 CREATE TABLE expected(id BLOB PRIMARY KEY, state TEXT, version TEXT, hash TEXT, tags TEXT);
-                CREATE TABLE wanted(id BLOB, tag BLOB, PRIMARY KEY(id,tag));
                 CREATE TABLE primary_rows(id BLOB, family TEXT, PRIMARY KEY(id,family));
-                CREATE TABLE membership(direction TEXT, id BLOB, tag BLOB, PRIMARY KEY(direction,id,tag));
                 CREATE TABLE history(digest BLOB PRIMARY KEY, generation BLOB);
                 CREATE TABLE expected_history(digest BLOB PRIMARY KEY, generation BLOB);
                 CREATE TABLE lengths(id BLOB PRIMARY KEY, fixed_body INTEGER, fixed_attr INTEGER, actual_body INTEGER, actual_attr INTEGER);
@@ -224,8 +222,6 @@ def audit(store, ledger_path, store_id):
                         raise ValueError('ledger checkpoint mismatch: ' + key)
                 if checkpoint.get('boundary') not in ('intermediate', 'covered') or not checkpoint.get('witness'):
                     raise ValueError('ledger needs a boundary and external coverage witness')
-                if type(checkpoint.get('index_enabled')) is not bool:
-                    raise ValueError('ledger must state index_enabled')
                 expected_floor = checkpoint['floor']
                 expected_high = checkpoint['high']
                 if (type(expected_floor) is not int or type(expected_high) is not int or
@@ -252,8 +248,6 @@ def audit(store, ledger_path, store_id):
                         raise ValueError('ledger needs version and body_sha256')
                     sql.execute('INSERT INTO expected VALUES(?,?,?,?,?)',
                                 (oid, item['state'], item['version'], item['body_sha256'], json.dumps(tags)))
-                    if item['state'] in ('retained', 'deleted') and checkpoint['index_enabled']:
-                        sql.executemany('INSERT INTO wanted VALUES(?,?)', ((oid, t.encode('ascii')) for t in tags))
             result['ledger_sha256'] = sha.hexdigest()
             result['boundary'] = checkpoint['boundary']
             result['coverage_witness'] = checkpoint['witness']
@@ -330,40 +324,8 @@ def audit(store, ledger_path, store_id):
                 problem('missing_primary', int.from_bytes(oid, 'big'))
             for (oid,) in sql.execute('SELECT id FROM lengths WHERE fixed_body != actual_body OR fixed_attr != actual_attr'):
                 problem('primary_length_mismatch', int.from_bytes(oid, 'big'))
-            for family in ('tag_objects', 'object_tags'):
-                for key, value in store.rows(family):
-                    try:
-                        if len(key) < 14 or value:
-                            raise ValueError('short key or nonempty value')
-                        if family == 'tag_objects':
-                            size = int.from_bytes(key[1:5], 'big')
-                            tag, oid = key[5:-8], key[-8:]
-                            valid = key[0] == 0x54 and size == len(tag)
-                        else:
-                            size = int.from_bytes(key[9:13], 'big')
-                            oid, tag = key[1:9], key[13:]
-                            valid = key[0] == 0x4f and size == len(tag)
-                        if not valid or not TOKEN.fullmatch(tag.decode('ascii')) or int.from_bytes(oid, 'big') in (0, MASK):
-                            raise ValueError('malformed membership')
-                        sql.execute('INSERT INTO membership VALUES(?,?,?)', (family, oid, tag))
-                    except (ValueError, UnicodeError) as exc:
-                        problem('malformed_membership', family + ':' + key.hex() + ':' + str(exc))
-            for family in ('tag_objects', 'object_tags'):
-                params = (family,)
-                orphan_count = sql.execute("SELECT count(*) FROM membership m WHERE direction=? AND NOT EXISTS (SELECT 1 FROM primary_rows p WHERE p.id=m.id AND family='meta')", params).fetchone()[0]
-                result[family + '_orphans'] = orphan_count
-                if orphan_count and checkpoint['boundary'] == 'covered':
-                    result['errors'][family + '_orphans'] = orphan_count
-                for oid, tag in sql.execute('SELECT id,tag FROM membership WHERE direction=? EXCEPT SELECT id,tag FROM wanted', params):
-                    problem('unexpected_membership', family + ':' + str(int.from_bytes(oid, 'big')) + ':' + repr(tag))
-                for oid, tag in sql.execute("SELECT w.id,w.tag FROM wanted w JOIN expected e ON e.id=w.id WHERE e.state='retained' EXCEPT SELECT id,tag FROM membership WHERE direction=?", params):
-                    problem('missing_live_membership', family + ':' + str(int.from_bytes(oid, 'big')) + ':' + repr(tag))
-            for left, right in (('tag_objects', 'object_tags'), ('object_tags', 'tag_objects')):
-                for oid, tag in sql.execute('SELECT id,tag FROM membership WHERE direction=? EXCEPT SELECT id,tag FROM membership WHERE direction=?', (left, right)):
-                    problem('asymmetric_membership', left + ':' + str(int.from_bytes(oid, 'big')) + ':' + repr(tag))
             result['invalidated_primaries'] = invalidated
             result['valid_primaries'] = retained
-            result['memberships'] = dict(sql.execute('SELECT direction,count(*) FROM membership GROUP BY direction'))
             result['ledger_states'] = dict(sql.execute('SELECT state,count(*) FROM expected GROUP BY state'))
             result['space'] = store.space()
         finally:

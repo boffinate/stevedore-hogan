@@ -26,7 +26,7 @@ The owner selected the benchmark server’s Samsung NVMe/ext4 for the first stor
 
 ## Recovery and operations
 
-Alert on uncertainty/unreadiness, purge failures/refusals and outbox lag, floor raises, persistence errors, restore failure, disk reserve/admission stops, and cleanup coverage/errors. Distinguish invalidated primaries, orphan memberships and physical garbage. Zero save-queue depth does not establish index convergence. Sweep counts alone do not establish coverage.
+Alert on uncertainty/unreadiness, purge failures/refusals and outbox lag, floor raises, persistence errors, restore failure, and disk reserve/admission stops. Distinguish invalidated primaries from physical garbage.
 
 On uncertainty, remove cached service, retain all pending intent, and use authoritative bypass or explicit failure. Reopen only behind readiness, then perform full authoritative replay with a fenced handoff or a verified empty rebuild. Record the child incarnation, replay witness and transition. Reconciliation must be bounded and exercised against the caller’s delivery mechanism; an indefinitely fenced outage is not availability acceptance.
 
@@ -64,15 +64,14 @@ Operational responses are tied to the invariant being protected:
 - Any increase in `c_tag_purge_fail` or `c_tag_purge_refused`: publication remains incomplete for that target. Retain and replay the intent; never convert the HTTP failure into an acknowledgement. Distinguish known refusal from ambiguous persistence.
 - Any increase in `c_persist_fail`, `c_write_fail`, or a sustained `g_write_failing`: investigate as a storage or persistence failure. A persistence-loss counter is not a successful capacity refusal. Preserve the fault trace and stop qualification on an unexpected increase.
 - Changes in `g_tag_history_floor`, and mismatches between externally witnessed history and `g_tag_history_high`: account for conservative invalidation and origin refill; unexplained loss or missing required history blocks readiness. Floor/high gauges alone cannot detect a missing nonmaximum generation.
-- `g_tag_cleanup_requested > g_tag_cleanup_covered`, nonzero queue/in-flight work, or an active pass: track progress against the declared operating bound. Increasing `c_tag_cleanup_error` requires diagnosis. Zero/equal independently read gauges need producer quiescence and a completed initial sweep before an exact audit can establish coverage.
-- Directory use plus `g_disk_reserve` approaching `disk=`, filesystem availability below the qualified reserve, or admission-stop counters: stop adding pressure and remove/bypass an unhealthy target before exhausting history/recovery space. Observe physical bytes separately from invalidated primaries and orphan rows. Do not use forced compaction as the normal recovery proof.
+- Directory use plus `g_disk_reserve` approaching `disk=`, filesystem availability below the qualified reserve, or admission-stop counters: stop adding pressure and remove/bypass an unhealthy target before exhausting history/recovery space. Observe physical bytes separately from invalidated primaries. Do not use forced compaction as the normal recovery proof.
 - Restore completion or failure: reconcile `c_restored`, `c_restore_skip` and expected inventory with actual current-version/origin witnesses. A zero restored count at boot is not completion; wait for positive inventory/skip accounting or the explicit restore log. Full object restoration need not block serving when the tested history/replay handoff already establishes safety.
 
 `c_restore_skip` classifies records that were not restored. It does not prove that their primary deletions committed. A controller using restoration completion as its readiness policy must also require zero persistence failures, successful scan completion and the expected inventory. A failed loader deletion can have committed despite its error; withhold reconciliation, retain quarantine and recover on a healthy reopened or empty store. Cleanup coverage remains unavailable after an aborted scan.
 
 ## Recovery fault verification
 
-Run verification from the remote Docker checkout. The ordinary production/debug/ASan suites cover the interspersed restore-deletion fixture and interrupted restoration. The focused positive fixture also reads the stopped WAL to require one 256-ID group plus its 44-ID tail, then compares the entire primary/index state with its external HTTP ledger.
+Run verification from the remote Docker checkout. The ordinary production/debug/ASan suites cover the interspersed restore-deletion fixture and interrupted restoration. The focused positive fixture also reads the stopped WAL to require one 256-ID group plus its 44-ID tail, then compares the entire primary state with its external HTTP ledger.
 
 The dedicated sync-fault mode builds a test-only preload library inside the same Docker image and runs its selected fixtures sequentially:
 

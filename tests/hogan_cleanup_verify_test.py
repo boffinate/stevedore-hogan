@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause
-"""Independent RocksDB fixtures for exact cleanup audit failure detection."""
+"""Independent RocksDB fixtures for exact store audit failure detection."""
 import ctypes as C
 import hashlib
 import importlib.util
@@ -37,11 +37,12 @@ class Fixture:
         opt = self.options_create()
         self.options_set_create_if_missing(opt, 1)
         self.options_set_create_missing_column_families(opt, 1)
-        names = (C.c_char_p * 7)(*(n.encode() for n in verify.FAMILIES))
-        handles = (p * 7)()
-        options = (p * 7)(*([opt] * 7))
+        count = len(verify.FAMILIES)
+        names = (C.c_char_p * count)(*(n.encode() for n in verify.FAMILIES))
+        handles = (p * count)()
+        options = (p * count)(*([opt] * count))
         error = p()
-        db = self.open_column_families(opt, str(self.path).encode(), 7, names, options, handles, C.byref(error))
+        db = self.open_column_families(opt, str(self.path).encode(), count, names, options, handles, C.byref(error))
         assert db and not error.value
         wopt = self.writeoptions_create()
         self.writeoptions_set_sync(wopt, 1)
@@ -76,23 +77,12 @@ class Fixture:
                 put('fixed', oid, bytes(fixed) + packed)
                 attr = struct.pack('<IHHII', 0x35414748, 5, 0, 0, 0) + bytes(40)
                 put('body', oid, attr + (b'wrong-version' if fault == 'bad_body' and item['id'] == 11 else body))
-            indexed = item['state'] == 'retained' or fault in ('orphans', 'asymmetric') and item['state'] == 'deleted'
-            if indexed:
-                for tag in item['tags']:
-                    if fault == 'missing_membership' and item['id'] == 11 and tag == 'fourth':
-                        continue
-                    data = tag.encode()
-                    put('tag_objects', b'T' + len(data).to_bytes(4, 'big') + data + oid, b'')
-                    if not (fault == 'asymmetric' and item['id'] == 2 and tag == 'fourth'):
-                        put('object_tags', b'O' + oid + len(data).to_bytes(4, 'big') + data, b'')
-        if fault == 'malformed_index':
-            put('tag_objects', b'bad', b'')
         for handle in handles:
             self.column_family_handle_destroy(handle)
         self.close(db)
         self.writeoptions_destroy(wopt)
         self.options_destroy(opt)
-        self.write_ledger('intermediate' if fault in ('orphans', 'asymmetric') else 'covered')
+        self.write_ledger('covered')
 
     def bind(self, name, result, args):
         function = getattr(self.lib, 'rocksdb_' + name)
@@ -103,8 +93,8 @@ class Fixture:
         store = verify.Store(self.path)
         try:
             header = {'type': 'checkpoint', 'store': 'fixture-incarnation', **store.identity(),
-                      'boundary': boundary, 'witness': 'fixture-independent-commit-and-cleanup-cut',
-                      'index_enabled': True, 'floor': 0, 'high': 10}
+                      'boundary': boundary, 'witness': 'fixture-independent-commit-cut',
+                      'floor': 0, 'high': 10}
         finally:
             store.close_all()
         with self.ledger.open('w') as out:
@@ -133,24 +123,11 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(code, 0, report)
         self.assertEqual(report['invalidated_primaries'], 1)
         self.assertEqual(report['valid_primaries'], 1)
-        self.assertEqual(report['memberships'], {'object_tags': 7, 'tag_objects': 7})
-
-    def test_orphans_are_separate_from_invalidated_primaries(self):
-        fixture = self.fixture('orphans')
-        code, report = fixture.run()
-        self.assertEqual(code, 0, report)
-        self.assertEqual(report['tag_objects_orphans'], 4)
-        self.assertEqual(report['invalidated_primaries'], 1)
-        fixture.write_ledger('covered')
-        code, report = fixture.run()
-        self.assertEqual(code, 1, report)
-        self.assertEqual(report['errors']['object_tags_orphans'], 4)
 
     def test_faults_cannot_pass(self):
         for fault, error in [('missing_history', 'history_mismatch'), ('missing_whole', 'missing_primary'),
-                             ('missing_membership', 'missing_live_membership'), ('bad_length', 'primary_length_mismatch'),
-                             ('bad_body', 'body_version_mismatch'), ('cancelled_primary', 'unexpected_primary'),
-                             ('asymmetric', 'asymmetric_membership'), ('malformed_index', 'malformed_membership')]:
+                             ('bad_length', 'primary_length_mismatch'), ('bad_body', 'body_version_mismatch'),
+                             ('cancelled_primary', 'unexpected_primary')]:
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:
                 code, report = Fixture(directory, fault).run()
                 self.assertEqual(code, 1, report)

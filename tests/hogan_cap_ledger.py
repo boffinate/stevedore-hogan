@@ -29,7 +29,7 @@ try:
 finally:
     store.close_all()
 header = {'type': 'checkpoint', 'store': kind + '-http-ledger', **identity,
-          'floor': 0, 'high': generation, 'index_enabled': True, 'boundary': 'covered',
+          'floor': 0, 'high': generation, 'boundary': 'covered',
           'witness': kind + '-explicit-HTTP-IDs-and-mechanism-counters'}
 rows = [header]
 if kind == 'disk':

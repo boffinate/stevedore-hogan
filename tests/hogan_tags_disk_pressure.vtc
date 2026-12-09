@@ -165,12 +165,8 @@ vinyl v1 -expect HOGAN.hogan.g_tag_uncertain == 0
 
 vinyl v1 -expect HOGAN.hogan.c_persist == 2
 vinyl v1 -expect HOGAN.hogan.c_delete == 1
-vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_delete == 1
 vinyl v1 -expect HOGAN.hogan.g_objects == 3
 vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_queue == 0
-vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_inflight == 0
 vinyl v1 -expect HOGAN.hogan.c_persist_fail == 0
-vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_sweep >= 1
 vinyl v1 -stop
 shell {python3 -I ${testdir}/hogan_cap_ledger.py ${tmpdir}/hogan.db ${tmpdir}/disk-ledger.jsonl disk}

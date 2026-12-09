@@ -51,7 +51,6 @@ client cpurge {
     rxresp
     expect resp.status == 200
 } -run
-vinyl v1 -expect HOGAN.hogan.c_tag_purge_kill == 0
 barrier b_release sync
 client cheld -wait
 server s1 -wait

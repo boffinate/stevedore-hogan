@@ -10,7 +10,7 @@
 #include <rocksdb/c.h>
 
 static const char *const cf_names[] = {
-	"default", "meta", "fixed", "body", "tag_objects", "object_tags", "tag_gen"
+	"default", "meta", "fixed", "body", "tag_gen"
 };
 
 static void
@@ -33,7 +33,7 @@ int
 main(int argc, char **argv)
 {
 	rocksdb_options_t *opt;
-	rocksdb_column_family_handle_t *cf[7];
+	rocksdb_column_family_handle_t *cf[5];
 	rocksdb_readoptions_t *ropt;
 	rocksdb_writeoptions_t *wopt;
 	rocksdb_writebatch_t *batch;
@@ -50,10 +50,10 @@ main(int argc, char **argv)
 	opt = rocksdb_options_create();
 	rocksdb_options_set_create_if_missing(opt, 0);
 	{
-		const rocksdb_options_t *cfopt[7];
-		for (unsigned i = 0; i < 7; i++)
+		const rocksdb_options_t *cfopt[5];
+		for (unsigned i = 0; i < 5; i++)
 			cfopt[i] = opt;
-		db = rocksdb_open_column_families(opt, argv[1], 7, cf_names,
+		db = rocksdb_open_column_families(opt, argv[1], 5, cf_names,
 		    cfopt, cf, &err);
 	}
 	if (db == NULL)
@@ -70,7 +70,7 @@ main(int argc, char **argv)
 		rocksdb_writebatch_put_cf(batch, cf[0], "tag_gen_high", 12,
 		    value, sizeof value);
 	} else if (!strcmp(argv[2], "zero") || !strcmp(argv[2], "max")) {
-		it = rocksdb_create_iterator_cf(db, ropt, cf[6]);
+		it = rocksdb_create_iterator_cf(db, ropt, cf[4]);
 		rocksdb_iter_seek_to_first(it);
 		if (!rocksdb_iter_valid(it)) {
 			rocksdb_iter_destroy(it);
@@ -82,7 +82,7 @@ main(int argc, char **argv)
 			die("invalid tag_gen key", NULL);
 		}
 		put64be(value, !strcmp(argv[2], "zero") ? 0 : UINT64_MAX);
-		rocksdb_writebatch_put_cf(batch, cf[6], key, key_len, value,
+		rocksdb_writebatch_put_cf(batch, cf[4], key, key_len, value,
 		    sizeof value);
 		rocksdb_iter_destroy(it);
 	} else {
@@ -100,7 +100,7 @@ main(int argc, char **argv)
 	rocksdb_writebatch_destroy(batch);
 	rocksdb_writeoptions_destroy(wopt);
 	rocksdb_readoptions_destroy(ropt);
-	for (unsigned i = 0; i < 7; i++)
+	for (unsigned i = 0; i < 5; i++)
 		rocksdb_column_family_handle_destroy(cf[i]);
 	rocksdb_close(db);
 	rocksdb_options_destroy(opt);

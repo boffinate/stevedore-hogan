@@ -1,8 +1,7 @@
-vtest "hogan: turning tags off clears the index, and no cleanup worker runs"
+vtest "hogan: turning tags off discards the tagged records"
 
 # The second process has no tags option. The header change discards the
-# cached records and both tag families at open, so nothing is left for a
-# cleanup worker, and deletes in that process cost no cleanup reads.
+# cached records at open, so nothing saved under tags is restored.
 
 server s1 {
 	rxreq
@@ -62,9 +61,7 @@ client c2 -connect ${v2_sock} {
 	rxresp
 	expect resp.status == 200
 } -run
-delay 1
-vinyl v2 -expect HOGAN.hogan.c_tag_cleanup_sweep == 0
-vinyl v2 -expect HOGAN.hogan.c_tag_cleanup_ids == 0
+vinyl v2 -expect HOGAN.hogan.c_delete == 0
 
 server s1 -wait
 vinyl v2 -vsc HOGAN.*

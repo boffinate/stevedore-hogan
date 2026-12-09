@@ -60,7 +60,7 @@ shell {
 vinyl v2 -stop
 
 shell {
-	python3 -c 'import configparser,glob; p=configparser.ConfigParser(); p.read(sorted(glob.glob("${tmpdir}/hogan.db/OPTIONS-*"))[-1]); names=["default","meta","fixed","body","tag_objects","object_tags","tag_gen"]; sections=[p["TableOptions/BlockBasedTable " + chr(34) + n + chr(34)] for n in names]; assert [s["index_type"] for s in sections] == ["kBinarySearch", "kBinarySearch", "kTwoLevelIndexSearch", "kBinarySearch", "kBinarySearch", "kBinarySearch", "kBinarySearch"]; assert all(s["metadata_block_size"] == "4096" and s["pin_top_level_index_and_filter"] == "true" for s in sections)'
+	python3 -c 'import configparser,glob; p=configparser.ConfigParser(); p.read(sorted(glob.glob("${tmpdir}/hogan.db/OPTIONS-*"))[-1]); names=["default","meta","fixed","body","tag_gen"]; sections=[p["TableOptions/BlockBasedTable " + chr(34) + n + chr(34)] for n in names]; assert [s["index_type"] for s in sections] == ["kBinarySearch", "kBinarySearch", "kTwoLevelIndexSearch", "kBinarySearch", "kBinarySearch"]; assert all(s["metadata_block_size"] == "4096" and s["pin_top_level_index_and_filter"] == "true" for s in sections)'
 }
 
 vinyl v3 -jail "-jnone" -arg "-E${libhogan}" \
@@ -93,7 +93,7 @@ shell {
 }
 vinyl v3 -stop
 shell {
-	python3 -c 'import configparser,glob; p=configparser.ConfigParser(); p.read(sorted(glob.glob("${tmpdir}/hogan.db/OPTIONS-*"))[-1]); names=["default","meta","fixed","body","tag_objects","object_tags","tag_gen"]; sections=[p["TableOptions/BlockBasedTable " + chr(34) + n + chr(34)] for n in names]; assert all(s["index_type"] == "kTwoLevelIndexSearch" and s["metadata_block_size"] == "4096" and s["pin_top_level_index_and_filter"] == "true" for s in sections)'
+	python3 -c 'import configparser,glob; p=configparser.ConfigParser(); p.read(sorted(glob.glob("${tmpdir}/hogan.db/OPTIONS-*"))[-1]); names=["default","meta","fixed","body","tag_gen"]; sections=[p["TableOptions/BlockBasedTable " + chr(34) + n + chr(34)] for n in names]; assert all(s["index_type"] == "kTwoLevelIndexSearch" and s["metadata_block_size"] == "4096" and s["pin_top_level_index_and_filter"] == "true" for s in sections)'
 }
 
 vinyl v4 -jail "-jnone" -arg "-E${libhogan}" \

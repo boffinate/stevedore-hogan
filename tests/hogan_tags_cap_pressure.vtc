@@ -1,8 +1,8 @@
 vtest "hogan: tagged freshness survives object-cap eviction"
 
 # This is a small deterministic pressure witness, not the 3M-object
-# qualification profile.  Waiting for each save makes deletion and tag-index
-# debt attributable to the capped admission path rather than the write queue.
+# qualification profile.  Waiting for each save makes deletion attributable
+# to the capped admission path rather than the write queue.
 
 server s1 {
 	rxreq
@@ -108,11 +108,7 @@ vinyl v1 -expect HOGAN.hogan.c_tag_purge_refused == 0
 vinyl v1 -expect HOGAN.hogan.g_tag_uncertain == 0
 vinyl v1 -expect HOGAN.hogan.c_persist == 4
 vinyl v1 -expect HOGAN.hogan.c_delete == 2
-vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_delete == 2
 vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_queue == 0
-vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_inflight == 0
 vinyl v1 -expect HOGAN.hogan.c_persist_fail == 0
-vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_sweep >= 1
 vinyl v1 -stop
 shell {python3 -I ${testdir}/hogan_cap_ledger.py ${tmpdir}/hogan.db ${tmpdir}/cap-ledger.jsonl}

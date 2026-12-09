@@ -81,7 +81,6 @@ client cfill {
 } -run
 server s1 -wait
 vinyl v1 -expect HOGAN.hogan.c_persist == 2
-vinyl v1 -expect HOGAN.hogan.g_tag_cleanup_queue == 0
 vinyl v1 -expect HOGAN.hogan.g_tag_pending_bytes == 0
 vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
 

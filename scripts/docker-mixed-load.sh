@@ -38,7 +38,6 @@ exec docker run --rm --label ai.ephemeral=true -v "$HERE:/hogan" $MOUNT_CT \
     -e RAM="$1" -e OBJECTS="$2" -e SECS="$3" -e RATE="$4" -e MODE="$5" \
     -e LIB="$LIB" -e HOGAN_VMOD_DIR="${HOGAN_VMOD_DIR:-/hogan}" \
     -e HOGAN_LOAD_TIMEOUT="${HOGAN_LOAD_TIMEOUT:-30}" \
-    -e HOGAN_LOAD_DRAIN="${HOGAN_LOAD_DRAIN:-0}" \
     -e STORAGE="${HOGAN_STORAGE:-hogan}" ${MALLOC_ARENA_MAX:+-e MALLOC_ARENA_MAX=$MALLOC_ARENA_MAX} \
     "$IMAGE" sh -eu -c '
 PFX=/hogan/.work/vinyl-prefix
@@ -172,9 +171,6 @@ while kill -0 $LP 2>/dev/null; do
 done
 wait $LP
 RC=$?
-if [ "$MODE" = hogan ] && [ "$HOGAN_LOAD_DRAIN" != 0 ]; then
-	python3 -I /hogan/tests/hogan_tag_drain.py "$D/n" "$HOGAN_LOAD_DRAIN" || RC=1
-fi
 process_stats
 printf "\n"
 vinylstat -n $D/n -1 -f "HOGAN.*" -f "MAIN.n_lru*" -f "MAIN.fetch_*" \

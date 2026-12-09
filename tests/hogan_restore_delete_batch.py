@@ -184,7 +184,7 @@ def audit(database, witness, ledger):
         identity = store.identity()
     finally:
         store.close_all()
-    header = {"type": "checkpoint", "store": STORE, **identity, "index_enabled": True,
+    header = {"type": "checkpoint", "store": STORE, **identity,
               "floor": 0, "high": evidence["generation"], "boundary": "covered",
               "witness": hashlib.sha256(witness.read_bytes()).hexdigest()}
     with ledger.open("w") as output:
@@ -197,10 +197,8 @@ def audit(database, witness, ledger):
         store.close_all()
     report["restore_delete_batches"] = check_delete_batches(database, objects)
     print(json.dumps(report, sort_keys=True))
-    memberships = report.get("memberships", {})
     states = report.get("ledger_states", {})
     if (not report["ok"] or report["valid_primaries"] != 600 or report["invalidated_primaries"] != 0 or
-            memberships.get("tag_objects") != 600 or memberships.get("object_tags") != 600 or
             states.get("retained") != 600 or states.get("deleted") != 300):
         raise RuntimeError("stopped store differs from the exact HTTP ledger")
 

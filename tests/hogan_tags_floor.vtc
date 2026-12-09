@@ -53,7 +53,6 @@ client cpurge {
     rxresp
     expect resp.status == 200
 } -run
-vinyl v1 -expect HOGAN.hogan.c_tag_purge_kill == 0
 server s1 {
     rxreq
     expect req.url == "/a"

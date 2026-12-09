@@ -64,7 +64,7 @@ def main():
         finally:
             store.close_all()
         header = {'type': 'checkpoint', 'store': 'vtc-exact-audit', **identity,
-                  'index_enabled': True, 'floor': 0, 'high': evidence['generation'],
+                  'floor': 0, 'high': evidence['generation'],
                   'boundary': 'covered', 'witness': hashlib.sha256(witness.read_bytes()).hexdigest()}
         with ledger.open('w') as out:
             for row in [header, {'type': 'generation', 'tag': 'shared', 'generation': evidence['generation']}, *evidence['objects']]:

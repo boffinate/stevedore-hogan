@@ -384,8 +384,8 @@
 	whole, and every record in it counts here.
 
 	This classifies records not restored, not committed physical deletions.
-	Require zero persistence failures and completed cleanup coverage before
-	using restore counts to qualify recovery.
+	Require zero persistence failures before using restore counts to
+	qualify recovery.
 
 .. vinyl_vsc:: c_restore_newest
 	:type:	counter
@@ -742,66 +742,6 @@
 	:level:	info
 	:oneliner:	Objects rejected before required startup reconciliation
 
-.. vinyl_vsc:: c_tag_cleanup_scan
-	:type:	counter
-	:level:	diag
-	:oneliner:	Tag-index memberships examined by the cleanup worker
-
-.. vinyl_vsc:: c_tag_cleanup_delete
-	:type:	counter
-	:level:	info
-	:oneliner:	Stale reverse tag memberships removed by the cleanup worker
-
-.. vinyl_vsc:: c_tag_cleanup_ids
-	:type:	counter
-	:level:	diag
-	:oneliner:	Deleted object ids the cleanup worker took from its queue
-
-.. vinyl_vsc:: c_tag_cleanup_overflow
-	:type:	counter
-	:level:	info
-	:oneliner:	Deleted object ids left to a full sweep because the cleanup queue was full
-
-.. vinyl_vsc:: c_tag_cleanup_sweep
-	:type:	counter
-	:level:	diag
-	:oneliner:	Complete sweeps of the tag index by the cleanup worker
-
-.. vinyl_vsc:: c_tag_cleanup_error
-	:type:	counter
-	:level:	info
-	:oneliner:	Cleanup read or write failures
-
-.. vinyl_vsc:: g_tag_cleanup_queue
-	:type:	gauge
-	:level:	info
-	:oneliner:	Deleted object ids waiting in the bounded cleanup queue
-
-.. vinyl_vsc:: g_tag_cleanup_inflight
-	:type:	gauge
-	:level:	info
-	:oneliner:	Deleted object ids taken from the queue and not yet covered
-
-.. vinyl_vsc:: g_tag_cleanup_requested
-	:type:	gauge
-	:level:	info
-	:oneliner:	Newest full-sweep coverage epoch requested
-
-.. vinyl_vsc:: g_tag_cleanup_covered
-	:type:	gauge
-	:level:	info
-	:oneliner:	Newest full-sweep coverage epoch completed without error
-
-.. vinyl_vsc:: g_tag_cleanup_active
-	:type:	gauge
-	:level:	info
-	:oneliner:	One while a full tag-index sweep is in progress
-
-.. vinyl_vsc:: g_tag_cleanup_progress
-	:type:	gauge
-	:level:	diag
-	:oneliner:	Tag-index memberships examined in the current full sweep
-
 .. vinyl_vsc:: c_tag_purge_complete
 	:type:	counter
 	:level:	info
@@ -816,11 +756,6 @@
 	:type:	counter
 	:level:	info
 	:oneliner:	Tag purges refused because the bounded admission queue was full
-
-.. vinyl_vsc:: c_tag_purge_kill
-	:type:	counter
-	:level:	info
-	:oneliner:	Live objcores invalidated by tag purge jobs
 
 .. vinyl_vsc:: g_tag_purge_jobs
 	:type:	gauge

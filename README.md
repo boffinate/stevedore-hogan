@@ -10,7 +10,7 @@ vinyld -E /path/to/libhogan.so -s hogan=hogan,/var/lib/hogan,2G[,key=value...]
 
 Built-in disk tags are described in [docs/disk-tags.md](docs/disk-tags.md), including the matching VMOD, required Vinyl patch, completion contract and validation limits.
 
-The [production-readiness contract](docs/production-readiness.md) defines the qualified startup/replay handoff, failure policy and qualification evidence. The [exact cleanup verifier](docs/cleanup-verifier.md) distinguishes invalidated primaries, orphan memberships and physical storage observations.
+The [production-readiness contract](docs/production-readiness.md) defines the qualified startup/replay handoff, failure policy and qualification evidence. The [exact store verifier](docs/cleanup-verifier.md) distinguishes invalidated primaries from physical storage observations.
 
 ## Options
 
@@ -21,7 +21,6 @@ The [production-readiness contract](docs/production-readiness.md) defines the qu
 | `sst_index=binary\|fixed\|partitioned` | binary | RocksDB SST index layout. `fixed` uses two-level indexes only for fixed records; `partitioned` uses them for every column family. All share the `blockcache=` budget. Existing SST files remain readable when changing this setting; new files use the chosen layout. |
 | `min_blob=<bytes>` | 0 | Smallest body column family value stored as a blob. The value is the attribute block (56 bytes, plus the headers and any ESI data) followed by the body. Refused above 0 with `disk=`: a body kept in an SST file is rewritten by every compaction of its level, so one body compaction could rewrite up to all live bytes, more than the reserve allows for. |
 | `tags=<header>` | off | Enable exact, case-sensitive disk tags from this stored response header. Requires `hogan.begin_fetch()`, `hogan.stale()` in hit and deliver, and the patched Vinyl publication hook; see [disk tags](docs/disk-tags.md). |
-| `tag_index=0\|1` | 1 | Measurement option: with 0, skip writing both tag membership families while retaining generation checks. The default keeps both indexes and their cleanup queue. |
 | `tag_history=<n>` | `objects=`, or 1,048,576 when off | Maximum retained purge generations. Trimming raises a durable floor which also invalidates unrelated older objects. |
 | `readiness=legacy\|required` | legacy | `required` starts a tagged store unready until a controller completes invalidation replay or an empty rebuild and asserts its previously observed child incarnation from `vcl_init`. Legacy is outside the qualified production profile. |
 | `sync=0\|1` | 0 | fsync the WAL on every batch. |
@@ -46,10 +45,6 @@ The [production-readiness contract](docs/production-readiness.md) defines the qu
 | `test_export_delay=<µs>` | off | Test builds only: sleep this long at the start of every ban list export, after Vinyl has taken its snapshot of the list. |
 | `test_meta_delay=<µs>` | off | Test builds only: sleep this long in a TTL or ban event that changes the saved metadata, between its first check and the second one it makes before queueing. |
 | `test_load_gate=<path>` | off | Test builds only: while the file exists, the loader waits before each saved object after the first. `<path>.held` is created when it starts waiting. An orderly stop releases this test wait. |
-| `test_tag_cleanup_gate=<path>` | off | Test builds only: while the file exists, the tag cleanup worker waits after taking deleted ids off its queue and before its snapshot. `<path>.held` is created when it starts waiting. |
-| `test_tag_sweep_gate=<path>` | off | Test builds only: while the file exists, the tag cleanup worker waits after each complete sweep, before it records which sweep requests it covered. `<path>.held` is created when it starts waiting. |
-| `test_tag_cleanup_ring=<n>` | 65536 | Test builds only: the tag cleanup queue holds `n` deleted ids. |
-| `test_tag_cleanup_read_fail=<path>` | off | Test builds only: while the file exists, the tag cleanup worker's reads for queued ids fail as if RocksDB had returned an error. |
 | `test_save_gate=<path>` | off | Test builds only: while the file exists, the writer's copy of a new object waits between reading the object's ban and taking its metadata lock. `<path>.held` is created when a copy starts waiting. |
 | `test_nofile=<n>` | off | Test builds only: set the open file limit to *n* (at least 64) instead of raising it. |
 | `test_write_gate=<path>` | off | Test builds only: while the file exists, every batch write waits before it is made, so the queue fills. `<path>.held` is created when a write starts waiting. |
@@ -68,7 +63,7 @@ The RAM size covers bodies and object headers only. RocksDB's write buffers and 
 3 × memtable + 2 × memtable/8 + 2 × memtable/8 + blockcache = 3.5 × memtable + blockcache
 ```
 
-With tags enabled, the two index families and generation history add up to another three quarters of a memtable in write buffers. The purge-history table and temporary pruning list also sit outside the resident budget; their gauges report allocated and peak bytes. Pending tags add a fixed 4,096-head directory (32 KiB on 64-bit builds) only in stores with tags enabled, plus the live membership nodes and decoded tag sets. `g_tag_pending_bytes` counts those live allocations and returns to zero after they drain; the directory remains allocated. These and the optional object registry are described in [disk tags](docs/disk-tags.md).
+With tags enabled, the generation history adds up to another quarter of a memtable in write buffers. The purge-history table and temporary pruning list also sit outside the resident budget; their gauges report allocated and peak bytes. Pending tags add a fixed 4,096-head directory (32 KiB on 64-bit builds) only in stores with tags enabled, plus the live membership nodes and decoded tag sets. `g_tag_pending_bytes` counts those live allocations and returns to zero after they drain; the directory remains allocated. These and the optional object registry are described in [disk tags](docs/disk-tags.md).
 
 At the defaults without tags that is 912M at 2G, 128M at 256M and 72M at 128M or less. The batch the writer is building (up to the queue size in body copies) and Vinyl's own memory come on top of that. The write buffers hold recently saved bodies, which is why the memtable default scales with the RAM size: a fixed 256M next to a 256M budget would serve much of the traffic meant to come from disk out of the memtable.
 
@@ -87,7 +82,7 @@ Sizes are jemalloc chunks:
 
 ### Eviction
 
-Eviction drops the whole object: the body, `struct object` with its headers, and the ESI data. What stays is the objcore and `struct hogan_obj` (the stub, 48 B plus any inline Vary fallback). A no-Vary stub and a stub using a shared Vary entry occupy a 48 B jemalloc chunk. Exact Vary strings are shared through a bounded store dictionary; high-cardinality values fall back to inline bytes. Vinyl's own object structures and the optional tag registry add separate costs. These allocations are outside the RAM size. The loader restores stubs without resident wrappers or bodies; the first delivery allocates the resident state. See [disk tags](docs/disk-tags.md) for dictionary and tag-index accounting.
+Eviction drops the whole object: the body, `struct object` with its headers, and the ESI data. What stays is the objcore and `struct hogan_obj` (the stub, 48 B plus any inline Vary fallback). A no-Vary stub and a stub using a shared Vary entry occupy a 48 B jemalloc chunk. Exact Vary strings are shared through a bounded store dictionary; high-cardinality values fall back to inline bytes. Vinyl's own object structures and the optional tag registry add separate costs. These allocations are outside the RAM size. The loader restores stubs without resident wrappers or bodies; the first delivery allocates the resident state. See [disk tags](docs/disk-tags.md) for dictionary and tag accounting.
 
 The stub answers everything Vinyl asks without a request: the VXID, Vary, body length and object flags (see below). Lookups match Vary against it, and the expiry thread, purges and frees never read the disk. Anything else reads the object back from RocksDB in one Get:
 
@@ -229,8 +224,6 @@ A TTL or ban change rewrites only the 40 B meta record, built from the objcore w
 
 The `tag_gen` family stores purge digest generations; floor and sequence records are committed with them. Purges sync their own WAL batch before acknowledgement, independently of ordinary save `sync=`. Hits and deliveries must check `hogan.stale()`; see [disk tags](docs/disk-tags.md).
 
-Tagged saves also atomically publish the `tag_objects` reverse index and `object_tags` forward index. Both are reclaimed by the bounded cleanup worker after primary metadata disappears. See [disk tags](docs/disk-tags.md) for their ordering and resource costs.
-
 The default column family holds the bans and `id_mark`, a number above every id ever written. On restart the allocator also advances above the purge high-water mark and floor. IDs are issued from it, so no id that reached disk is issued again, even after the newest objects are deleted, or a database in another format is cleared, and the cache restarts. Each save that reaches the mark moves it 1,048,576 ids ahead in the same batch. At startup the mark is also written if the newest record is above it, which is the case for a database from a build without the mark.
 
 At startup the loader reads `meta` and `fixed` side by side in one pass, and that is all it reads: each live object comes back as a stub. A reload is one Get of the `body` value; a reload of the body alone, for an object whose headers are already in RAM, copies only the body out of it. The loader logs how long it took: `hogan: restored N objects (K moved to the newest ban), skipped M, in S s`.
@@ -242,6 +235,8 @@ Hogan reads Vinyl's ban list for this once, in its open call on the CLI thread, 
 Stopping partway through restoration can cause unvisited objects to be dropped on the next start: their metadata can still name an old completed ban, which shutdown retires because no restored object holds it. The next loader rejects that missing ban and refetches from origin. A clean interrupted restore therefore preserves the tag-purge freshness contract but does not promise retention of every cached object. Include that cold-refill load in deployment planning.
 
 A database written in another format is cleared at the first start: the first record whose magic or version does not match triggers one range delete of every object record, and the bans are kept. `c_restore_skip` counts the records dropped. Hogan keeps no other compatibility with earlier formats.
+
+The column families are `default`, `meta`, `fixed`, `body` and `tag_gen`. RocksDB refuses to open a database that holds any other column family, such as the `tag_objects` and `object_tags` families in format-5 stores written by builds that kept a tag index. Hogan then logs the RocksDB error, which names those families, and the child panics with "hogan: cannot open RocksDB", so vinyld does not start. Remove the database directory to start with an empty cache.
 
 ## Building and testing
 

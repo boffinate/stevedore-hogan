@@ -1,8 +1,8 @@
-vtest "hogan: URL purge queues memberships while a reader holds the object"
+vtest "hogan: URL purge of a tagged object deletes it once its reader releases it"
 
 # A URL purge makes the selected object unavailable for reuse, while its
-# current reader keeps it alive. Final destruction must queue primary deletion
-# and then membership cleanup when that reader releases it.
+# current reader keeps it alive. Final destruction must queue the primary
+# deletion when that reader releases it.
 
 server s1 {
 	rxreq
@@ -38,9 +38,6 @@ vinyl v1 -jail "-jnone" \
 		}
 	} -start
 
-# The first sweep, over the empty index.
-vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_sweep == 1
-
 client c1 {
 	txreq -url "/a"
 	rxresp
@@ -60,14 +57,10 @@ client c3 {
 	rxresp
 	expect resp.status == 200
 } -run
-vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_delete == 0
 vinyl v1 -expect HOGAN.hogan.c_delete == 0
 
 client c2 -wait
 vinyl v1 -expect HOGAN.hogan.c_delete == 1
-delay 0.5
-vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_delete == 2
-vinyl v1 -expect HOGAN.hogan.c_tag_cleanup_scan == 0
 
 server s1 -wait
 vinyl v1 -vsc HOGAN.*

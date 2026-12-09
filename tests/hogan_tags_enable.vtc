@@ -1,8 +1,8 @@
-vtest "hogan: enabling tags clears objects indexed by an older untagged format"
+vtest "hogan: enabling tags clears objects saved without tags"
 
 # v1 writes a response that already carries X-Cache-Tags while tags= is off.
 # On v2, enabling tags must clear that old primary record before the loader:
-# it has no reverse membership, so retaining it would let invalidate(foo)
+# its fixed record holds no tags, so retaining it would let invalidate(foo)
 # acknowledge while the old object remained serviceable.
 
 server s1 {
