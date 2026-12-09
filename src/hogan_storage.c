@@ -258,9 +258,6 @@
 /* disk=: an object whose records take more than the live target divided by
  * this is not saved, so that one object cannot push out much of the cache. */
 #define HOGAN_TOO_BIG_DIV	8
-/* Bytes per object that a compaction of the meta and fixed column families
- * writes, for the reserve. */
-#define HOGAN_RESERVE_PER_OBJ	75
 /* Seconds from the end of one flush and compaction request to the next. */
 #define HOGAN_COMPACT_GAP	5
 /* The longest gap that forced requests back off to while they free
@@ -6400,14 +6397,20 @@ hogan_tag_reserve_fixed(const struct hogan_sc *sc)
 	return (2 * (sc->memtable / 8) + sc->tag_pending_limit);
 }
 
+/* Compactions of meta, fixed and tag_gen: a compaction cannot write more
+ * than the files it reads, so their live SST bytes bound it. A figure per
+ * object would not: the packed tag record in fixed grows with the number
+ * of tags. These families keep no values in blob files. */
 static uint64_t
-hogan_reserve(const struct hogan_sc *sc, uint64_t objects)
+hogan_reserve(const struct hogan_sc *sc)
 {
 
 	return (hogan_reserve_job(sc->live_target, sc->gc_cutoff) +
 	    hogan_reserve_fixed(sc->memtable, sc->q_cap) +
 	    hogan_tag_reserve_fixed(sc) +
-	    objects * HOGAN_RESERVE_PER_OBJ);
+	    hogan_prop(sc, sc->cf_meta, "rocksdb.live-sst-files-size") +
+	    hogan_prop(sc, sc->cf_fixed, "rocksdb.live-sst-files-size") +
+	    hogan_prop(sc, sc->cf_tag_gen, "rocksdb.live-sst-files-size"));
 }
 
 /* The filesystem itself: disk= says nothing about other files sharing it,
@@ -6462,7 +6465,7 @@ hogan_fs_check(struct hogan_sc *sc)
 static int
 hogan_disk_update(struct hogan_sc *sc)
 {
-	uint64_t w, phys = 0, reserve, objects;
+	uint64_t w, phys = 0, reserve;
 	int e;
 
 	w = __atomic_load_n(&sc->disk_written, __ATOMIC_ACQUIRE);
@@ -6480,8 +6483,7 @@ hogan_disk_update(struct hogan_sc *sc)
 		sc->scan_failed = 0;
 	}
 	hogan_fs_check(sc);
-	objects = __atomic_load_n(&sc->stats->g_objects, __ATOMIC_RELAXED);
-	reserve = hogan_reserve(sc, objects);
+	reserve = hogan_reserve(sc);
 	__atomic_store_n(&sc->disk_reserve, reserve, __ATOMIC_RELAXED);
 	__atomic_store_n(&sc->disk_scanned, phys, __ATOMIC_RELEASE);
 	__atomic_sub_fetch(&sc->disk_written, w, __ATOMIC_ACQ_REL);

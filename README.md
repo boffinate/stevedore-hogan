@@ -166,12 +166,12 @@ The reserve covers what RocksDB can still write after hogan stops saving:
 
 - one body compaction: 2.25 × `gc_cutoff=` × the live target, and at least a tenth of the live target. The largest body compactions measured under churn were 0.36, 0.41 and 0.544 × live bytes in three runs at a cutoff of 0.25, 0.048 at 0.0625 and 0.017 at 0.02. Only one, because body compactions cannot run in parallel: every L0 file of the body column family spans the whole key range, with new ids at the top and deletes at the bottom;
 - one memtable flush;
-- the meta and fixed compactions, about 75 bytes per object;
+- compactions of the meta, fixed and tag_gen column families: their SST files as they stand, since a compaction cannot write more than the files it reads. The tag record in fixed grows with the number of tags, so a fixed figure per object would undercount a store with tags;
 - every memtable: three of `memtable=` and four of an eighth of it;
 - twice `queue=`: the queue, and the batch being written;
 - the WAL: 10 × `memtable=`. Its limit is 4 × `memtable=`, but RocksDB preallocates each WAL file ahead of what it writes, and under churn at a 16M memtable the WAL took 152 to 155 MB on disk while about 68 MB had been written.
 
-At RAM 128m (16M memtable, 16M queue) the part of the reserve that depends only on the settings is 264 MiB, before the body compaction and the per-object part.
+At RAM 128m (16M memtable, 16M queue) the part of the reserve that depends only on the settings is 264 MiB, before the body compaction and the column family compactions.
 
 Deletes, metadata updates and bans are written however full the disk is: they record what Vinyl has already done, so hogan cannot refuse them. Each purged object writes about 100 bytes; the fixed part of the reserve absorbs them.
 

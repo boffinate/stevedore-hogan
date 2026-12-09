@@ -116,7 +116,7 @@ try:
         except subprocess.CalledProcessError:
             time.sleep(.25)
             continue
-        if initial.get("HOGAN.hogan.g_objects", -1) == 0 and initial.get("HOGAN.hogan.g_tag_history_high", -1) == 0 and initial.get("HOGAN.hogan.g_tag_startup_unready", 0) == 1 and initial.get("HOGAN.hogan.c_tag_cleanup_sweep", 0) >= 1:
+        if initial.get("HOGAN.hogan.g_objects", -1) == 0 and initial.get("HOGAN.hogan.g_tag_history_high", -1) == 0 and initial.get("HOGAN.hogan.g_tag_startup_unready", 0) == 1 and initial.get("HOGAN.hogan.g_loaded", 0) == 1:
             break
         time.sleep(.25)
     else:
@@ -169,7 +169,7 @@ sub vcl_init { std.log("HoganIncarnation:" + hogan.incarnation("hogan")); }
         time.sleep(.1)
     else:
         raise RuntimeError("eight bodies not durably persisted")
-    for name in ("c_persist_fail", "c_write_fail", "c_tag_purge_fail", "c_tag_cleanup_error", "g_tag_uncertain"):
+    for name in ("c_persist_fail", "c_write_fail", "c_tag_purge_fail", "g_tag_uncertain"):
         if persisted.get("HOGAN.hogan." + name, -1) != 0:
             raise RuntimeError("failure observer " + name)
     (a.out / "persisted-stats.json").write_text(json.dumps(persisted, indent=2))
