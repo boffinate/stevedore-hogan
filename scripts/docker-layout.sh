@@ -3,7 +3,7 @@
 # Report the allocator classes used by the documented Docker build.
 set -eu
 HOGAN_DIR=$(cd "$(dirname "$0")/.." && pwd)
-IMAGE=${HOGAN_IMAGE:-hogan-build:latest}
+. "$HOGAN_DIR/scripts/docker-image.sh"
 exec docker run --rm --label ai.ephemeral=true \
     -v "$HOGAN_DIR:/hogan" -w /hogan "$IMAGE" sh -eu -c '
 D=$(mktemp -d)

@@ -4,10 +4,7 @@
 # AddressSanitizer.
 set -eu
 HOGAN_DIR=$(cd "$(dirname "$0")/.." && pwd)
-IMAGE=${HOGAN_IMAGE:-hogan-build:latest}
-if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
-	docker build -f "$HOGAN_DIR/docker/build.Dockerfile" -t "$IMAGE" "$HOGAN_DIR/docker"
-fi
+. "$HOGAN_DIR/scripts/docker-image.sh"
 exec docker run --rm --label ai.ephemeral=true -v "$HOGAN_DIR:/hogan" -w /hogan \
 	-e HOGAN_TAG_ASAN="${HOGAN_TAG_ASAN:-0}" \
     "$IMAGE" sh -ceu '

@@ -1,12 +1,21 @@
-# Builds libhogan.so, a Vinyl extension loaded with `vinyld -E`.
+# Builds libhogan.so, a Vinyl extension loaded with `vinyld -E`, and
+# libvmod_hogan.so.
 #
 #   make -C <hogan-src> VINYLSRC=<vinyl source tree> \
-#       VINYLBUILD=<vinyl out-of-tree build dir> [CFLAGS=...] [O=<outdir>] \
-#       [HOGAN_DEBUG=1]
+#       VINYLBUILD=<vinyl out-of-tree build dir> \
+#       ROCKSDB=<directory printed by scripts/build-rocksdb.sh> \
+#       [CFLAGS=...] [O=<outdir>] [HOGAN_DEBUG=1]
 #
 # VINYLBUILD may equal VINYLSRC for an in-tree Vinyl build. The library is
 # written to $(O)/libhogan.so; O defaults to this directory. Objects and the
 # generated VSC_hogan.[ch] go to $(O)/.build/.
+#
+# RocksDB is linked into libhogan.so from the static archive under ROCKSDB,
+# and none of its symbols are exported: vinyld loads extensions with
+# RTLD_GLOBAL, where they could meet another RocksDB in the process. A
+# shared RocksDB of hogan's own is not an option either, because vinyld may
+# load a copy of the extension from its working directory, away from any
+# library installed next to the original.
 #
 # Vinyl does not install the storage headers and does not check an
 # extension's version at load time, so build against the exact Vinyl tree
@@ -14,6 +23,7 @@
 
 VINYLSRC	?= $(error set VINYLSRC to the Vinyl source tree)
 VINYLBUILD	?= $(VINYLSRC)
+ROCKSDB		?= $(error set ROCKSDB to the directory printed by scripts/build-rocksdb.sh)
 O		?= $(CURDIR)
 
 CC		?= cc
@@ -26,6 +36,20 @@ LIB		:= $(O)/libhogan.so
 VMOD		:= $(O)/libvmod_hogan.so
 VMODTOOL	:= $(VINYLSRC)/lib/libvcc/vmodtool.py
 VSCTOOL		:= $(VINYLSRC)/lib/libvsc/vsctool.py
+MAP		:= $(HOGAN_SRCDIR)src/libhogan.map
+CHECK		:= $(HOGAN_SRCDIR)scripts/check-build.sh
+CHECKED		:= $(BUILDDIR)/checked
+
+# A ROCKSDB directory left from another pin would link the wrong release
+# without any other sign.
+include $(HOGAN_SRCDIR)rocksdb.pin
+ifeq ($(wildcard $(ROCKSDB)/stamp),)
+$(error $(ROCKSDB) is not a finished scripts/build-rocksdb.sh build)
+endif
+include $(ROCKSDB)/stamp
+ifneq ($(BUILT_SHA256),$(ROCKSDB_SHA256))
+$(error $(ROCKSDB) was built from sha256 $(BUILT_SHA256), rocksdb.pin says $(ROCKSDB_SHA256))
+endif
 
 # The warning set mirrors what Vinyl's --enable-developer-warnings picks
 # with GCC, so hogan holds itself to the same bar as the code it links into.
@@ -39,6 +63,7 @@ WFLAGS		:= -Wall -Werror -Wextra -Wcast-align -Wchar-subscripts \
 		   -Wno-sign-compare
 
 INCLUDES	:= -I$(BUILDDIR) \
+		   -I$(ROCKSDB)/include \
 		   -I$(VINYLBUILD) \
 		   -I$(VINYLBUILD)/include \
 		   -I$(VINYLBUILD)/bin/vinyld \
@@ -58,13 +83,16 @@ endif
 # needs the same view of the private headers (VSC_main.h for worker stats).
 ALL_CFLAGS	:= $(CFLAGS) $(DEBUG_DEFS) -std=gnu11 -fPIC -pthread \
 		   -DNOT_IN_A_VMOD $(WFLAGS) $(INCLUDES)
-LDLIBS		:= -lrocksdb
+# BUILT_LIBS is what the RocksDB build was configured to link, from its
+# stamp. RocksDB is C++ and the link is done by the C compiler, so the C++
+# runtime is named here; it stays a shared library.
+LDLIBS		:= $(ROCKSDB)/lib/librocksdb.a $(BUILT_LIBS) -lstdc++ -lm
 
 OBJS		:= $(BUILDDIR)/hogan_storage.o $(BUILDDIR)/hogan_tags.o $(BUILDDIR)/hogan_generations.o $(BUILDDIR)/hogan_vary.o $(BUILDDIR)/VSC_hogan.o
 
-# Rebuild when the compiler, flags or Vinyl tree change. A library built
-# against another Vinyl tree would load and then misbehave, because Vinyl
-# does not check an extension's version.
+# Rebuild when the compiler, flags, Vinyl tree or RocksDB directory change.
+# A library built against another Vinyl tree would load and then misbehave,
+# because Vinyl does not check an extension's version.
 FLAGS_STAMP	:= $(BUILDDIR)/flags
 FLAGS_NOW	:= $(CC) $(ALL_CFLAGS) $(LDFLAGS) $(LDLIBS)
 $(shell mkdir -p $(BUILDDIR))
@@ -72,10 +100,17 @@ ifneq ($(file <$(FLAGS_STAMP)),$(FLAGS_NOW))
 $(file >$(FLAGS_STAMP),$(FLAGS_NOW))
 endif
 
-all: $(LIB) $(VMOD)
+all: $(CHECKED)
 
-$(LIB): $(OBJS)
-	$(CC) -shared $(CFLAGS) -pthread -o $@ $(OBJS) $(LDFLAGS) $(LDLIBS)
+$(LIB): $(OBJS) $(MAP) $(ROCKSDB)/stamp
+	$(CC) -shared $(CFLAGS) -pthread -o $@ $(OBJS) $(LDFLAGS) \
+	    -Wl,--version-script=$(MAP) $(LDLIBS)
+
+# Run after every link, so that neither library is used or installed with a
+# RocksDB symbol exported or with a debug build of RocksDB inside.
+$(CHECKED): $(LIB) $(VMOD) $(CHECK)
+	sh $(CHECK) $(ROCKSDB) $(LIB) $(VMOD) $(MAP)
+	touch $@
 
 $(BUILDDIR)/VSC_hogan.c $(BUILDDIR)/VSC_hogan.h: \
     $(HOGAN_SRCDIR)src/VSC_hogan.vsc $(VSCTOOL) $(FLAGS_STAMP)

@@ -1,0 +1,23 @@
+/*
+ * The dynamic symbols of libhogan.so: the functions of hogan_api.h, which
+ * libvmod_hogan.so resolves when a VCL imports it. vinyld looks nothing up
+ * in an extension; hogan registers its stevedore from a constructor.
+ *
+ * Everything else is local, above all the RocksDB that is linked in.
+ * vinyld loads extensions with RTLD_GLOBAL, so an exported RocksDB symbol
+ * could be bound by another library in the process, or be replaced by that
+ * library's own definition. scripts/check-build.sh compares the library
+ * with this list after every build.
+ */
+{
+global:
+	hogan_tag_begin_fetch;
+	hogan_tag_incarnation;
+	hogan_tag_invalidate;
+	hogan_tag_object_id;
+	hogan_tag_ready;
+	hogan_tag_reconcile;
+	hogan_tag_stale;
+local:
+	*;
+};

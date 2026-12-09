@@ -1,0 +1,9 @@
+# The RocksDB release linked into libhogan.so. scripts/build-rocksdb.sh
+# sources this file and the Makefile includes it, so keep to KEY=value lines.
+# ROCKSDB_SHA256 is the checksum of the tarball at ROCKSDB_URL, which unpacks
+# to rocksdb-<ROCKSDB_VERSION>/. ROCKSDB_COMMIT is what the release tag points
+# to upstream; it is recorded for reference and nothing checks it.
+ROCKSDB_VERSION=11.14.0
+ROCKSDB_COMMIT=3f56cbf410d680da46af16e6f19ab10da52be2f5
+ROCKSDB_URL=https://github.com/meta/rocksdb/archive/refs/tags/v11.14.0.tar.gz
+ROCKSDB_SHA256=a3a87c445afaa04f4ba3b3d748c2034f1d63a70ae21bcd02c072f7b30e79f5ae

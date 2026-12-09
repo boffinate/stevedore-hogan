@@ -1,6 +1,6 @@
 # Exact store verifier
 
-`tools/hogan_cleanup_verify.py` audits a stopped format-5 store against an externally supplied ledger. It uses RocksDB's C API directly and independent Python wire parsers; it does not call Hogan's generation implementation. Run it inside the documented Docker image on the remote server. `scripts/docker-test-cleanup-verifier.sh` exercises deterministic fault fixtures there.
+`tools/hogan_cleanup_verify.py` audits a stopped format-5 store against an externally supplied ledger. It uses RocksDB's C API directly and independent Python wire parsers; it does not call Hogan's generation implementation. `libhogan.so` exports nothing of the RocksDB linked into it, so the verifier loads a shared RocksDB of its own: the file named in `HOGAN_ROCKSDB_LIB`, which must be the `tools/librocksdb.so` that `scripts/build-rocksdb.sh` builds from the same source as Hogan's copy. The file `.work/rocksdb/current` in the built tree names the directory that holds it. The verifier stops if the variable is unset or names no file, and never loads a system RocksDB. Run it inside the documented Docker image on the remote server. `scripts/docker-test-cleanup-verifier.sh` exercises deterministic fault fixtures there.
 
 The verifier holds the same POSIX lock as a cache writer, opens the five column families read-only, and uses one snapshot for every logical read. Keep the database stopped for the entire audit or supply an immutable checkpoint. It releases iterators, snapshot, database and temporary SQLite storage before exiting. It never compacts. Do not keep a diagnostic checkpoint after its evidence has been transferred and verified: retained SST/blob files can delay physical reclamation.
 
@@ -37,7 +37,8 @@ The report includes allocated directory bytes, filesystem availability and per-f
 Run the audit with:
 
 ```sh
-python3 -I tools/hogan_cleanup_verify.py /data/store.db --store-id node-a/rebuild-42 --ledger /evidence/ledger.jsonl
+HOGAN_ROCKSDB_LIB=/hogan/.work/rocksdb/$(cat /hogan/.work/rocksdb/current)/tools/librocksdb.so \
+  python3 -I tools/hogan_cleanup_verify.py /data/store.db --store-id node-a/rebuild-42 --ledger /evidence/ledger.jsonl
 ```
 
 Exit 0 means all declared checks passed, 1 means logical mismatches, and 2 means the audit could not establish its prerequisites or parse the data. Preserve the full JSON and its ledger/checkpoint hashes, including failures. The verifier's bounded SQLite cache keeps memory independent of the object population; allow temporary disk proportional to the exact ledger and primary rows.

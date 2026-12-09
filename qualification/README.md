@@ -2,7 +2,11 @@
 
 These tools qualified Hogan for production on 8 December 2026. Commit 0e39b7b holds them exactly as they ran in that campaign, including the drivers and scripts that have since been merged or removed.
 
-Everything here runs inside Docker on the benchmark server, never on a workstation. The drivers expect the built Hogan tree (with `.work/vinyl-prefix`, `.work/hogan-production` and `tools/hogan_cleanup_verify.py`) to be mounted read-only at `/hogan`, and this directory at `/qualification`.
+Everything here runs inside Docker on the benchmark server, never on a workstation. The drivers expect the built Hogan tree (with `.work/vinyl-prefix`, `.work/hogan-production`, `.work/rocksdb` and `tools/hogan_cleanup_verify.py`) to be mounted read-only at `/hogan`, and this directory at `/qualification`.
+
+Build the tree with the repository's own scripts: `HOGAN_DEBUG=0 scripts/docker-test.sh` builds Vinyl into `.work/vinyl-prefix` and Hogan into `.work/hogan-production`. The tree carries its own RocksDB. `libhogan.so` has it linked in, and `scripts/build-rocksdb.sh` keeps a shared copy of the same build for the verifier under `.work/rocksdb/`, where the file `current` names the directory in use. The verifier loads only the library named in `HOGAN_ROCKSDB_LIB`. The launch scripts here read `current` and pass that variable to the container, so they stop if the tree was not built this way.
+
+Run the drivers in the build image, the one `scripts/docker-image.sh` names: `hogan-build:` followed by the first 12 digits of the SHA-256 of `docker/build.Dockerfile`. The test scripts build it when it is missing. No RocksDB needs to be installed in the image; a current `libhogan.so` takes only `libsnappy`, the C++ runtime and libc from it. `run_upgrade_rollback.sh` is the exception, described below.
 
 ## What each tool is for
 
@@ -16,11 +20,11 @@ Drivers with a test origin:
 
 Other drivers and helpers:
 
-- `run_upgrade_rollback.py`: upgrades a store from one Hogan build to the next, interrupts a handoff, and rolls back to a safe empty store. It checks the old and new `libhogan.so`, the VMOD and `vinyld` against the hashes in its `FROZEN` table, which are those of the campaign's r4 and r5 builds, so it runs only against those two builds. Qualifying another pair of builds needs their hashes in that table.
+- `run_upgrade_rollback.py`: upgrades a store from one Hogan build to the next, interrupts a handoff, and rolls back to a safe empty store. It checks the old and new `libhogan.so`, the VMOD and `vinyld` against the hashes in its `FROZEN` table, which are those of the campaign's r4 and r5 builds, so it runs only against those two builds. Both load Ubuntu's `librocksdb`, and so does the verifier in the r5 tree, so this driver needs an image with Ubuntu's `librocksdb` 9.11.2-1, such as the campaign's, and it audits with that library. `run_upgrade_rollback.sh` does not pass `HOGAN_ROCKSDB_LIB`. Qualifying another pair of builds needs their hashes in that table.
 - `ledger.py` and `payload.py`: the external reference ledger and the deterministic gzip bodies used by the 3M driver, the canary and the gzip probe.
 - `origin.py`: the base classes every test origin uses (see below).
 - `run-test-suite.sh`: runs the Docker test scripts in `scripts/` against a Hogan tree (tags, generations and their ASan builds, the cleanup verifier, the generation mutants, and the WAL fault suites in production, debug and ASan builds), records each one's command, log, start time and exit code, and writes the hashes of the resulting binaries. Besides each script's exit code it requires 11 rejected mutants, the expected number of passing WAL tests in each build, and the loader's rejected-id deletion failure message in the debug and ASan WAL logs.
-- `run-pressure.sh` and `run-safe-empty.sh`: run the pressure and safe-empty VTCs inside a container that already has the Hogan tree at `/hogan`.
+- `run-pressure.sh` and `run-safe-empty.sh`: run the pressure and safe-empty VTCs inside a container that already has the Hogan tree at `/hogan`. The pressure VTCs audit their stores, so `run-pressure.sh` sets `HOGAN_ROCKSDB_LIB` from `/hogan/.work/rocksdb/current`.
 - `storage-loss/`: the storage-loss experiment with Linux `dm-log-writes`. Its `README.md` describes the tool image; the steps to run it are below.
 
 ## Running the unprivileged tools
@@ -49,15 +53,15 @@ The variables:
 - `HOGAN_QUALIFICATION`: this directory, mounted read-only at `/qualification`.
 - `HOGAN_EVIDENCE`: a directory holding the source manifest `r5-source.sha256`, mounted read-only at `/evidence`. `launch-and-record.sh` writes its job records here, so it must be writable on the host.
 - `HOGAN_DATA`: a writable directory, mounted at `/data`. Each driver refuses to start if its output name already exists, so use a fresh directory for each run.
-- `HOGAN_IMAGE`: the image ID. The campaign used `sha256:afa7fd5a723258e786f11c5b4905a7805080f8c8eb575f30ee06bcc98518b044`.
+- `HOGAN_IMAGE`: the full ID of the build image that `scripts/docker-image.sh` names, from `docker image inspect --format '{{.Id}}'`. The campaign used `sha256:afa7fd5a723258e786f11c5b4905a7805080f8c8eb575f30ee06bcc98518b044`, which has Ubuntu's `librocksdb` installed; `run_upgrade_rollback.sh` still needs that image.
 - `HOGAN_CONTAINER`: the container name.
 
 Give paths without a trailing slash; `launch-and-record.sh` only accepts scripts directly under `HOGAN_QUALIFICATION` or its `storage-loss` directory. Run one container at a time. For example:
 
 ```sh
-export HOGAN_TREE=/srv/hogan-r5 HOGAN_QUALIFICATION=/srv/qualification \
+export HOGAN_TREE=/srv/hogan HOGAN_QUALIFICATION=/srv/qualification \
   HOGAN_EVIDENCE=/srv/evidence HOGAN_DATA=/data/canary-check \
-  HOGAN_IMAGE=sha256:afa7fd5a723258e786f11c5b4905a7805080f8c8eb575f30ee06bcc98518b044 \
+  HOGAN_IMAGE=sha256:BUILD_IMAGE_ID \
   HOGAN_CONTAINER=hogan-canary-rehearsal
 nohup sh "$HOGAN_QUALIFICATION/launch-and-record.sh" canary-rehearsal \
   "$HOGAN_QUALIFICATION/run_canary.sh" rehearsal > /srv/evidence/canary-rehearsal.launcher.log 2>&1 &
@@ -68,8 +72,10 @@ The rehearsals took under a minute each on the campaign server; their launch scr
 `gzip_probe.py` has no launch script; the campaign did not record its command. A shape that works:
 
 ```sh
+rocksdb=$(cat "$HOGAN_TREE/.work/rocksdb/current")
 sudo -n docker run --rm --name hogan-gzip-probe --network none --ulimit nofile=524288:524288 \
  --memory 12g --memory-swap 12g --cpus 8 --tmpfs /instance:exec,size=512m \
+ -e HOGAN_ROCKSDB_LIB="/hogan/.work/rocksdb/$rocksdb/tools/librocksdb.so" \
  -v "$HOGAN_TREE:/hogan:ro" -v "$HOGAN_QUALIFICATION:/qualification:ro" -v "$HOGAN_DATA:/data" \
  "$HOGAN_IMAGE" timeout 300 python3 /qualification/gzip_probe.py --out /data/gzip-handoff \
  --prefix /hogan/.work/vinyl-prefix --lib-dir /hogan/.work/hogan-production \
@@ -78,7 +84,7 @@ sudo -n docker run --rm --name hogan-gzip-probe --network none --ulimit nofile=5
 
 `load/run_row.py` is run with `load/` mounted on its own at `/runner`, as `load/README.md` shows. The source manifest that command names, `final-inputs.sha256`, was kept only in the campaign's directory on the server and is not in this repository.
 
-`run-test-suite.sh` runs on the host, not in a container, because the scripts it calls start their own containers. It needs `HOGAN_TREE`, which here must be writable because the scripts build into it, `HOGAN_EVIDENCE`, where it writes `test-CASE.command`, `.started`, `.log` and `.exit` for each case and `test-suite-binaries.sha256` at the end, and `HOGAN_IMAGE`, the build image the scripts run. It stops if that image is missing, because most of the scripts would otherwise build a new one.
+`run-test-suite.sh` runs on the host, not in a container, because the scripts it calls start their own containers. It needs `HOGAN_TREE`, which here must be writable because the scripts build into it, `HOGAN_EVIDENCE`, where it writes `test-CASE.command`, `.started`, `.log` and `.exit` for each case and `test-suite-binaries.sha256` at the end, and `HOGAN_IMAGE`, the build image the scripts run. It stops if that image is missing, because the scripts would otherwise build a new one.
 
 ## The storage-loss experiment
 

@@ -1,15 +1,10 @@
 #!/bin/sh
 # Mutate one generational-tag guarantee at a time and prove its VTC fails.
-# HOGAN_MUTANTS selects a space-separated subset; the default runs all twelve.
+# HOGAN_MUTANTS selects a space-separated subset; the default runs them all.
 set -eu
 
 HOGAN_DIR=$(cd "$(dirname "$0")/.." && pwd)
-IMAGE=${HOGAN_IMAGE:-hogan-build-tags:latest}
-
-if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
-	echo "missing $IMAGE; run scripts/docker-test.sh first" >&2
-	exit 2
-fi
+. "$HOGAN_DIR/scripts/docker-image.sh"
 
 exec docker run --rm --label ai.ephemeral=true -v "$HOGAN_DIR:/hogan" -w /hogan \
 	-e HOGAN_MUTANTS="${HOGAN_MUTANTS:-publication history_load next_id restore_tagged queued_tags durability_ack lock_order read_barrier pending_linear uncertainty_fence startup_fence}" \
@@ -26,6 +21,8 @@ if [ ! -d "$SRC" ] || [ ! -d "$BLD" ] || [ ! -x "$PFX/bin/vinyltest" ]; then
 	exit 2
 fi
 
+ROCKSDB=$(sh /hogan/scripts/build-rocksdb.sh)
+
 mkdir -p "$ROOT"
 mkdir -p "$RESULTS"
 : >"$RESULTS/summary.log"
@@ -40,14 +37,16 @@ done
 copy_source() {
 	name=$1
 	dir=$ROOT/$name
-	mkdir -p "$dir"
-	cp -a /hogan/Makefile /hogan/src "$dir/"
+	mkdir -p "$dir/scripts"
+	cp -a /hogan/Makefile /hogan/rocksdb.pin /hogan/src "$dir/"
+	cp -a /hogan/scripts/check-build.sh "$dir/scripts/"
 	echo "$dir"
 }
 
 build() {
 	dir=$1
-	make -B -C "$dir" VINYLSRC="$SRC" VINYLBUILD="$BLD" O="$dir/out" HOGAN_DEBUG=1
+	make -B -C "$dir" VINYLSRC="$SRC" VINYLBUILD="$BLD" ROCKSDB="$ROCKSDB" \
+	    O="$dir/out" HOGAN_DEBUG=1
 }
 
 run_vtc() {

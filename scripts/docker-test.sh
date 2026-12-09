@@ -18,13 +18,18 @@
 #   HOGAN_WAL_FAULTS    set to 1 to build the one-shot WAL-sync fault shim
 #                       and run selected fault fixtures sequentially
 #   HOGAN_REBUILD_VINYL set to 1 to discard the cached Vinyl build
-#   HOGAN_IMAGE         image tag (default: hogan-build-tags:latest)
+#   HOGAN_IMAGE         image to use (default: see scripts/docker-image.sh)
 #   HOGAN_SHELL         set to 1 to get a shell in the container instead
 #
 # The Vinyl build is cached under .work/ (bind-mounted at the same path in
 # every run, because configure records absolute paths). Remove
 # .work/vinyl-src, .work/vinyl-build and .work/vinyl-prefix (with a -asan
 # suffix for the ASan build), or set HOGAN_REBUILD_VINYL=1, to start over.
+#
+# RocksDB is built by scripts/build-rocksdb.sh from the tarball in
+# .work/distfiles and cached under .work/rocksdb; every build of hogan here
+# links that one copy, ASan included, where RocksDB itself stays
+# uninstrumented.
 #
 # With HOGAN_ASAN=1, Vinyl itself is instrumented, not only hogan: the
 # accesses that matter most are Vinyl's own reads of object attributes
@@ -39,7 +44,7 @@
 set -eu
 
 HOGAN_DIR=$(cd "$(dirname "$0")/.." && pwd)
-IMAGE=${HOGAN_IMAGE:-hogan-build-tags:latest}
+. "$HOGAN_DIR/scripts/docker-image.sh"
 VINYL_COMMIT=8b4fcbe36
 VINYL_PATCH_DIR=$HOGAN_DIR/patches/vinyl
 VINYL_PATCH=$VINYL_PATCH_DIR/0001-hash-reject-dying-rushed-objects.patch
@@ -51,11 +56,6 @@ fi
 
 VINYL_PATCH_ID=$(find "$VINYL_PATCH_DIR" -type f -exec sha256sum {} \; | \
     LC_ALL=C sort | sha256sum | awk '{print $1}')
-
-if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
-	docker build -f "$HOGAN_DIR/docker/build.Dockerfile" \
-	    -t "$IMAGE" "$HOGAN_DIR/docker"
-fi
 
 if [ "${HOGAN_SHELL:-0}" = 1 ]; then
 	exec docker run --rm -it --label ai.ephemeral=true \
@@ -125,16 +125,21 @@ if [ ! -f "$STAMP" ]; then
 	touch "$STAMP"
 fi
 
+ROCKSDB=$(sh /hogan/scripts/build-rocksdb.sh)
+# For the test helpers that open a store themselves.
+export HOGAN_ROCKSDB_LIB="$ROCKSDB/tools/librocksdb.so"
+
 echo "=== building hogan$SFX"
 # -B: through the bind mount, a source saved on the host a moment earlier
 # can still show its old mtime, and make then kept a stale libhogan.so.
 # The full build takes a few seconds.
 if [ -n "$HOGAN_CFLAGS" ]; then
 	make -B -C /hogan VINYLSRC="$SRC" VINYLBUILD="$BLD" O="$OUT" \
-	    HOGAN_DEBUG="$HOGAN_DEBUG" CFLAGS="$HOGAN_CFLAGS"
+	    ROCKSDB="$ROCKSDB" HOGAN_DEBUG="$HOGAN_DEBUG" \
+	    CFLAGS="$HOGAN_CFLAGS"
 else
 	make -B -C /hogan VINYLSRC="$SRC" VINYLBUILD="$BLD" O="$OUT" \
-	    HOGAN_DEBUG="$HOGAN_DEBUG"
+	    ROCKSDB="$ROCKSDB" HOGAN_DEBUG="$HOGAN_DEBUG"
 fi
 
 if [ "$HOGAN_ASAN" = 1 ]; then
@@ -194,7 +199,7 @@ export PATH="$PFX/sbin:$PFX/bin:$PATH"
 rc=0
 vinyltest $KEEP_GOING -b 128M -j"$HOGAN_VTC_JOBS" -t "$VTC_TIMEOUT" \
     ${HOGAN_VTC_ARGS:--q} -Dlibhogan="$OUT/libhogan.so" \
-    -Dvmodhogan="$OUT/libvmod_hogan.so" $TESTS || rc=$?
+    -Dvmodhogan="$OUT/libvmod_hogan.so" -Drocksdb="$ROCKSDB" $TESTS || rc=$?
 
 unset LD_PRELOAD HOGAN_WAL_FAULT_CONTROL
 

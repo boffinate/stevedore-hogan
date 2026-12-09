@@ -1,13 +1,11 @@
 #!/bin/sh
 # Exercise the Vinyl-free generational tag representation inside the Hogan
-# image so the compiler and RocksDB headers match the supported build path.
+# image so the compiler matches the supported build path. The representation
+# does not use RocksDB.
 # HOGAN_GEN_ASAN=1 adds AddressSanitizer and UndefinedBehaviorSanitizer.
 set -eu
 HOGAN_DIR=$(cd "$(dirname "$0")/.." && pwd)
-IMAGE=${HOGAN_IMAGE:-hogan-build:latest}
-if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
-	docker build --label ai.ephemeral=true -f "$HOGAN_DIR/docker/build.Dockerfile" -t "$IMAGE" "$HOGAN_DIR/docker"
-fi
+. "$HOGAN_DIR/scripts/docker-image.sh"
 exec docker run --rm --label ai.ephemeral=true -v "$HOGAN_DIR:/hogan" -w /hogan \
 	-e HOGAN_GEN_ASAN="${HOGAN_GEN_ASAN:-0}" \
 	"$IMAGE" sh -ceu '
@@ -20,6 +18,6 @@ else
     cflags="-O2 -g"
 fi
 cc $cflags -std=gnu11 -Wall -Wextra -Werror -Isrc -o "$work/hogan-generations-test" \
-		src/hogan_generations.c src/hogan_tags.c tests/hogan_generations_test.c -lrocksdb
+		src/hogan_generations.c src/hogan_tags.c tests/hogan_generations_test.c
 	"$work/hogan-generations-test"
 	'

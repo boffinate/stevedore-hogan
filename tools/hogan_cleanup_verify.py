@@ -39,10 +39,27 @@ def object_id(value):
     return value.to_bytes(8, 'big')
 
 
+def rocksdb_library():
+    """Load the shared RocksDB built from the same source as Hogan's copy.
+
+    libhogan.so exports nothing of the RocksDB linked into it, and a system
+    library is another build, possibly another release, so the audit takes
+    only the file named in HOGAN_ROCKSDB_LIB.
+    """
+    name = os.environ.get('HOGAN_ROCKSDB_LIB')
+    if not name:
+        raise ValueError('HOGAN_ROCKSDB_LIB is not set; set it to tools/librocksdb.so in the directory that '
+                         'scripts/build-rocksdb.sh prints (.work/rocksdb/current in the built tree names it)')
+    if not Path(name).is_file():
+        raise ValueError('HOGAN_ROCKSDB_LIB names %s, which is not a file' % name)
+    return C.CDLL(name)
+
+
 class Store:
     """Use RocksDB's C API without linking any Hogan parser or collector."""
     def __init__(self, path):
         self.path = Path(path).resolve(strict=True)
+        self.lib = rocksdb_library()
         # Read-only RocksDB opens do not exclude a live writer. The audit must
         # keep the same POSIX lock a serving process would need throughout.
         self.lock = open(self.path / 'LOCK', 'r+b')
@@ -51,7 +68,6 @@ class Store:
         except OSError:
             self.lock.close()
             raise ValueError('database is in use; stop the cache before auditing')
-        self.lib = C.CDLL('librocksdb.so')
         self.db = self.snapshot = self.ro = self.opt = None
         self.handles = (C.c_void_p * len(FAMILIES))()
         p, z = C.c_void_p, C.c_size_t

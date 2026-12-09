@@ -21,7 +21,7 @@ class Fixture:
     def __init__(self, directory, fault=None):
         self.path = Path(directory) / 'store'
         self.ledger = Path(directory) / 'ledger.jsonl'
-        self.lib = C.CDLL('librocksdb.so')
+        self.lib = verify.rocksdb_library()
         p = C.c_void_p
         self.bind('options_create', p, [])
         self.bind('options_set_create_if_missing', None, [p, C.c_ubyte])

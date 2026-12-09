@@ -242,9 +242,45 @@ The column families are `default`, `meta`, `fixed`, `body` and `tag_gen`. RocksD
 
 Everything is built and tested inside Docker:
 
-- `scripts/docker-test.sh` builds Vinyl and hogan and runs the VTCs in `tests/`. With `HOGAN_DEBUG=0` the VTCs that use a `test_*` option are skipped, and the script says so.
+- `scripts/docker-test.sh` builds RocksDB, Vinyl and hogan and runs the VTCs in `tests/`. With `HOGAN_DEBUG=0` the VTCs that use a `test_*` option are skipped, and the script says so.
 - `scripts/docker-mixed-load.sh` runs a mixed read, insert and purge load outside vtest and prints counters every second.
 - `scripts/docker-test-cleanup-verifier.sh` checks the independent audit against exact ID/version/tag/history fixtures, including deliberate corruption. The main VTC suite also audits a real Hogan store against HTTP witnesses.
+
+The scripts run in an image built from `docker/build.Dockerfile` and tagged `hogan-build:` followed by the first 12 digits of that file's SHA-256, so a change to the Dockerfile gives a new image. `HOGAN_IMAGE` names another image to use instead.
+
+### The bundled RocksDB
+
+Hogan does not use the system's RocksDB. `libhogan.so` has its own copy linked in statically and exports none of its symbols; the only dynamic symbols it defines are the `hogan_tag_*` functions that `libvmod_hogan.so` calls. There are three reasons:
+
+- vinyld loads extensions with `RTLD_GLOBAL`. An exported RocksDB symbol could then be bound by another library in the process, or be replaced by that library's own definition.
+- vinyld may load a copy of the extension from its working directory, where a shared RocksDB installed next to the original would not be found.
+- A distribution's RocksDB may be built for debugging. Ubuntu's `librocksdb` 9.11.2-1 is compiled with assertions and SyncPoint hooks.
+
+RocksDB's source is not in this repository. `rocksdb.pin` names the release: the version, the upstream commit the release tag points to, the URL of the release tarball and the tarball's SHA-256. `scripts/build-rocksdb.sh` runs inside the build container, and the test scripts call it before `make`. It does this:
+
+1. It looks for `rocksdb-<version>.tar.gz` in `.work/distfiles/` and downloads it from the pinned URL only if the file is not there.
+2. It stops unless the file's SHA-256 is the pinned one.
+3. It builds `librocksdb.a` with RocksDB's own Makefile: static, position-independent, without assertions or SyncPoint, with the processor's CRC32C instructions (SSE4.2 and PCLMUL on x86-64, the CRC and PMULL extensions on aarch64), and with Snappy as the only compression library. The comments in the script give the reason for each setting.
+4. It prints the directory that holds the result, which `make` takes as `ROCKSDB=`.
+
+Built copies are kept under `.work/rocksdb/`, in one directory for each tarball checksum, architecture and set of build settings, so RocksDB is compiled once and not for every test run. A first build takes four to five minutes on eight to ten cores.
+
+Snappy is there because hogan leaves SST compression at RocksDB's default, which is LZ4 when RocksDB is built with it, then Snappy, then no compression; this build has Snappy and not LZ4. Blob files, which hold the bodies, are not compressed. `libhogan.so` links Snappy and the C++ runtime dynamically, so at run time it needs `libsnappy.so.1`, `libstdc++.so.6`, `libgcc_s.so.1`, `libm.so.6` and `libc.so.6`. On Debian and Ubuntu the first two come from the packages `libsnappy1v5` and `libstdc++6`.
+
+`make` runs `scripts/check-build.sh` after it links, and the build fails if any of these does not hold:
+
+- `libhogan.so` defines no dynamic symbol other than the ones listed in `src/libhogan.map`, all of them named `hogan_*`, and none with unique binding.
+- `libhogan.so` does not need a shared RocksDB and imports no RocksDB symbol. Weak references are allowed: RocksDB has two functions an application may define for it to call (`RocksDbThreadYieldAndCheckAbort` and `rocksdb_write_prepared_TEST_ShouldClearCommitCache`), and the compiler leaves a weak reference to the initialiser of a thread-local variable. These stay unbound unless something else in the process defines those names; Ubuntu's `librocksdb` does not.
+- `libhogan.so` exports every `hogan_*` function that `libvmod_hogan.so` imports.
+- The RocksDB archive refers to no assertion handler and has no `rocksdb::SyncPoint` member, and its CRC32C code contains the processor's CRC and carry-less multiply instructions.
+
+**Building without network access.** Put the tarball in `.work/distfiles/` beforehand. A build that calls `scripts/build-rocksdb.sh` itself, such as a package build, can instead set `HOGAN_DISTFILES` to the directory that holds the tarball, and `HOGAN_ROCKSDB_CACHE` to where built copies are kept. The Docker test scripts do not pass these two variables into the container.
+
+**Upgrading RocksDB.** Change `ROCKSDB_VERSION`, `ROCKSDB_COMMIT`, `ROCKSDB_URL` and `ROCKSDB_SHA256` in `rocksdb.pin`, then run every test script. The first of them builds the new release into a new directory under `.work/rocksdb/`; the old directory can be removed.
+
+**Tools that open a store themselves.** `tools/hogan_cleanup_verify.py` and some test helpers use RocksDB's C API directly, and `libhogan.so` gives them none of it. `scripts/build-rocksdb.sh` therefore also links the same objects into `tools/librocksdb.so` in the directory it prints, and writes that directory's name to `.work/rocksdb/current`. The verifier loads only the library named in `HOGAN_ROCKSDB_LIB` and stops if the variable is unset or names no file; it never uses a system RocksDB. The test scripts set the variable from the build, and the qualification launch scripts set it from `current` in the tree they mount. vinyld is never given this library.
+
+**Licence.** A `libhogan.so` built this way contains RocksDB, so RocksDB's licence applies to every binary distribution of it: Apache 2.0 or GPLv2, at the recipient's choice. The build copies RocksDB's licence files to `licenses/` in the directory it prints, so that a package can ship them.
 
 ## Writes and durability
 

@@ -38,8 +38,10 @@ vinyl v1 -expect HOGAN.hogan.c_persist == 0
 vinyl v1 -stop
 
 shell {
-	cc -O2 -g -Wall -Wextra -Werror -o ${tmpdir}/hogan-history-fault \
-		${testdir}/hogan_history_fault.c -lrocksdb
+	cc -O2 -g -Wall -Wextra -Werror -I${rocksdb}/include \
+		-o ${tmpdir}/hogan-history-fault \
+		${testdir}/hogan_history_fault.c \
+		-L${rocksdb}/tools -Wl,-rpath,${rocksdb}/tools -lrocksdb
 	for c in missing-floor missing-high zero max high-low; do
 		cp -a ${tmpdir}/base.db ${tmpdir}/$c.db
 		${tmpdir}/hogan-history-fault ${tmpdir}/$c.db $c

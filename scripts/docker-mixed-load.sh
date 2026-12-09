@@ -25,7 +25,8 @@ set -eu
 
 [ $# -eq 5 ] || { sed -n '4,20p' "$0"; exit 2; }
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-IMAGE=${HOGAN_IMAGE:-hogan-build:latest}
+HOGAN_DIR=$HERE
+. "$HOGAN_DIR/scripts/docker-image.sh"
 LIB=${HOGAN_LIB:-/hogan/libhogan.so}
 MOUNT_CT=
 if [ "$5" = cachetag ]; then

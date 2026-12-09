@@ -15,6 +15,11 @@ asan)
 *) exit 2 ;;
 esac
 export PATH="$prefix/sbin:$prefix/bin:$PATH"
+# Both fixtures audit their store with the RocksDB the tree was built with.
+# The tree's scripts/build-rocksdb.sh names that copy's directory in this file.
+rocksdb=$(cat /hogan/.work/rocksdb/current)
+export HOGAN_ROCKSDB_LIB="/hogan/.work/rocksdb/$rocksdb/tools/librocksdb.so"
+test -f "$HOGAN_ROCKSDB_LIB"
 sha256sum "$lib/libhogan.so" "$lib/libvmod_hogan.so" "$prefix/sbin/vinyld"
 for fixture in hogan_tags_cap_pressure.vtc hogan_tags_disk_pressure.vtc; do
     vinyltest -b 128M -j1 -t 90 -v -Dlibhogan="$lib/libhogan.so" -Dvmodhogan="$lib/libvmod_hogan.so" "$fixture"

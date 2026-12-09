@@ -89,7 +89,7 @@ scripts/docker-test-generation-mutants.sh
 scripts/docker-vary-test.sh
 ```
 
-After `scripts/docker-test.sh` has built the non-ASan Vinyl output, run `HOGAN_IMAGE=hogan-build-tags:latest scripts/docker-layout.sh` to verify allocator classes against that build.
+After `scripts/docker-test.sh` has built the non-ASan Vinyl output, run `scripts/docker-layout.sh` to verify allocator classes against that build.
 
 The standalone tag test exercises header parsing: token validation, duplicate compaction and the input bounds. The mixed workload accepts a built-in tag mode:
 
