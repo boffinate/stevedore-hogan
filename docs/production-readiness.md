@@ -1,86 +1,80 @@
-# Production-readiness contract
+# Deployment and recovery
 
-This release path prioritises freshness and reliable recovery at about 1,000 reads/s. The named single-store benchmark profile below passed the roadmap’s component gates, including independent Astra review. General experimental/default status outside that profile is unchanged; an actual application rollout needs its own deployment acceptance. The 8 December 2026 owner decision retains 15 ms attributed latency as an aspiration; exceeding it does not block this reliability release. Keep reporting attributed latency and HTTP latency separately. No additional maximum-throughput campaign follows from this decision.
+A tagged cache can miss invalidations while it is stopped. It can also encounter a write error without knowing whether the purge reached disk. This guide explains how to keep that cache out of service until it is safe to reuse its saved objects.
 
-## Freshness boundary
+Use it when an application relies on [tag invalidation](disk-tags.md) for freshness. Hogan provides durable purge acknowledgements and a local readiness check. Your application or controller must retain invalidations, deliver them to every serving node and coordinate recovery with origin changes.
 
-A successfully acknowledged matching tag purge makes older covered bytes unservable at any final freshness decision after acknowledgement. A decision before acknowledgement may finish transmitting afterward. Socket first-byte and client-receipt time do not define this contract. Every cached path must call `hogan.stale()` in hit and final delivery, including grace, origin errors, busy waiters, resident objects, restored stubs and 304 replacement. Reserve with `hogan.begin_fetch()` before origin access and preserve the configured origin tag header. Do not swallow hook failures or report unsuccessful invalidations as success.
+A named single-store laboratory profile passed [qualification tests](qualification.md). That establishes the recorded component behaviour, not readiness of an arbitrary application deployment. Tags remain experimental outside that profile.
 
-An origin change without an invalidation remains undiscoverable. The caller must durably retain delivery intent with the origin mutation and reconcile each serving target until it acknowledges or is removed from service. Duplicate delivery is safe. Origin-commit-time atomic cutover needs additional coordination and is outside this acknowledgement contract.
+## Freshness and caller responsibilities
 
-## Failure and admission
+After a successful matching purge, every later final `hogan.stale()` decision rejects an older matching object. A response whose final decision preceded acknowledgement can finish afterward. Origin-commit time and client-receipt time do not define this boundary.
 
-A RocksDB purge write error may have committed. Publish an uncertainty fence before returning failure. The fence must cover held final-delivery requests, memoized verdicts, new reservations and reusable publication. Keep failed intent for authoritative reconciliation. Removing a routing target alone does not protect a request already selected for delivery or a caller reaching the cache directly.
+Use `begin_fetch()` before origin access and the checks in both `vcl_hit` and `vcl_deliver`, including grace and error paths. Preserve the configured origin tag header. Treat failed invalidations as failures, retaining them for retry or reconciliation.
 
-A locally healthy history table is insufficient startup evidence. Use the qualified readiness mode, keep the new child out of cache service, and replay the complete history needed to protect retained bytes or rebuild an empty store. A watermark covering only recent missed messages does not establish safety after corruption of an older generation. Fence concurrent origin changes across the replay/readiness handoff; a mutation must either precede and join replay or follow and use normal acknowledged fan-out. A trusted controller's readiness assertion attests that external protocol; it does not discover pending intent automatically. An ambiguous running store cannot clear its fence with a readiness assertion.
+An origin change without a delivered invalidation is invisible to Hogan. Keep invalidation intent durably with the origin mutation, for example in a transactional outbox. Retry until every serving target acknowledges or is removed from service. Duplicate delivery is safe. Multi-node service requires a separate replay and readiness decision for each returning child.
 
-Bypass must reach an authoritative origin, with no stale intermediary or lagging replica. If the origin is unavailable, fail explicitly. Authenticate purge and readiness control independently of ordinary client traffic. Never expose a client header that certifies readiness or bypasses freshness checks.
+Authoritative bypass must reach a current origin, without a stale intermediate cache or lagging replica. If that origin is unavailable, return an explicit failure. Test the routing and origin-error policy for your application.
 
-## First deployment profile
+## Startup and replay
 
-Qualify one persistent Hogan store per process, `sst_index=fixed`, and a pinned Hogan/VMOD/Vinyl/RocksDB/VCL tuple. Run deployment profiles one at a time, as requested by the owner. Record effective `sync=`, `objects=`, `disk=`, history, block cache and memtable settings, tag/header limits, filesystem/device/barrier assumptions, RAM budget and disk reserve before each profile starts. Previous laboratory RSS limits are stops, not sizing promises.
-
-The qualified remote-lab profile is one store with required readiness, `sst_index=fixed`, a 512 MiB resident budget, a 512 MiB block cache, `memtable=16M`, `sync=1`, `objects=3600000`, `disk=64G` and `walk=off`: the qualification ran without the walker. It uses about 10 KiB gzip bodies produced from 80 KiB raw origin bodies, BlobDB value compression disabled, the benchmark server's Samsung NVMe/ext4, and an 8 GiB cache-process RSS limit. The completed 3M cache-512 run reached 2.88 GB peak RSS, 36.77 GB (34.25 GiB) allocated disk before the controlled stop, 2.635 GB quiet disk usage and a 79.341 s loader interval. The tested recommendation is `disk=64G`; this does not establish the exact minimum. The earlier 32 GiB guess is below the observed allocation, and that setting limits the live target to about 16 GiB. Those measurements bound this named laboratory profile; they do not size a production deployment or establish another device's capacity.
-
-The owner selected the benchmark server’s Samsung NVMe/ext4 for the first storage qualification. Durable caller delivery and reconciliation with origin mutations remain caller responsibilities; Hogan supplies the acknowledgement and readiness boundary, not the caller's delivery system. The lab replay controller demonstrates that interface contract rather than qualifying an application. Do not present a laboratory profile as an accepted production configuration. Multi-node service additionally requires durable fan-out and per-child reconciliation before a returning node reuses old bytes.
-
-## Recovery and operations
-
-Alert on uncertainty/unreadiness, purge failures/refusals and outbox lag, floor raises, persistence errors, restore failure, and disk reserve/admission stops. Distinguish invalidated primaries from physical garbage.
-
-On uncertainty, remove cached service, retain all pending intent, and use authoritative bypass or explicit failure. Reopen only behind readiness, then perform full authoritative replay with a fenced handoff or a verified empty rebuild. Record the child incarnation, replay witness and transition. Reconciliation must be bounded and exercised against the caller’s delivery mechanism; an indefinitely fenced outage is not availability acceptance.
-
-For format changes, interrupted upgrades or rollback, preserve acknowledged invalidations or start empty and refill authoritatively. Never serve a snapshot predating a purge without replay. Rehearse cold-origin load and disk reserve before rollout. Process-crash evidence does not prove power-loss durability; qualify storage-loss semantics on a disposable device or VM, never by power-cycling the shared benchmark server.
-
-Canary service follows technical gates, with frozen duration/traffic scope, version witnesses through the actual authenticated purge route, node-removal and authoritative-bypass checks, and rollback evidence. A wrong version or missing acknowledgement removes the affected target. The owner accepts any actual deployment and rollout; Astra independently reviews the component source and raw evidence.
-
-## Qualification evidence
-
-The execution record lives in the workspace investigation `investigations/20261208-hogan-production-readiness/`. The harness that produced it lives in `qualification/` in this repository, imported as run in commit 0e39b7b and since changed; `qualification/README.md` says what each tool does and which ones are pinned to that campaign. Record each source manifest, image/build identity, attempted command, raw trace, exit and failure disposition. Preserve the previous historical 3M failure and unfinished broad-purge sweeps. New code requires a new measured cohort; accepted old results support only unchanged claims.
-
-Completed remote evidence covers the full R5 suites (95 production, 137 debug and 137 ASan tests), 11 mutation checks, 3M cache-512 qualification, and the R4-to-R5 upgrade plus R4 safe-empty rollback rehearsal. The owner-authorised storage model also passed raw controls and both acknowledged-purge/EIO ext4 replay cases, with independent byte-for-byte sector reconstruction and recovered history/body review. Physical SSD power-loss behaviour remains an explicit assumption, outside this software write-loss model. The bounded benchmark canary also passed independent review: all 603,001 successful responses, the planned explicit origin503, nine purge acknowledgements, quarantine/rejoin and the exact final audit reconciled. The 3,000 final valid objects had exactly 10,500 memberships per direction, with no orphans or errors. The full canary supplied 600 seconds of active traffic at 1,000 reads/s on 3,000 keys; the separate 3M run supplies capacity evidence, and the separate R4 fresh-store rehearsal supplies rollback evidence. No further component test is required. Benchmark qualification does not authorize a production deployment. HTTP p99 was 0.810 ms for 588,000 cache hits and 43.049 ms for 12,000 origin refills. All 10,160 responses above 15 ms were refills; maximum cache-hit HTTP latency was 14.602 ms. Nine purge acknowledgements took 5.52–5.94 ms. These are HTTP measurements, not attributed Hogan latency, and the owner’s 15 ms aspiration remains nonblocking. A later experiment attributed the roughly 41 ms refill time to the canary’s Python test origin, not to Hogan or Vinyl: it sent headers and body as two sends with Nagle’s algorithm on, so the body waited for Vinyl’s delayed ACK of the headers. One full canary with that origin fixed, on a modified copy of the driver and without independent review, had refill p99 1.512 ms over 12,000 refills, cache-hit p99 0.818 ms and three of 600,000 paced responses above 15 ms (maximum 20.751 ms); Vinyl’s own timestamps put about 20 ms of the two slowest after its response had finished. Record: `investigations/20261208-hogan-origin-refill-delay/report.md`.
-
-## Controller handoff for required readiness
-
-Configure `readiness=required` with `tags=`. Each child receives a new 128-bit incarnation and begins with `g_tag_startup_unready=1`. `hogan.ready(store)` reports local service readiness. Purges remain admitted while startup quarantine is active so the controller can replay; reservations, reusable publication and cached delivery remain fenced. Restoration's history checks do not treat quarantine as an invalidation of every saved object.
-
-The trusted controller loads a read-only VCL whose `vcl_init` logs `hogan.incarnation(store)` to the privileged VSL channel. It captures that literal, completes authoritative replay or an empty rebuild under the application's mutation barrier, then loads a separate control VCL calling `hogan.reconcile(store, "captured-literal")` in `vcl_init`. Both control functions are restricted to initialisation. Keep stale-token refusal harmless so a returning child remains administrable and unready. Check readiness and the same child incarnation before adding service.
-
-Never deploy `reconcile(store, incarnation(store))` in a retained VCL: Vinyl reruns VCL initialisation for every new child, which would certify a replacement automatically. A retained literal assertion cannot match the next child. `reconcile` cannot clear uncertainty from an ambiguous write; remove service and perform the restart/full-replay or rebuild procedure first. Loading a control VCL is a privileged operator action, and the controller must also preserve/select the independently reviewed serving VCL.
-
-The repository's regression control endpoints are test fixtures, not an authenticated production purge API. Production authentication, caller delivery custody, replay-barrier implementation and authoritative bypass still require deployment evidence.
-
-## Serving configuration and operational signals
-
-Keep the authenticated replay endpoint reachable while ordinary cache traffic is quarantined. Handle that control route before the receive-time readiness guard. A controller that removes the purge endpoint along with data traffic cannot catch a node up. Restrict CLI/VCL-load access independently of HTTP purge authentication.
-
-Call `hogan.ready(store)` at the final decision for every cache-derived response that could have moved outside Hogan, as well as `hogan.stale()` for the selected object. A receive-only guard cannot cover held deliveries. `stale()` normally returns false outside Hogan, so it cannot identify an earlier Hogan dependency by itself. The tested diagnostic VCL restarts a final decision that sees unreadiness, and its receive guard then returns 503. An external authoritative bypass needs its own tested routing and origin-error policy.
-
-Use per-child identity when reading counters: a reset after restart does not certify recovery. Before admitting service, require the reviewed serving VCL/configuration hash, the current child's local ready state, and the external replay or empty-rebuild witness. Loading a control VCL successfully is insufficient because a stale literal assertion may return false harmlessly. Verify readiness for the same incarnation afterward; discard obsolete inactive control VCLs to bound their retention.
-
-Operational responses are tied to the invariant being protected:
-
-- `g_tag_uncertain > 0`, or `ready()` false on a target receiving cache traffic: remove cached service immediately, retain intent and use authoritative bypass or explicit failure. Reopening alone does not reconcile intent.
-- Any increase in `c_tag_purge_fail` or `c_tag_purge_refused`: publication remains incomplete for that target. Retain and replay the intent; never convert the HTTP failure into an acknowledgement. Distinguish known refusal from ambiguous persistence.
-- Any increase in `c_persist_fail`, `c_write_fail`, or a sustained `g_write_failing`: investigate as a storage or persistence failure. A persistence-loss counter is not a successful capacity refusal. Saves not made because the object was freed, expired or killed first (by a hit check that found it purged, or by the walker, which with `tags=` runs by default) count in `c_cancel`, which is normal and not a failure. Preserve the fault trace and stop qualification on an unexpected increase.
-- Changes in `g_tag_history_floor`, and mismatches between externally witnessed history and `g_tag_history_high`: account for conservative invalidation and origin refill; unexplained loss or missing required history blocks readiness. Floor/high gauges alone cannot detect a missing nonmaximum generation.
-- Directory use plus `g_disk_reserve` approaching `disk=`, filesystem availability below the qualified reserve, or admission-stop counters: stop adding pressure and remove/bypass an unhealthy target before exhausting history/recovery space. Observe physical bytes separately from invalidated primaries. Do not use forced compaction as the normal recovery proof.
-- Restore completion or failure: reconcile `c_restored`, `c_restore_skip` and expected inventory with actual current-version/origin witnesses. A zero restored count at boot is not completion; wait for `g_loaded` to read 1, which says the loader ended and the restore counts are final, or for the explicit restore log. It does not say the load succeeded. Full object restoration need not block serving when the tested history/replay handoff already establishes safety.
-
-`c_restore_skip` classifies records that were not restored. It does not prove that their primary deletions committed. A controller using restoration completion as its readiness policy must also require zero persistence failures, successful scan completion and the expected inventory. A failed loader deletion can have committed despite its error; withhold reconciliation, retain quarantine and recover on a healthy reopened or empty store.
-
-## Recovery fault verification
-
-Run verification from the remote Docker checkout. The ordinary production/debug/ASan suites cover the interspersed restore-deletion fixture and interrupted restoration. The focused positive fixture also reads the stopped WAL to require one 256-ID group plus its 44-ID tail, then compares the entire primary state with its external HTTP ledger.
-
-The dedicated sync-fault mode builds a test-only preload library inside the same Docker image and runs its selected fixtures sequentially:
+Enable startup quarantine on the tagged store:
 
 ```sh
-HOGAN_DEBUG=0 HOGAN_WAL_FAULTS=1 scripts/docker-test.sh
-HOGAN_DEBUG=1 HOGAN_WAL_FAULTS=1 scripts/docker-test.sh
-HOGAN_DEBUG=1 HOGAN_ASAN=1 HOGAN_WAL_FAULTS=1 scripts/docker-test.sh
+-s hogan=hogan,/var/lib/hogan,512M,tags=X-Cache-Tags,readiness=required
 ```
 
-The helper returns one `EIO` from `fsync` or `fdatasync` only for a WAL descriptor inside the fixture's named database directory. A fired witness must accompany the expected error. The production fixture exercises failed purge fencing, a held verdict, restart quarantine and replay. Debug and ASan additionally fail a loader's final deletion batch and require no successful deletion claim for that failed result. Unconfigured ordinary suites skip these external fault fixtures explicitly. These tests exercise RocksDB's POSIX error handling; they do not establish hardware power-loss durability.
+This is a readiness example, not a complete capacity configuration. See [sizing](memory.md) and the [measured profile](qualification.md#tested-profile).
 
-The 600-second cleanup drain and memory/disk stops in the laboratory plan are experiment bounds. The eventual production alert timings and reserves belong to the named qualified profile; they are not invented customer purge-frequency requirements.
+Each new Vinyl child gets a unique 128-bit *incarnation*, identifying that particular child process, and starts with `g_tag_startup_unready=1`. Cached delivery, fetch reservations and reusable publication remain blocked. Purges are still accepted so a controller can replay them during restoration.
+
+A trusted controller must complete this sequence:
+
+1. Keep the child out of cached service. Load a read-only probe VCL whose `vcl_init` logs `hogan.incarnation("hogan")` to the privileged VSL channel. Capture that literal value.
+2. Replay the complete authoritative history needed to protect retained objects, or rebuild an empty store. Coordinate origin mutations across this handoff: each change must either join replay or follow it through normal acknowledged delivery.
+3. Load a separate control VCL whose `vcl_init` calls `hogan.reconcile("hogan", "captured-literal")`. Supply the previously captured value, not a fresh function call.
+4. Verify `hogan.ready("hogan")` for that same incarnation, select the reviewed serving VCL, and only then admit traffic. Remove obsolete inactive control VCLs.
+
+Never retain a VCL that calls `reconcile(store, incarnation(store))`: Vinyl reruns `vcl_init` for every replacement child, which would automatically trust that child without replay. A retained literal cannot match the next child. A successful VCL load alone is also insufficient: a stale literal can be refused harmlessly while the child stays unready.
+
+A healthy local history table cannot prove the controller delivered every invalidation. Replaying only recent missed messages cannot recover an older generation lost through corruption. Full authoritative replay or an empty rebuild must cover the content you intend to retain.
+
+## Serving VCL and access control
+
+Handle the authenticated purge/replay route before the receive-time readiness guard, so it remains reachable during quarantine. Restrict CLI and VCL-load access separately from HTTP purge access. An ordinary client must never be able to assert readiness or bypass freshness checks through a request header.
+
+Use `hogan.ready(store)` in `vcl_recv` to choose explicit failure or tested authoritative bypass when the store is unready. Also check it at the final decision for cache-derived responses that could have moved outside Hogan, alongside `hogan.stale()` for the selected object. A receive-time guard cannot stop a request already waiting for delivery. Ordinary objects outside Hogan return false from `stale()`, so that check alone cannot identify every earlier Hogan dependency.
+
+The tested diagnostic VCL restarts when its final check sees unreadiness; its receive guard then returns 503. The regression fixtures are not an authenticated production purge API. Your deployment still needs its own authentication, durable delivery, mutation barrier and bypass tests.
+
+## Recovering from an uncertain write
+
+A purge write error may mean the batch committed despite the reported failure. Hogan sets `g_tag_uncertain` and blocks cached service, including held delivery decisions and new reusable publication. `reconcile()` cannot clear this state in the running child.
+
+1. Remove the affected child from cached service and preserve all pending invalidation intent. Protect in-flight and directly addressed requests through the serving VCL checks as well as routing changes.
+2. Use authoritative bypass or explicit failure while the cache is unavailable.
+3. Restart against healthy storage behind `readiness=required`, then complete full authoritative replay or an empty rebuild and the incarnation-specific handoff above.
+4. Record the child identity, replay or rebuild evidence and readiness result before returning it to service.
+
+Reopening alone does not reconcile the caller’s intent. Recovery needs a bounded, tested completion path; leaving the store blocked indefinitely preserves freshness but does not establish availability.
+
+## What to monitor and do
+
+- `g_tag_uncertain > 0`, or `ready()` false on a serving target: remove cached service, retain invalidations and use bypass or explicit failure.
+- An increase in `c_tag_purge_fail` or `c_tag_purge_refused`: that target has not acknowledged the purge. Retain and replay it; distinguish known refusal from an ambiguous write.
+- An increase in `c_persist_fail`, `c_write_fail`, or sustained `g_write_failing`: investigate storage and persistence. Record the fault; a lost write is not a normal capacity refusal.
+- A rise in `g_tag_history_floor`: expect older unrelated objects to refetch. Compare externally recorded history with the store; floor and high-water gauges cannot detect every missing generation.
+- Directory bytes plus `g_disk_reserve` approaching `disk=`, low filesystem space or save refusals: reduce pressure before history and recovery run out of room. Distinguish invalidated objects from reclaimed physical bytes.
+- Loader completion or failure: wait for `g_loaded=1` before reading final restore counts, then check logs, persistence failures and expected inventory. The flag means the loader ended, not that it succeeded. `c_restore_skip` does not prove deletion committed.
+
+Full object restoration need not delay serving if the history/replay handoff already proves safety. A controller that chooses to wait for restoration must also require a successful scan, no persistence failures and the expected inventory. A failed loader deletion may have committed despite its error; keep the child quarantined and recover on a healthy reopened or empty store.
+
+See [monitoring](monitoring.md) and [stopped-store auditing](cleanup-verifier.md) for the signals and their limits. Forced compaction is not proof that recovery succeeded.
+
+## Upgrades, rollback and rollout
+
+Pin Hogan, its VMOD, Vinyl, RocksDB and the serving VCL together. The supported deployment profile uses one persistent Hogan store per child and `sst_index=fixed`. Record effective storage options, including `walk=`, tag limits, process-memory allowance, disk reserve and filesystem/device assumptions for your own profile. The historical qualification ran without the walker (`walk=off`); its results do not qualify the new default cleanup behaviour. See [background cleanup](background-cleanup.md) before enabling a different profile.
+
+For an upgrade, interrupted handoff, snapshot restore or rollback, preserve acknowledged invalidations or start empty and refill from the authoritative origin. Never serve a snapshot predating a purge without replay. Rehearse origin refill load, disk-space needs, node removal and bypass before rollout. See [format compatibility](storage-format.md#compatibility).
+
+Process-crash tests do not establish power-loss durability. Run storage-loss tests only on a disposable device or VM. The [qualification record](qualification.md) distinguishes the tested software write-loss model from physical SSD power-loss assumptions.
