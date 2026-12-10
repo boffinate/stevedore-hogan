@@ -24,6 +24,10 @@ sub vcl_deliver {
     if (hogan.stale()) { return (restart); }
 }
 
+sub vcl_backend_refresh {
+    if (hogan.stale()) { return (retry); }
+}
+
 sub vcl_recv {
     if (req.method == "PURGE") {
         if (!hogan.invalidate("hogan", req.http.X-Purge-Tag)) {
@@ -34,7 +38,7 @@ sub vcl_recv {
 }
 ```
 
-Restrict purge requests to trusted callers in your deployment VCL. The store argument is its `-s` identifier. There is no cross-store operation or soft-purge API. `hogan.stale()` is required at the start of both `vcl_hit` and `vcl_deliver`; restart when it returns true. It identifies the store from the selected object, so it takes no store argument. The call in `vcl_deliver` also catches an object whose read from disk failed, which would otherwise be delivered as a 503: the restart fetches it from the backend again.
+Restrict purge requests to trusted callers in your deployment VCL. The store argument is its `-s` identifier. There is no cross-store operation or soft-purge API. `hogan.stale()` is required at the start of both `vcl_hit` and `vcl_deliver`; restart when it returns true. It identifies the store from the selected object, so it takes no store argument. The call in `vcl_deliver` also catches an object whose read from disk failed, which would otherwise be delivered as a 503, and reads back a body that is still on disk before any header is sent, so that a failed read restarts instead of cutting the response short: the restart fetches it from the backend again. If `vcl_deliver` changes `resp.status`, `ETag` or `Last-Modified`, call it after those changes, because it skips the read for a response that will be a 304. In `vcl_backend_refresh` it checks only that the stale body of a 304 can be read, and the retry then fetches the whole object; it does not take part in the tag checks. VCL without these calls gets one truncated response (or, for a conditional fetch without streaming, one 503, and for an ESI include, a page without that include) per body that cannot be read, and the next request fetches the object again. The [eviction section of the README](../README.md#eviction) has the details.
 
 Enabling tagging on an existing database, or changing the configured tag header, clears its cached objects before restoration. Hogan persists the configuration with that reset and preserves its ID high-water mark. This avoids serving old header-tagged objects whose tags were never recorded under the new configuration. Disabling tags records the disabled state; enabling them again also resets the cache.
 

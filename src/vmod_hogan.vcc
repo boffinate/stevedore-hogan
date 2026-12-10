@@ -47,13 +47,29 @@ than request processing.
 $Function BOOL stale()
 
 Return true when the current object is stale under the published history,
-its copied 304 publication was rejected, or it is the placeholder left by a
-failed read. Call at the start of both vcl_hit and vcl_deliver, and restart when it
-returns true. The placeholder case applies to stores without tags as well.
-A delivery reads the object after vcl_hit, so the call in vcl_deliver is the
-one that catches it; the call in vcl_hit catches a read that failed during
-lookup. Objects outside Hogan and Hogan objects without a stub return
-false, except for a copied 304 explicitly rejected by its Hogan source.
+its copied 304 publication was rejected, it is the placeholder left by a
+failed read, or its body could not be read back from disk. Call at the start
+of both vcl_hit and vcl_deliver, and restart when it returns true. The read
+failure cases apply to stores without tags as well. A delivery reads the
+object after vcl_hit, so the call in vcl_deliver is the one that catches
+them; the call in vcl_hit catches a read that failed during lookup.
+
+In vcl_deliver, an object whose headers alone are in RAM has its body read
+back here, before any header is sent, unless the response sends no body
+(HEAD, a status without a body, length 0, or a request that will be answered
+304). If the read fails the object is killed, so the restart fetches it
+again. Call it after any change to resp.status, ETag or Last-Modified.
+
+In vcl_backend_refresh, call it and retry when it returns true: it reads
+the stale object's body before Vinyl copies it for the 304, and if that read
+fails it kills the stale object, so the retry fetches the whole object. It
+checks nothing else there.
+
+VCL without these calls gets one truncated response per body that cannot be
+read, or, for an ESI include, a page without that include; the next request
+fetches the object again. Objects outside Hogan and Hogan objects without a
+stub return false, except for a copied 304 explicitly rejected by its Hogan
+source.
 
 $Function STRING object_id()
 

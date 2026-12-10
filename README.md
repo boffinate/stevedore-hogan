@@ -93,15 +93,25 @@ An `obj.http` ban therefore makes the lurker read every evicted object once, and
 
 If a read fails, hogan cannot leave the object a stub, because Vinyl has no failure path for attribute reads. It turns the object into a placeholder instead: a 503 with no headers and a length of 0, which it expires at once (`c_placeholder`). The request whose read failed, if it was a hit, would get that 503 with `Content-Length: 0`, never another object's headers or body, and the next request is a miss.
 
-To give that request a fresh response instead, call `hogan.stale()` in `vcl_deliver` and restart when it returns true, with or without `tags=` (the import line is in [disk tags](docs/disk-tags.md)):
+An object whose headers were read back alone has its body still on disk. A delivery reads that body while it sends the response, after the headers have gone out, and a stale object's body is copied after a backend 304 once the new object may already be streaming. If that read fails, the object is killed (`c_body_read_fail`), so the next request misses and fetches it again, but the response already started ends short: the client gets the headers, no body, and a closed connection. For a conditional fetch without streaming it gets a 503.
+
+To give those requests a fresh response instead, call `hogan.stale()` in `vcl_deliver` and restart when it returns true, and in `vcl_backend_refresh` and retry when it returns true, with or without `tags=` (the import line is in [disk tags](docs/disk-tags.md)):
 
 ```vcl
 sub vcl_deliver {
     if (hogan.stale()) { return (restart); }
 }
+
+sub vcl_backend_refresh {
+    if (hogan.stale()) { return (retry); }
+}
 ```
 
-`hogan.stale()` returns true for a placeholder and removes it, so the restarted request misses and fetches from the backend. The call in `vcl_deliver` is the one that matters: a delivery reads the object after `vcl_hit` has run. A call in `vcl_hit` only catches a read that failed during the lookup. VCL without the call in `vcl_deliver` delivers the 503. A body read that fails after the response headers have been sent, which can happen when an object's headers are in RAM and only its body is read back, is not covered.
+In `vcl_deliver`, `hogan.stale()` returns true for a placeholder and removes it, so the restarted request misses and fetches from the backend. For an object whose body is on disk it also reads the body there, before any header is sent, when the response will carry one; if the read fails it kills the object and returns true. It does not read the body for HEAD, for a status without a body, for an empty object, or for a request that will be answered 304. It decides that from the request and the response as they are when it is called, so call it after VCL has changed `resp.status`, `ETag` or `Last-Modified`. The call in `vcl_deliver` is the one that matters: a delivery reads the object after `vcl_hit` has run. A call in `vcl_hit` only catches a read that failed during the lookup. An ESI include runs `vcl_deliver` too, and its restart fetches the include again, inside the page.
+
+In `vcl_backend_refresh`, after a backend 304, `hogan.stale()` reads the stale object's body before Vinyl copies it. If the read fails it kills the stale object and returns true. Vinyl drops the conditional headers on the retry for a stale object that is dying, so the retry fetches the whole object. Nothing else is checked there; how a 304 is treated for tags is unchanged.
+
+VCL without these calls delivers the 503 for a placeholder, and gives one truncated response, or one 503 for a conditional fetch without streaming, per body that cannot be read; the request after it fetches the object again. An ESI include whose body cannot be read is left out of the page, which otherwise arrives complete, with nothing to tell the client; the next page fetches the include again.
 
 At startup the loader brings every saved object back as a stub, from its `meta` and `fixed` records alone, with no read of the `body` column family. Nothing is charged to the RAM size, so restart time follows the number of objects, not the volume of bodies. The first delivery or attribute read reads the object back as above. A `body` record that cannot be read is found then, and the object becomes a placeholder, rather than being dropped at startup.
 
@@ -342,6 +352,6 @@ Five gauges show what RocksDB is doing in the background: `g_rocksdb_compactions
 
 `c_persist_bytes`, `c_reload_bytes` and `g_queue_bytes` count body bytes only, without the attribute block in front of the body.
 
-`g_stub` is the number of stubs, objects with nothing in RAM but the stub (they are also in `g_ondisk`). `c_attr_evict` counts objects dropped whole and `c_attr_reload` objects read back from a stub; `c_attr_reload_body` is the part of those that read the body in the same Get, and they are in `c_reload` as well. `c_reclaim` counts the times the writer thread dropped objects to bring RAM back within the RAM size. `c_stub_slim` counts slims of objects that were already stubs. `c_placeholder` counts objects turned into placeholders after a failed read; they are in `c_reload_fail` too. `c_overcommit` counts every reload, of attributes or body, that went over the RAM size.
+`g_stub` is the number of stubs, objects with nothing in RAM but the stub (they are also in `g_ondisk`). `c_attr_evict` counts objects dropped whole and `c_attr_reload` objects read back from a stub; `c_attr_reload_body` is the part of those that read the body in the same Get, and they are in `c_reload` as well. `c_reclaim` counts the times the writer thread dropped objects to bring RAM back within the RAM size. `c_stub_slim` counts slims of objects that were already stubs. `c_placeholder` counts objects turned into placeholders after a failed read; they are in `c_reload_fail` too. `c_body_read_fail` counts objects killed because their headers were in RAM and their body could not be read back; they are in `c_reload_fail` too. `c_overcommit` counts every reload, of attributes or body, that went over the RAM size.
 
 The caps' counters are described under "Caps" above: `g_objects`, `g_live_bytes`, `c_cap_nuke_objects`, `c_cap_nuke_disk`, `c_cap_nuke_stuck`, `c_cap_over`, `g_cap_over_objects`, `g_cap_over_bytes` and `g_nuked_pending`; with `disk=`, `g_disk_bytes`, `g_disk_reserve`, `c_disk_full`, `c_late_disk_full`, `c_too_big`, `c_late_too_big`, `c_disk_compact` and `c_disk_compact_stopped`; for objects not saved, `g_unsaved_bytes`, `g_unsaved_fetch_bytes`, `g_unsaved_peak`, `c_unsaved_kept`, `c_unsaved_expired`, `c_unsaved_resumed`, `c_unsaved_transient`, `c_unsaved_dropped`, `c_unsaved_fail`, `c_unsaved_at_end` and `c_unsaved_recut`, under "Objects hogan does not save"; and `g_gc_cutoff` and `c_restore_capped`. `g_objects` and `g_live_bytes` are kept with the caps off too.

@@ -211,6 +211,7 @@
 #include "storage/storage.h"
 #include "storage/storage_simple.h"
 
+#include "vcl.h"
 #include "vend.h"
 #include "vnum.h"
 #include "vtim.h"
@@ -3422,9 +3423,9 @@ hogan_placeholder(struct hogan_sc *sc, struct objcore *oc,
 }
 
 /* Rebuild struct object for a stub. With body, for a delivery (a reference,
- * no lock): the body is read in the same Get and may evict and force; if
- * its room cannot be had, the body stays on disk and hogan_ensure_body()
- * tries again. Without body, for an attribute read that may hold oh->mtx:
+ * no lock): the body is read in the same Get and may evict and force; only
+ * a failed malloc leaves it on disk, for hogan_ensure_body() to try again.
+ * Without body, for an attribute read that may hold oh->mtx:
  * nothing is evicted and nothing fails (HA_NOEVICT), and the object goes at
  * the head of res_list, to be dropped again first. */
 static void
@@ -3552,7 +3553,12 @@ hogan_stub_reload(struct worker *wrk, struct objcore *oc,
 	}
 }
 
-/* Make sure the body is in RAM, for a delivery. */
+/* Make sure the body is in RAM, for a delivery. On failure the object is
+ * killed: a body that could not be read once usually cannot be read again,
+ * and while the headers stay in RAM nothing else would notice, so every
+ * later client would get the same short response. Killed, it is fetched
+ * again by the next request. Every caller holds a reference and no
+ * oh->mtx, which HSH_Kill() takes. */
 static int
 hogan_ensure_body(struct worker *wrk, struct objcore *oc)
 {
@@ -3644,8 +3650,11 @@ hogan_ensure_body(struct worker *wrk, struct objcore *oc)
   fail:
 	free(nres);
 	HSTAT_ADD(sc, c_reload_fail, 1);
+	HSTAT_ADD(sc, c_body_read_fail, 1);
   out:
 	PTOK(pthread_mutex_unlock(stripe));
+	if (r != 0 && !(oc->flags & OC_F_DYING))
+		HSH_Kill(oc);
 	return (r);
 }
 

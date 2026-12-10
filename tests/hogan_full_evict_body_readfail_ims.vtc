@@ -1,0 +1,263 @@
+vtest "hogan: a stale body that cannot be read back during a conditional fetch is fetched again"
+
+# /ims has TTL 1 s and keep 1 h and is pushed out whole. Once it is stale,
+# the next request is a miss that revalidates it: Vinyl reads its ETag,
+# which reads the headers back alone (read 1), and on the backend's 304
+# copies its body (read 2), which test_read_fail=2 makes fail. That copy
+# runs after the new object has been offered for streaming, too late for
+# anything but a truncated response or a 503.
+#
+# hogan.stale() in vcl_backend_refresh reads the stale body before that,
+# and when the read fails it kills the stale object and returns true. The
+# retry is then a plain fetch, because Vinyl drops the conditional headers
+# for a stale object that is dying, and the client gets a full 200, with
+# streaming (v1) or without (v2). v3 has no call in vcl_backend_refresh:
+# the client gets the 200 headers, no body and a closed connection, but the
+# stale object is gone, so the next request fetches it plainly.
+
+server s1 {
+	rxreq
+	expect req.url == "/ims"
+	txresp -hdr {ETag: "e1"} -body "the original body of /ims"
+	rxreq
+	expect req.url == "/ims"
+	expect req.http.If-None-Match == {"e1"}
+	txresp -status 304 -hdr {ETag: "e1"} -nolen
+	rxreq
+	expect req.url == "/ims"
+	expect req.http.If-None-Match == <undef>
+	txresp -hdr {ETag: "e2"} -body "the new body of /ims"
+} -start
+
+server s2 -repeat 2 {
+	rxreq
+	txresp -bodylen 614400
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan1.db,1M,test_read_fail=2" \
+	-vcl+backend {
+	import hogan from "${vmodhogan}";
+
+	sub vcl_recv {
+		if (req.url ~ "^/push") {
+			set req.backend_hint = s2;
+		}
+	}
+	sub vcl_backend_refresh {
+		if (hogan.stale()) { return (retry); }
+	}
+	sub vcl_backend_response {
+		if (bereq.url ~ "^/push") {
+			set beresp.ttl = 1h;
+		} else {
+			set beresp.ttl = 1s;
+			set beresp.grace = 0s;
+			set beresp.keep = 1h;
+		}
+		if (bereq.http.X-No-Stream) {
+			set beresp.do_stream = false;
+		}
+		set beresp.http.X-Retries = bereq.retries;
+	}
+	sub vcl_hit {
+		if (hogan.stale()) { return (restart); }
+	}
+	sub vcl_deliver {
+		if (hogan.stale()) { return (restart); }
+		set resp.http.X-Restarts = req.restarts;
+	}
+} -start
+
+client c1 {
+	txreq -url "/ims"
+	rxresp
+	expect resp.body == "the original body of /ims"
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+client cp1 {
+	txreq -url "/push1"
+	rxresp
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 2
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+client cp2 {
+	txreq -url "/push2"
+	rxresp
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 3
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.g_stub == 2
+
+delay 1.5
+
+client c2 {
+	txreq -url "/ims"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.ETag == {"e2"}
+	expect resp.http.X-Retries == "1"
+	expect resp.http.X-Restarts == "0"
+	expect resp.body == "the new body of /ims"
+} -run
+server s1 -wait
+vinyl v1 -vsc HOGAN.*
+vinyl v1 -expect MAIN.fetch_failed == 0
+vinyl v1 -expect MAIN.backend_req == 5
+vinyl v1 -expect HOGAN.hogan.c_attr_reload == 1
+vinyl v1 -expect HOGAN.hogan.c_reload == 0
+vinyl v1 -expect HOGAN.hogan.c_reload_fail == 1
+vinyl v1 -expect HOGAN.hogan.c_body_read_fail == 1
+vinyl v1 -expect HOGAN.hogan.c_fail == 0
+vinyl v1 -stop
+
+# v2: the same without streaming.
+server s1 -start
+server s2 -start
+
+vinyl v2 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan2.db,1M,test_read_fail=2" \
+	-vcl+backend {
+	import hogan from "${vmodhogan}";
+
+	sub vcl_recv {
+		if (req.url ~ "^/push") {
+			set req.backend_hint = s2;
+		}
+	}
+	sub vcl_backend_refresh {
+		if (hogan.stale()) { return (retry); }
+	}
+	sub vcl_backend_response {
+		if (bereq.url ~ "^/push") {
+			set beresp.ttl = 1h;
+		} else {
+			set beresp.ttl = 1s;
+			set beresp.grace = 0s;
+			set beresp.keep = 1h;
+		}
+		if (bereq.http.X-No-Stream) {
+			set beresp.do_stream = false;
+		}
+		set beresp.http.X-Retries = bereq.retries;
+	}
+	sub vcl_hit {
+		if (hogan.stale()) { return (restart); }
+	}
+	sub vcl_deliver {
+		if (hogan.stale()) { return (restart); }
+		set resp.http.X-Restarts = req.restarts;
+	}
+} -start
+
+client c1 -connect ${v2_sock} -run
+vinyl v2 -expect HOGAN.hogan.c_persist == 1
+vinyl v2 -expect HOGAN.hogan.g_queue_items == 0
+client cp1 -connect ${v2_sock} -run
+vinyl v2 -expect HOGAN.hogan.c_persist == 2
+vinyl v2 -expect HOGAN.hogan.g_queue_items == 0
+client cp2 -connect ${v2_sock} -run
+vinyl v2 -expect HOGAN.hogan.c_persist == 3
+vinyl v2 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v2 -expect HOGAN.hogan.g_stub == 2
+
+delay 1.5
+
+client c2 -connect ${v2_sock} {
+	txreq -url "/ims" -hdr "X-No-Stream: 1"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Retries == "1"
+	expect resp.http.X-Restarts == "0"
+	expect resp.body == "the new body of /ims"
+} -run
+server s1 -wait
+vinyl v2 -expect MAIN.fetch_failed == 0
+vinyl v2 -expect MAIN.backend_req == 5
+vinyl v2 -expect HOGAN.hogan.c_body_read_fail == 1
+vinyl v2 -stop
+
+# v3: no call in vcl_backend_refresh.
+server s1 {
+	rxreq
+	expect req.url == "/ims"
+	txresp -hdr {ETag: "e1"} -body "the original body of /ims"
+	rxreq
+	expect req.url == "/ims"
+	expect req.http.If-None-Match == {"e1"}
+	txresp -status 304 -hdr {ETag: "e1"} -nolen
+	rxreq
+	expect req.url == "/ims"
+	expect req.http.If-None-Match == <undef>
+	txresp -hdr {ETag: "e2"} -body "the new body of /ims"
+} -start
+server s2 -start
+
+vinyl v3 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan3.db,1M,test_read_fail=2" \
+	-vcl+backend {
+	import hogan from "${vmodhogan}";
+
+	sub vcl_recv {
+		if (req.url ~ "^/push") {
+			set req.backend_hint = s2;
+		}
+	}
+	sub vcl_backend_response {
+		if (bereq.url ~ "^/push") {
+			set beresp.ttl = 1h;
+		} else {
+			set beresp.ttl = 1s;
+			set beresp.grace = 0s;
+			set beresp.keep = 1h;
+		}
+	}
+	sub vcl_hit {
+		if (hogan.stale()) { return (restart); }
+	}
+	sub vcl_deliver {
+		if (hogan.stale()) { return (restart); }
+		set resp.http.X-Restarts = req.restarts;
+	}
+} -start
+
+client c1 -connect ${v3_sock} -run
+vinyl v3 -expect HOGAN.hogan.c_persist == 1
+vinyl v3 -expect HOGAN.hogan.g_queue_items == 0
+client cp1 -connect ${v3_sock} -run
+vinyl v3 -expect HOGAN.hogan.c_persist == 2
+vinyl v3 -expect HOGAN.hogan.g_queue_items == 0
+client cp2 -connect ${v3_sock} -run
+vinyl v3 -expect HOGAN.hogan.c_persist == 3
+vinyl v3 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v3 -expect HOGAN.hogan.g_stub == 2
+
+delay 1.5
+
+client c2 -connect ${v3_sock} {
+	txreq -url "/ims"
+	rxresphdrs
+	expect resp.status == 200
+	expect resp.http.X-Vinyl !~ " "
+	expect resp.http.Content-Length == "25"
+	expect_close
+} -run
+vinyl v3 -expect MAIN.fetch_failed == 1
+vinyl v3 -expect HOGAN.hogan.c_body_read_fail == 1
+
+client c3 -connect ${v3_sock} {
+	txreq -url "/ims"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.ETag == {"e2"}
+	expect resp.body == "the new body of /ims"
+} -run
+server s1 -wait
+vinyl v3 -vsc HOGAN.*
+vinyl v3 -expect MAIN.fetch_304 == 1
+vinyl v3 -expect MAIN.backend_req == 5
+vinyl v3 -expect HOGAN.hogan.c_reload_fail == 1

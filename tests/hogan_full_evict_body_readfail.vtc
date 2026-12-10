@@ -1,0 +1,597 @@
+vtest "hogan: a body that cannot be read back is refetched, by the same client when vcl_deliver checks hogan.stale()"
+
+# An object pushed out whole is a stub. A lookup that checks a ban against
+# its headers (v1 to v3, v5), or VCL that reads obj.http in vcl_hit (v4),
+# reads the headers back without the body. hogan_touch() then finds no
+# stub, and without more the body would first be read while Vinyl sends
+# the response, after the headers. test_read_fail=n makes that read fail.
+#
+# hogan.stale() in vcl_deliver reads the body first, when the response
+# will carry one, so the failure comes before any header is sent: it kills
+# the object and returns true, and the restart fetches it again. The
+# client gets a full 200 from the backend with X-Restarts: 1.
+#
+# v1: Content-Length. v2: an ESI object, delivered chunked. v3: HEAD and a
+# 304 read no body when only the headers are in RAM (a whole stub is still
+# read whole), then a GET is refetched. v4: the obj.http route, with tags.
+# v5: VCL without hogan.stale(): the first client gets the headers, no
+# body and a closed connection, and the object is gone, so the next client
+# misses. v6: an ESI include in this state, with the documented VCL: the
+# include restarts and is fetched again. v7: the same without
+# hogan.stale(): the page leaves the include out, and the next page fetches
+# it again.
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Tag: keep" -body "the body of /a"
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Tag: keep" -body "the body of /a again"
+} -start
+
+server s2 -repeat 2 {
+	rxreq
+	txresp -bodylen 614400
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan1.db,1M,test_read_fail=2" \
+	-vcl+backend {
+	import hogan from "${vmodhogan}";
+
+	sub vcl_recv {
+		if (req.url ~ "^/push") {
+			set req.backend_hint = s2;
+		}
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+	sub vcl_hit {
+		if (hogan.stale()) { return (restart); }
+	}
+	sub vcl_deliver {
+		if (hogan.stale()) { return (restart); }
+		set resp.http.X-Restarts = req.restarts;
+	}
+} -start
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "the body of /a"
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+client cp1 {
+	txreq -url "/push1"
+	rxresp
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 2
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+client cp2 {
+	txreq -url "/push2"
+	rxresp
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 3
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.g_stub == 2
+
+# The lurker cannot evaluate req.url, so only a lookup reads /a's headers.
+vinyl v1 -cliok "ban req.url == /a && obj.http.X-Tag == drop"
+
+client c2 {
+	txreq -url "/a"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Vinyl !~ " "
+	expect resp.http.X-Restarts == "1"
+	expect resp.body == "the body of /a again"
+} -run
+vinyl v1 -expect HOGAN.hogan.c_attr_reload == 1
+vinyl v1 -expect HOGAN.hogan.c_reload == 0
+vinyl v1 -expect HOGAN.hogan.c_reload_fail == 1
+vinyl v1 -expect HOGAN.hogan.c_body_read_fail == 1
+vinyl v1 -expect HOGAN.hogan.c_placeholder == 0
+
+client c3 {
+	txreq -url "/a"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.X-Restarts == "0"
+	expect resp.body == "the body of /a again"
+} -run
+server s1 -wait
+vinyl v1 -vsc HOGAN.*
+vinyl v1 -expect MAIN.backend_req == 4
+vinyl v1 -expect HOGAN.hogan.c_fail == 0
+vinyl v1 -stop
+
+# v2: ESI processing takes the length away, so a delivery from the cache
+# is chunked.
+server s1 {
+	rxreq
+	expect req.url == "/e"
+	txresp -hdr "X-Tag: keep" -body "<esi:remove>gone</esi:remove>the body of /e"
+	rxreq
+	expect req.url == "/e"
+	txresp -hdr "X-Tag: keep" -body "<esi:remove>gone</esi:remove>the body of /e again"
+} -start
+server s2 -start
+
+vinyl v2 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan2.db,1M,test_read_fail=2" \
+	-vcl+backend {
+	import hogan from "${vmodhogan}";
+
+	sub vcl_recv {
+		if (req.url ~ "^/push") {
+			set req.backend_hint = s2;
+		}
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+		if (bereq.url == "/e") {
+			set beresp.do_esi = true;
+		}
+	}
+	sub vcl_hit {
+		if (hogan.stale()) { return (restart); }
+	}
+	sub vcl_deliver {
+		if (hogan.stale()) { return (restart); }
+		set resp.http.X-Restarts = req.restarts;
+	}
+} -start
+
+client c1 -connect ${v2_sock} {
+	txreq -url "/e"
+	rxresp
+	expect resp.body == "the body of /e"
+} -run
+vinyl v2 -expect HOGAN.hogan.c_persist == 1
+vinyl v2 -expect HOGAN.hogan.g_queue_items == 0
+client cp1 -connect ${v2_sock} -run
+vinyl v2 -expect HOGAN.hogan.c_persist == 2
+vinyl v2 -expect HOGAN.hogan.g_queue_items == 0
+client cp2 -connect ${v2_sock} -run
+vinyl v2 -expect HOGAN.hogan.c_persist == 3
+vinyl v2 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v2 -expect HOGAN.hogan.g_stub == 2
+
+vinyl v2 -cliok "ban req.url == /e && obj.http.X-Tag == drop"
+
+client c2 -connect ${v2_sock} {
+	txreq -url "/e"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Vinyl !~ " "
+	expect resp.http.X-Restarts == "1"
+	expect resp.body == "the body of /e again"
+} -run
+vinyl v2 -expect HOGAN.hogan.c_attr_reload == 1
+vinyl v2 -expect HOGAN.hogan.c_reload == 0
+vinyl v2 -expect HOGAN.hogan.c_body_read_fail == 1
+
+client c3 -connect ${v2_sock} {
+	txreq -url "/e"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.Transfer-Encoding == "chunked"
+	expect resp.body == "the body of /e again"
+} -run
+server s1 -wait
+vinyl v2 -expect MAIN.backend_req == 4
+vinyl v2 -stop
+
+# v3: /h has its headers read back alone (by the ban check); /s and /t stay
+# whole stubs. Reads are counted after each request. The failing read is
+# the fourth, so it lands on the GET of /h only if the HEAD and the 304 of
+# /h, including hogan.stale() in vcl_deliver, read nothing.
+server s1 {
+	rxreq
+	expect req.url == "/h"
+	txresp -hdr "X-Tag: keep" -hdr {ETag: "h1"} -body "the body of /h"
+	rxreq
+	expect req.url == "/s"
+	txresp -hdr "X-Tag: keep" -hdr {ETag: "s1"} -body "the body of /s"
+	rxreq
+	expect req.url == "/t"
+	txresp -hdr "X-Tag: keep" -hdr {ETag: "t1"} -body "the body of /t"
+	rxreq
+	expect req.url == "/h"
+	txresp -hdr "X-Tag: keep" -hdr {ETag: "h2"} -body "the body of /h again"
+} -start
+server s2 -start
+
+vinyl v3 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan3.db,1M,test_read_fail=4" \
+	-vcl+backend {
+	import hogan from "${vmodhogan}";
+
+	sub vcl_recv {
+		if (req.url ~ "^/push") {
+			set req.backend_hint = s2;
+		}
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+	sub vcl_hit {
+		if (hogan.stale()) { return (restart); }
+	}
+	sub vcl_deliver {
+		if (hogan.stale()) { return (restart); }
+		set resp.http.X-Restarts = req.restarts;
+	}
+} -start
+
+client c1 -connect ${v3_sock} {
+	txreq -url "/h"
+	rxresp
+	txreq -url "/s"
+	rxresp
+	txreq -url "/t"
+	rxresp
+} -run
+vinyl v3 -expect HOGAN.hogan.c_persist == 3
+vinyl v3 -expect HOGAN.hogan.g_queue_items == 0
+client cp1 -connect ${v3_sock} -run
+vinyl v3 -expect HOGAN.hogan.c_persist == 4
+vinyl v3 -expect HOGAN.hogan.g_queue_items == 0
+client cp2 -connect ${v3_sock} -run
+vinyl v3 -expect HOGAN.hogan.c_persist == 5
+vinyl v3 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v3 -expect HOGAN.hogan.g_stub == 4
+
+vinyl v3 -cliok "ban req.url == /h && obj.http.X-Tag == drop"
+
+client c2 -connect ${v3_sock} {
+	txreq -req HEAD -url "/h"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.Content-Length == "14"
+} -run
+vinyl v3 -expect HOGAN.hogan.c_attr_reload == 1
+vinyl v3 -expect HOGAN.hogan.c_reload == 0
+vinyl v3 -expect HOGAN.hogan.c_reload_fail == 0
+
+client c3 -connect ${v3_sock} {
+	txreq -url "/h" -hdr {If-None-Match: "h1"}
+	rxresp
+	expect resp.status == 304
+	expect resp.http.X-Vinyl ~ " "
+} -run
+vinyl v3 -expect HOGAN.hogan.c_attr_reload == 1
+vinyl v3 -expect HOGAN.hogan.c_reload == 0
+vinyl v3 -expect HOGAN.hogan.c_reload_fail == 0
+
+# A whole stub is read back with its body in hogan_touch(), for any method.
+client c4 -connect ${v3_sock} {
+	txreq -req HEAD -url "/s"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Vinyl ~ " "
+} -run
+vinyl v3 -expect HOGAN.hogan.c_attr_reload == 2
+vinyl v3 -expect HOGAN.hogan.c_attr_reload_body == 1
+vinyl v3 -expect HOGAN.hogan.c_reload == 1
+
+client c5 -connect ${v3_sock} {
+	txreq -url "/t" -hdr {If-None-Match: "t1"}
+	rxresp
+	expect resp.status == 304
+	expect resp.http.X-Vinyl ~ " "
+} -run
+vinyl v3 -expect HOGAN.hogan.c_attr_reload == 3
+vinyl v3 -expect HOGAN.hogan.c_attr_reload_body == 2
+vinyl v3 -expect HOGAN.hogan.c_reload == 2
+vinyl v3 -expect HOGAN.hogan.c_reload_fail == 0
+
+client c6 -connect ${v3_sock} {
+	txreq -url "/h"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Vinyl !~ " "
+	expect resp.http.X-Restarts == "1"
+	expect resp.body == "the body of /h again"
+} -run
+server s1 -wait
+vinyl v3 -vsc HOGAN.*
+vinyl v3 -expect HOGAN.hogan.c_reload == 2
+vinyl v3 -expect HOGAN.hogan.c_reload_fail == 1
+vinyl v3 -expect HOGAN.hogan.c_body_read_fail == 1
+vinyl v3 -expect MAIN.backend_req == 6
+vinyl v3 -stop
+
+# v4: VCL that reads obj.http in vcl_hit reads the headers back alone too,
+# with no ban. The store has tags.
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: a" -hdr "X-Tag: keep" -body "the body of /a"
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: a" -hdr "X-Tag: keep" -body "the body of /a again"
+} -start
+server s2 -start
+
+vinyl v4 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan4.db,1M,tags=X-Cache-Tags,test_read_fail=2" \
+	-vcl+backend {
+	import hogan from "${vmodhogan}";
+
+	sub vcl_recv {
+		if (req.url ~ "^/push") {
+			set req.backend_hint = s2;
+		}
+	}
+	sub vcl_backend_fetch {
+		hogan.begin_fetch("hogan");
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+	sub vcl_hit {
+		if (hogan.stale()) { return (restart); }
+		set req.http.X-Obj-Tag = obj.http.X-Tag;
+	}
+	sub vcl_deliver {
+		if (hogan.stale()) { return (restart); }
+		set resp.http.X-Restarts = req.restarts;
+		set resp.http.X-Obj-Tag = req.http.X-Obj-Tag;
+	}
+} -start
+
+client c1 -connect ${v4_sock} {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "the body of /a"
+} -run
+vinyl v4 -expect HOGAN.hogan.c_persist == 1
+vinyl v4 -expect HOGAN.hogan.g_queue_items == 0
+client cp1 -connect ${v4_sock} -run
+vinyl v4 -expect HOGAN.hogan.c_persist == 2
+vinyl v4 -expect HOGAN.hogan.g_queue_items == 0
+client cp2 -connect ${v4_sock} -run
+vinyl v4 -expect HOGAN.hogan.c_persist == 3
+vinyl v4 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v4 -expect HOGAN.hogan.g_stub == 2
+
+client c2 -connect ${v4_sock} {
+	txreq -url "/a"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Vinyl !~ " "
+	expect resp.http.X-Restarts == "1"
+	expect resp.body == "the body of /a again"
+} -run
+vinyl v4 -expect HOGAN.hogan.c_attr_reload == 1
+vinyl v4 -expect HOGAN.hogan.c_reload == 0
+vinyl v4 -expect HOGAN.hogan.c_body_read_fail == 1
+
+client c3 -connect ${v4_sock} {
+	txreq -url "/a"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.X-Restarts == "0"
+	expect resp.http.X-Obj-Tag == "keep"
+	expect resp.body == "the body of /a again"
+} -run
+server s1 -wait
+vinyl v4 -vsc HOGAN.*
+vinyl v4 -expect MAIN.backend_req == 4
+vinyl v4 -expect HOGAN.hogan.c_fail == 0
+vinyl v4 -stop
+
+# v5: no hogan.stale() in the VCL.
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Tag: keep" -body "the body of /a"
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Tag: keep" -body "the body of /a again"
+} -start
+server s2 -start
+
+vinyl v5 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan5.db,1M,test_read_fail=2" \
+	-vcl+backend {
+	sub vcl_recv {
+		if (req.url ~ "^/push") {
+			set req.backend_hint = s2;
+		}
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+} -start
+
+client c1 -connect ${v5_sock} -run
+vinyl v5 -expect HOGAN.hogan.c_persist == 1
+vinyl v5 -expect HOGAN.hogan.g_queue_items == 0
+client cp1 -connect ${v5_sock} -run
+vinyl v5 -expect HOGAN.hogan.c_persist == 2
+vinyl v5 -expect HOGAN.hogan.g_queue_items == 0
+client cp2 -connect ${v5_sock} -run
+vinyl v5 -expect HOGAN.hogan.c_persist == 3
+vinyl v5 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v5 -expect HOGAN.hogan.g_stub == 2
+
+vinyl v5 -cliok "ban req.url == /a && obj.http.X-Tag == drop"
+
+client c2 -connect ${v5_sock} {
+	txreq -url "/a"
+	rxresphdrs
+	expect resp.status == 200
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.Content-Length == "14"
+	expect_close
+} -run
+vinyl v5 -expect HOGAN.hogan.c_reload_fail == 1
+vinyl v5 -expect HOGAN.hogan.c_body_read_fail == 1
+
+client c3 -connect ${v5_sock} {
+	txreq -url "/a"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Vinyl !~ " "
+	expect resp.body == "the body of /a again"
+} -run
+server s1 -wait
+vinyl v5 -expect MAIN.backend_req == 4
+vinyl v5 -stop
+
+# v6: /p is passed and includes /i, whose headers the ban check reads back
+# alone. The include's vcl_deliver runs at ESI level 1.
+server s1 {
+	rxreq
+	expect req.url == "/i"
+	txresp -hdr "X-Tag: keep" -body "the body of /i"
+	rxreq
+	expect req.url == "/p"
+	txresp -body {<p><esi:include src="/i"/></p>}
+	rxreq
+	expect req.url == "/i"
+	txresp -hdr "X-Tag: keep" -body "the body of /i again"
+} -start
+server s2 -start
+
+vinyl v6 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan6.db,1M,test_read_fail=2" \
+	-vcl+backend {
+	import hogan from "${vmodhogan}";
+
+	sub vcl_recv {
+		if (req.url ~ "^/push") {
+			set req.backend_hint = s2;
+		}
+		if (req.url == "/p") {
+			return (pass);
+		}
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+		if (bereq.url == "/p") {
+			set beresp.do_esi = true;
+		}
+	}
+	sub vcl_hit {
+		if (hogan.stale()) { return (restart); }
+	}
+	sub vcl_deliver {
+		if (hogan.stale()) { return (restart); }
+	}
+} -start
+
+client c1 -connect ${v6_sock} {
+	txreq -url "/i"
+	rxresp
+	expect resp.body == "the body of /i"
+} -run
+vinyl v6 -expect HOGAN.hogan.c_persist == 1
+vinyl v6 -expect HOGAN.hogan.g_queue_items == 0
+client cp1 -connect ${v6_sock} -run
+vinyl v6 -expect HOGAN.hogan.c_persist == 2
+vinyl v6 -expect HOGAN.hogan.g_queue_items == 0
+client cp2 -connect ${v6_sock} -run
+vinyl v6 -expect HOGAN.hogan.c_persist == 3
+vinyl v6 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v6 -expect HOGAN.hogan.g_stub == 2
+
+vinyl v6 -cliok "ban req.url == /i && obj.http.X-Tag == drop"
+
+client c2 -connect ${v6_sock} {
+	txreq -url "/p"
+	rxresp
+	expect resp.status == 200
+	expect resp.body == "<p>the body of /i again</p>"
+} -run
+server s1 -wait
+vinyl v6 -vsc HOGAN.*
+vinyl v6 -expect HOGAN.hogan.c_attr_reload == 1
+vinyl v6 -expect HOGAN.hogan.c_body_read_fail == 1
+vinyl v6 -expect MAIN.backend_req == 5
+vinyl v6 -stop
+
+# v7: v6 without hogan.stale(). The include's body read fails while the
+# page is being sent, so the include is left out of a page that is
+# otherwise complete; it is killed, so the next page fetches it again.
+server s1 {
+	rxreq
+	expect req.url == "/i"
+	txresp -hdr "X-Tag: keep" -body "the body of /i"
+	rxreq
+	expect req.url == "/p"
+	txresp -body {<p><esi:include src="/i"/></p>}
+	rxreq
+	expect req.url == "/p"
+	txresp -body {<p><esi:include src="/i"/></p>}
+	rxreq
+	expect req.url == "/i"
+	txresp -hdr "X-Tag: keep" -body "the body of /i again"
+} -start
+server s2 -start
+
+vinyl v7 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan7.db,1M,test_read_fail=2" \
+	-vcl+backend {
+	sub vcl_recv {
+		if (req.url ~ "^/push") {
+			set req.backend_hint = s2;
+		}
+		if (req.url == "/p") {
+			return (pass);
+		}
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+		if (bereq.url == "/p") {
+			set beresp.do_esi = true;
+		}
+	}
+} -start
+
+client c1 -connect ${v7_sock} {
+	txreq -url "/i"
+	rxresp
+	expect resp.body == "the body of /i"
+} -run
+vinyl v7 -expect HOGAN.hogan.c_persist == 1
+vinyl v7 -expect HOGAN.hogan.g_queue_items == 0
+client cp1 -connect ${v7_sock} -run
+vinyl v7 -expect HOGAN.hogan.c_persist == 2
+vinyl v7 -expect HOGAN.hogan.g_queue_items == 0
+client cp2 -connect ${v7_sock} -run
+vinyl v7 -expect HOGAN.hogan.c_persist == 3
+vinyl v7 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v7 -expect HOGAN.hogan.g_stub == 2
+
+vinyl v7 -cliok "ban req.url == /i && obj.http.X-Tag == drop"
+
+client c2 -connect ${v7_sock} {
+	txreq -url "/p"
+	rxresp
+	expect resp.status == 200
+	expect resp.body == "<p></p>"
+	txreq -url "/p"
+	rxresp
+	expect resp.status == 200
+	expect resp.body == "<p>the body of /i again</p>"
+} -run
+server s1 -wait
+vinyl v7 -expect HOGAN.hogan.c_body_read_fail == 1
+vinyl v7 -expect MAIN.backend_req == 6

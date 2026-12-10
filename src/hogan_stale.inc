@@ -68,6 +68,78 @@ hogan_stale_memo_put(const struct vrt_ctx *ctx, const struct objcore *oc,
 	memo->result = result;
 }
 
+/* Whether the response being prepared in vcl_deliver will send a body:
+ * cnt_deliver() and cnt_transmit() decide that after vcl_deliver, from the
+ * same request and response, so their tests are repeated here. Reading a
+ * body that HEAD or a 304 would not send costs a disk read and RAM for
+ * nothing. */
+static int
+hogan_stale_sends_body(const struct req *req, struct objcore *oc)
+{
+	uint16_t status;
+
+	if (http_method_eq(req->http0->wkm, WKM_HEAD))
+		return (0);
+	status = http_GetStatus(req->resp);
+	if (status < 200 || status == 204 || status == 304)
+		return (0);
+	if (ObjGetLen(req->wrk, oc) == 0)
+		return (0);
+	if (IS_TOPREQ(req) && RFC2616_Do_Cond(req))
+		return (0);
+	return (1);
+}
+
+/* An object whose headers alone were read back has its body on disk, and
+ * a delivery would first read it while sending the response, too late to
+ * do anything but cut it short. */
+static int
+hogan_stale_body_on_disk(const struct hogan_obj *ho)
+{
+
+	return ((hogan_flags(ho) & (HO_F_EVICTED | HO_F_STUB | HO_F_BROKEN)) ==
+	    HO_F_EVICTED);
+}
+
+/* Read such a body while VCL can still restart or retry;
+ * hogan_ensure_body() kills the object on failure, so that the restart or
+ * retry fetches it again. */
+static int
+hogan_stale_body(struct worker *wrk, struct objcore *oc)
+{
+
+	if (!hogan_stale_body_on_disk(hogan_ho(oc)))
+		return (0);
+	return (hogan_ensure_body(wrk, oc) != 0);
+}
+
+static int
+hogan_stale_is_hogan(const struct objcore *oc)
+{
+
+	return (oc->stobj->stevedore != NULL && oc->stobj->priv2 != 0 &&
+	    oc->stobj->stevedore->methods == &hogan_methods);
+}
+
+/* In vcl_backend_refresh the backend has answered 304, and Vinyl is about
+ * to copy the stale object's body into the new one, after it may already
+ * be streaming. Only the body is checked: what a 304 means for tags is
+ * decided when the copy is published. A true answer lets VCL retry, and
+ * Vinyl drops the conditional headers for a stale object that is dying, so
+ * the retry fetches the whole object. */
+static int
+hogan_stale_refresh(const struct vrt_ctx *ctx)
+{
+	struct objcore *oc;
+
+	if (ctx->bo == NULL || (oc = ctx->bo->stale_oc) == NULL)
+		return (0);
+	CHECK_OBJ_NOTNULL(oc, OBJCORE_MAGIC);
+	if (!hogan_stale_is_hogan(oc))
+		return (0);
+	return (hogan_stale_body(ctx->bo->wrk, oc));
+}
+
 int
 hogan_tag_stale(const struct vrt_ctx *ctx)
 {
@@ -86,7 +158,11 @@ hogan_tag_stale(const struct vrt_ctx *ctx)
 	int stale, result, uncertain, startup;
 	char key[8];
 
-	if (ctx == NULL || ctx->req == NULL || (oc = ctx->req->objcore) == NULL)
+	if (ctx == NULL)
+		return (0);
+	if (ctx->method == VCL_MET_BACKEND_REFRESH)
+		return (hogan_stale_refresh(ctx));
+	if (ctx->req == NULL || (oc = ctx->req->objcore) == NULL)
 		return (0);
 	CHECK_OBJ_NOTNULL(oc, OBJCORE_MAGIC);
 	/* Only this explicit copied-304 rejection overrides the generic
@@ -94,22 +170,25 @@ hogan_tag_stale(const struct vrt_ctx *ctx)
 	if ((oc->flags & OC_F_DYING) && ObjHasAttr(ctx->req->wrk, oc, OA_FLAGS) &&
 	    ObjCheckFlag(ctx->req->wrk, oc, OF_PUBLISH_REJECTED))
 		return (1);
-	if (oc->stobj->stevedore == NULL || oc->stobj->priv2 == 0 ||
-	    oc->stobj->stevedore->methods != &hogan_methods)
+	if (!hogan_stale_is_hogan(oc))
 		return (0);
 	sc = hogan_sc_of(oc);
 	ho = hogan_ho(oc);
 	/* A placeholder for a failed read would be delivered as a 503. It is
 	 * expired, but a restarted lookup measures age from the request's
-	 * start and would pick it again, so it has to be killed. This comes
-	 * before the tag checks so that neither a store without tags nor a
-	 * verdict remembered from vcl_hit, when the object had not been read
-	 * yet, lets the 503 through. */
+	 * start and would pick it again, so it has to be killed. This and the
+	 * body read come before the tag checks so that neither a store without
+	 * tags nor a verdict remembered from vcl_hit, when the object had not
+	 * been read yet, lets a failed read through. */
 	if (hogan_flags(ho) & HO_F_BROKEN) {
 		if (!(oc->flags & OC_F_DYING))
 			HSH_Kill(oc);
 		return (1);
 	}
+	if (ctx->method == VCL_MET_DELIVER && hogan_stale_body_on_disk(ho) &&
+	    hogan_stale_sends_body(ctx->req, oc) &&
+	    hogan_stale_body(ctx->req->wrk, oc))
+		return (1);
 	if (sc->tags_header == NULL || sc->tag_gen == NULL)
 		return (0);
 	HSTAT_ADD(sc, c_tag_stale, 1);

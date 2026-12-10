@@ -379,8 +379,21 @@
 	:level:	info
 	:oneliner:	Reads that failed or found no usable record
 
-	Body reloads that failed, and stubs that became placeholders
-	(c_placeholder).
+	Bodies that could not be read back (c_body_read_fail), and stubs
+	that became placeholders (c_placeholder).
+
+.. vinyl_vsc:: c_body_read_fail
+	:type:	counter
+	:level:	info
+	:oneliner:	Bodies that could not be read back, objects killed
+
+	The headers of the object were in RAM and its body could not be
+	read back into RAM (a failed read, or malloc failing), so the
+	object was killed and the next request misses. With hogan.stale()
+	in vcl_deliver or vcl_backend_refresh the read happens there, and
+	the restart or retry fetches it again; otherwise it happens while
+	the response is sent, which then ends short. Also counted in
+	c_reload_fail.
 
 .. vinyl_vsc:: c_restored
 	:type:	counter
