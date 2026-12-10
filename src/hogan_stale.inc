@@ -99,6 +99,17 @@ hogan_tag_stale(const struct vrt_ctx *ctx)
 		return (0);
 	sc = hogan_sc_of(oc);
 	ho = hogan_ho(oc);
+	/* A placeholder for a failed read would be delivered as a 503. It is
+	 * expired, but a restarted lookup measures age from the request's
+	 * start and would pick it again, so it has to be killed. This comes
+	 * before the tag checks so that neither a store without tags nor a
+	 * verdict remembered from vcl_hit, when the object had not been read
+	 * yet, lets the 503 through. */
+	if (hogan_flags(ho) & HO_F_BROKEN) {
+		if (!(oc->flags & OC_F_DYING))
+			HSH_Kill(oc);
+		return (1);
+	}
 	if (sc->tags_header == NULL || sc->tag_gen == NULL)
 		return (0);
 	HSTAT_ADD(sc, c_tag_stale, 1);

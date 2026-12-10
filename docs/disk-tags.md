@@ -34,7 +34,7 @@ sub vcl_recv {
 }
 ```
 
-Restrict purge requests to trusted callers in your deployment VCL. The store argument is its `-s` identifier. There is no cross-store operation or soft-purge API. `hogan.stale()` is required at the start of both `vcl_hit` and `vcl_deliver`; restart when it returns true. It identifies the store from the selected object, so it takes no store argument.
+Restrict purge requests to trusted callers in your deployment VCL. The store argument is its `-s` identifier. There is no cross-store operation or soft-purge API. `hogan.stale()` is required at the start of both `vcl_hit` and `vcl_deliver`; restart when it returns true. It identifies the store from the selected object, so it takes no store argument. The call in `vcl_deliver` also catches an object whose read from disk failed, which would otherwise be delivered as a 503: the restart fetches it from the backend again.
 
 Enabling tagging on an existing database, or changing the configured tag header, clears its cached objects before restoration. Hogan persists the configuration with that reset and preserves its ID high-water mark. This avoids serving old header-tagged objects whose tags were never recorded under the new configuration. Disabling tags records the disabled state; enabling them again also resets the cache.
 

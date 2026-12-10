@@ -46,9 +46,13 @@ than request processing.
 
 $Function BOOL stale()
 
-Return true when the current object is stale under the published history or
-its copied 304 publication was rejected. Call at the start of both vcl_hit and vcl_deliver, and restart when it
-returns true. Objects outside Hogan and Hogan objects without a stub return
+Return true when the current object is stale under the published history,
+its copied 304 publication was rejected, or it is the placeholder left by a
+failed read. Call at the start of both vcl_hit and vcl_deliver, and restart when it
+returns true. The placeholder case applies to stores without tags as well.
+A delivery reads the object after vcl_hit, so the call in vcl_deliver is the
+one that catches it; the call in vcl_hit catches a read that failed during
+lookup. Objects outside Hogan and Hogan objects without a stub return
 false, except for a copied 304 explicitly rejected by its Hogan source.
 
 $Function STRING object_id()

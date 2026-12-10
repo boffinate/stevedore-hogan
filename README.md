@@ -91,7 +91,17 @@ The stub answers everything Vinyl asks without a request: the VXID, Vary, body l
 
 An `obj.http` ban therefore makes the lurker read every evicted object once, and a ban the lurker cannot evaluate (one using `req.*`) makes each lookup read the matching object's headers under the objhead lock, which blocks other lookups of the same URL for one disk read.
 
-If a read fails, hogan cannot leave the object a stub, because Vinyl has no failure path for attribute reads. It turns the object into a placeholder instead: a 503 with no headers and a length of 0, which it expires at once (`c_placeholder`). The request whose read failed, if it was a hit, gets a 503 with `Content-Length: 0`, never another object's headers or body, and the next request is a miss.
+If a read fails, hogan cannot leave the object a stub, because Vinyl has no failure path for attribute reads. It turns the object into a placeholder instead: a 503 with no headers and a length of 0, which it expires at once (`c_placeholder`). The request whose read failed, if it was a hit, would get that 503 with `Content-Length: 0`, never another object's headers or body, and the next request is a miss.
+
+To give that request a fresh response instead, call `hogan.stale()` in `vcl_deliver` and restart when it returns true, with or without `tags=` (the import line is in [disk tags](docs/disk-tags.md)):
+
+```vcl
+sub vcl_deliver {
+    if (hogan.stale()) { return (restart); }
+}
+```
+
+`hogan.stale()` returns true for a placeholder and removes it, so the restarted request misses and fetches from the backend. The call in `vcl_deliver` is the one that matters: a delivery reads the object after `vcl_hit` has run. A call in `vcl_hit` only catches a read that failed during the lookup. VCL without the call in `vcl_deliver` delivers the 503. A body read that fails after the response headers have been sent, which can happen when an object's headers are in RAM and only its body is read back, is not covered.
 
 At startup the loader brings every saved object back as a stub, from its `meta` and `fixed` records alone, with no read of the `body` column family. Nothing is charged to the RAM size, so restart time follows the number of objects, not the volume of bodies. The first delivery or attribute read reads the object back as above. A `body` record that cannot be read is found then, and the object becomes a placeholder, rather than being dropped at startup.
 

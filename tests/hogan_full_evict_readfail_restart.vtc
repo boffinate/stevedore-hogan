@@ -1,0 +1,153 @@
+vtest "hogan: a failed read of a stub is refetched when vcl_deliver checks hogan.stale()"
+
+# test_read_fail=1 makes the first RocksDB read of each cache fail: the
+# reload of /a for its delivery, in hogan_touch(). hogan turns the stub
+# into a placeholder, a 503 with no headers (hogan_full_evict_readfail.vtc
+# shows the client getting it). That reload comes after vcl_hit, so the
+# check in vcl_deliver is the one that sees the placeholder. It must
+# report it stale, so that the restart misses and the client gets a fresh
+# 200 from the backend. v1 has no tags, v2 has: the answer must not depend
+# on the tag checks.
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: a" -body "aaaa"
+	rxreq
+	expect req.url == "/b"
+	txresp -hdr "X-Cache-Tags: b" -body "bbbb"
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: a" -body "aaaa again"
+} -start
+
+server s2 -repeat 2 {
+	rxreq
+	txresp -bodylen 614400
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan1.db,1M,test_read_fail=1" \
+	-vcl+backend {
+	import hogan from "${vmodhogan}";
+
+	sub vcl_recv {
+		if (req.url ~ "^/push") {
+			set req.backend_hint = s2;
+		}
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+	sub vcl_hit {
+		if (hogan.stale()) { return (restart); }
+	}
+	sub vcl_deliver {
+		if (hogan.stale()) { return (restart); }
+		set resp.http.X-Restarts = req.restarts;
+	}
+} -start
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "aaaa"
+	txreq -url "/b"
+	rxresp
+	expect resp.body == "bbbb"
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 2
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+client cp1 {
+	txreq -url "/push1"
+	rxresp
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 3
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+client cp2 {
+	txreq -url "/push2"
+	rxresp
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 4
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.g_stub == 3
+
+client c2 {
+	txreq -url "/a"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Restarts == "1"
+	expect resp.http.X-Vinyl !~ " "
+	expect resp.body == "aaaa again"
+
+	txreq -url "/a"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Restarts == "0"
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.body == "aaaa again"
+
+	txreq -url "/b"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Restarts == "0"
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.body == "bbbb"
+} -run
+
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_reload_fail == 1
+vinyl v1 -expect HOGAN.hogan.c_placeholder == 1
+vinyl v1 -expect MAIN.backend_req == 5
+vinyl v1 -expect HOGAN.hogan.c_fail == 0
+vinyl v1 -stop
+
+server s1 -start
+server s2 -start
+
+vinyl v2 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan2.db,1M,tags=X-Cache-Tags,test_read_fail=1" \
+	-vcl+backend {
+	import hogan from "${vmodhogan}";
+
+	sub vcl_recv {
+		if (req.url ~ "^/push") {
+			set req.backend_hint = s2;
+		}
+	}
+	sub vcl_backend_fetch {
+		hogan.begin_fetch("hogan");
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+	sub vcl_hit {
+		if (hogan.stale()) { return (restart); }
+	}
+	sub vcl_deliver {
+		if (hogan.stale()) { return (restart); }
+		set resp.http.X-Restarts = req.restarts;
+	}
+} -start
+
+client c1 -connect ${v2_sock} -run
+vinyl v2 -expect HOGAN.hogan.c_persist == 2
+vinyl v2 -expect HOGAN.hogan.g_queue_items == 0
+client cp1 -connect ${v2_sock} -run
+vinyl v2 -expect HOGAN.hogan.c_persist == 3
+vinyl v2 -expect HOGAN.hogan.g_queue_items == 0
+client cp2 -connect ${v2_sock} -run
+vinyl v2 -expect HOGAN.hogan.c_persist == 4
+vinyl v2 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v2 -expect HOGAN.hogan.g_stub == 3
+
+client c2 -connect ${v2_sock} -run
+
+server s1 -wait
+vinyl v2 -expect HOGAN.hogan.c_reload_fail == 1
+vinyl v2 -expect HOGAN.hogan.c_placeholder == 1
+vinyl v2 -expect MAIN.backend_req == 5
+vinyl v2 -expect HOGAN.hogan.c_fail == 0
