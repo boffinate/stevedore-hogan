@@ -314,6 +314,14 @@ The writer writes the same batch again, with a pause that doubles from 1 ms to a
 
 RocksDB latches some errors: after a failed WAL creation, for one, every write returns the same error until the database is reopened. Hogan does not reopen it while running, so such an outage lasts until the child restarts. At stop the writer gives each batch one more try, then gives it up, and logs how many records were lost. Saves acknowledged before the outage are on disk and come back after the restart; deletes queued during it do not reach disk, so objects purged or nuked during the outage come back too.
 
+A failed flush or compaction can latch writes the same way, with no write of hogan's own failing first: a compaction that finds a damaged file, or a flush that cannot create its output file. `c_rocksdb_bg_errors` counts these failed jobs, from RocksDB's `rocksdb.background-errors` property, read about once a second. Each time it rises, hogan logs one line, to the child's stderr (which the manager passes to syslog) and as an `Error` record with no VXID in the VSL:
+
+```
+hogan: RocksDB background flushes or compactions failed: 1 since start, 1 new; writes may be refused until the child restarts; RocksDB's LOG in /var/lib/hogan has the error
+```
+
+The figure only goes up, and it goes back to 0 only when the child restarts and the database is reopened. A rise does not by itself mean writes are refused: after some errors RocksDB goes on taking writes and runs the job again, and every failed try counts. Whether writes are refused shows in `c_write_fail` and `g_write_failing` once saves come in, and RocksDB's `LOG` in the database directory names the error. A batch write that fails in the writer is not counted, even when RocksDB latches its error, as with a failed WAL write: that shows in `c_write_fail`.
+
 An outage is not a working RAM-only mode. New objects stay in RAM for `shortlived` seconds only while the finished objects not saved stay within the keep budget, an eighth of the RAM size; the rest expire when their fetch ends. The failing batch and the saves queued behind it stay until they are written. If those fill RAM, Vinyl's LRU nukes the oldest objects, which are stubs and free nothing (`c_stub_slim`). Before objects not saved had their TTL cut, one outage in a test with 4M of RAM nuked every stub and left 127 objects of 3,081, and some misses got a 503.
 
 ### Open files
@@ -330,7 +338,7 @@ The `HOGAN.<name>.*` counters are described in `src/VSC_hogan.vsc`. The write-be
 
 A fetch whose own evictions freed at least its size takes that room even if other allocations used it first, going over the RAM size by up to its own size (`c_fetch_over`). Without that, at a small RAM size, where every fetch has to evict, concurrent fetches take each other's room until one runs out of retries, and Vinyl then nukes a whole object that only needed to leave RAM. Later allocations drop the overshoot again.
 
-Five gauges show what RocksDB is doing in the background: `g_rocksdb_compactions` and `g_rocksdb_flushes` (jobs running), `g_rocksdb_pending_bytes` (RocksDB's estimate of the bytes compaction still has to rewrite, summed over the column families), and `g_rocksdb_write_delayed` and `g_rocksdb_write_stopped` (1 while RocksDB slows writes down or takes none). A thread of their own reads them from RocksDB's properties about once a second, so request threads never wait for them, and a job shorter than a second may not show; RocksDB's `LOG` has the exact times of every flush and compaction.
+Five gauges show what RocksDB is doing in the background: `g_rocksdb_compactions` and `g_rocksdb_flushes` (jobs running), `g_rocksdb_pending_bytes` (RocksDB's estimate of the bytes compaction still has to rewrite, summed over the column families), and `g_rocksdb_write_delayed` and `g_rocksdb_write_stopped` (1 while RocksDB slows writes down or takes none). A thread of their own reads them from RocksDB's properties about once a second, so request threads never wait for them, and a job shorter than a second may not show; RocksDB's `LOG` has the exact times of every flush and compaction. The same thread reads `c_rocksdb_bg_errors`, the flushes and compactions that failed (see "When a batch write fails").
 
 `c_persist_bytes`, `c_reload_bytes` and `g_queue_bytes` count body bytes only, without the attribute block in front of the body.
 

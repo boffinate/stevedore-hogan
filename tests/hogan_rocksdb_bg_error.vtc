@@ -1,0 +1,85 @@
+vtest "hogan: a failed RocksDB flush shows in c_rocksdb_bg_errors and the VSL"
+
+# The next table and blob file numbers are taken by directories, so the
+# flush that the large bodies set off cannot create its output file. The
+# container runs as root, which a chmod would not stop. WAL names stay
+# free: a failed WAL creation fails the write itself, not a background job.
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -bodylen 1000
+	loop 8 {
+		rxreq
+		txresp -bodylen 100000
+	}
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,memtable=256K" \
+	-vcl+backend {
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+} -start
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.bodylen == 1000
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+delay 1.5
+vinyl v1 -expect HOGAN.hogan.c_rocksdb_bg_errors == 0
+shell {! vinyllog -n ${v1_name} -d -g raw -i Error | grep -q "RocksDB background"}
+
+shell {
+	cd ${tmpdir}/hogan.db
+	n=$(ls | sed -n 's/^\([0-9]*\)\.\(log\|sst\|blob\)$/\1/p;
+	    s/^\(MANIFEST\|OPTIONS\)-\([0-9]*\)$/\2/p' |
+	    sed 's/^0*//' | sort -n | tail -1)
+	test -n "$n"
+	for i in $(seq $((n + 1)) $((n + 200))); do
+		mkdir $(printf '%06d.sst' $i) $(printf '%06d.blob' $i)
+	done
+}
+
+client c1 {
+	txreq -url "/b1"
+	rxresp
+	txreq -url "/b2"
+	rxresp
+	txreq -url "/b3"
+	rxresp
+	txreq -url "/b4"
+	rxresp
+	txreq -url "/b5"
+	rxresp
+	txreq -url "/b6"
+	rxresp
+	txreq -url "/b7"
+	rxresp
+	txreq -url "/b8"
+	rxresp
+	expect resp.bodylen == 100000
+} -run
+
+shell {
+	for i in $(seq 200); do
+		e=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.c_rocksdb_bg_errors |
+		    awk '{print $2}')
+		test "$e" -gt 0 && exit 0
+		sleep 0.1
+	done
+	echo "c_rocksdb_bg_errors $e"
+	exit 1
+}
+vinyl v1 -expect HOGAN.hogan.c_rocksdb_bg_errors > 0
+shell {grep -q "Accumulated background error counts" ${tmpdir}/hogan.db/LOG}
+shell -match "RocksDB background flushes or compactions failed: [1-9][0-9]* since start" {
+	vinyllog -n ${v1_name} -d -g raw -i Error
+}
+
+vinyl v1 -stop

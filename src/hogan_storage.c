@@ -6677,13 +6677,18 @@ hogan_compact_maybe(struct hogan_sc *sc, int stopped)
 	PTOK(pthread_cond_signal(&sc->c_cond));
 }
 
+#define HOGAN_BG_ERR_FMT						\
+	"hogan: RocksDB background flushes or compactions failed: "	\
+	"%ju since start, %ju new; writes may be refused until the "	\
+	"child restarts; RocksDB's LOG in %s has the error"
+
 static void *
 hogan_gauges(void *priv)
 {
 	struct hogan_sc *sc;
 	struct timespec dl;
 	rocksdb_column_family_handle_t *cfs[5];
-	uint64_t pending, v;
+	uint64_t bg_new, pending, v;
 	int r, stopped = 0;
 
 	CAST_OBJ_NOTNULL(sc, priv, HOGAN_SC_MAGIC);
@@ -6733,6 +6738,22 @@ hogan_gauges(void *priv)
 		sc->stats->g_rocksdb_cache_bytes = rocksdb_cache_get_usage(sc->cache);
 		sc->stats->g_rocksdb_cache_pinned_bytes =
 		    rocksdb_cache_get_pinned_usage(sc->cache);
+		/* Failed flush and compaction jobs since the database was
+		 * opened. RocksDB may then refuse every write until it is
+		 * reopened, and saves stop with nothing else to show for it.
+		 * The figure never goes down, so a rise is logged once: to
+		 * stderr, which the manager passes to syslog, where an
+		 * operator not watching the VSL will see it, and to the VSL,
+		 * where a test can check it. */
+		v = hogan_prop(sc, NULL, "rocksdb.background-errors");
+		if (v > sc->stats->c_rocksdb_bg_errors) {
+			bg_new = v - sc->stats->c_rocksdb_bg_errors;
+			fprintf(stderr, HOGAN_BG_ERR_FMT "\n", (uintmax_t)v,
+			    (uintmax_t)bg_new, sc->path);
+			VSL(SLT_Error, NO_VXID, HOGAN_BG_ERR_FMT, (uintmax_t)v,
+			    (uintmax_t)bg_new, sc->path);
+			sc->stats->c_rocksdb_bg_errors = v;
+		}
 		pending = v = 0;
 		for (unsigned i = 0; i < 5; i++) {
 			pending += hogan_prop(sc, cfs[i], "rocksdb.size-all-mem-tables");

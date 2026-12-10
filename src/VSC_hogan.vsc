@@ -190,6 +190,19 @@
 
 	The writer's batch waits inside RocksDB until the stall ends.
 
+.. vinyl_vsc:: c_rocksdb_bg_errors
+	:type:	counter
+	:level:	info
+	:oneliner:	RocksDB flushes and compactions that failed
+
+	RocksDB's rocksdb.background-errors, read about once a second. After
+	some of these errors RocksDB refuses every write until the database
+	is reopened, which takes a restart of the child; c_write_fail then
+	rises while saves are queued. Each rise is also logged, to stderr and as an
+	Error record with no VXID. RocksDB's LOG says what failed. A batch write that
+	fails in the writer, a failed WAL write among them, is not counted
+	here; it shows in c_write_fail.
+
 .. vinyl_vsc:: c_meta_update
 	:type:	counter
 	:level:	info
