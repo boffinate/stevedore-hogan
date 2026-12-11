@@ -1,0 +1,146 @@
+vtest "hogan: a client stalled mid-body keeps the object the walker kills, and gets all of it"
+
+# /big is 32 MiB with tag foo, saved. A client asks for it with a small
+# receive buffer, reads the headers and 64 KiB of the body and stops
+# reading: the body is far larger than the socket buffers, so vinyld
+# cannot finish the delivery and the request keeps its reference. foo is
+# purged and a pass kills /big. The pass does not wait for the client.
+# While the client stalls nothing is deleted on disk. Once it reads on,
+# it gets the whole old body, and only then are the records deleted. A
+# new request gets the new /big.
+
+shell {exec 2>/dev/null; head -c 33554432 /dev/zero | tr '\0' o > ${tmpdir}/big.bin}
+
+server s1 {
+	rxreq
+	expect req.url == "/big"
+	txresp -hdr "X-Cache-Tags: foo" -body "new"
+} -start
+
+shell {
+	python3 -I ${testdir}/hogan_backend.py ${tmpdir}/origin.port \
+	    ${tmpdir}/big.bin </dev/null >/dev/null 2>&1 &
+	echo $! > ${tmpdir}/origin.pid
+	for i in $(seq 50); do
+		test -f ${tmpdir}/origin.port && break
+		sleep 0.1
+	done
+	cat > ${tmpdir}/walk.vcl <<-EOV
+	vcl 4.1;
+	import hogan from "${vmodhogan}";
+	backend origin {
+		.host = "127.0.0.1";
+		.port = "$(cat ${tmpdir}/origin.port)";
+	}
+	backend fresh {
+		.host = "${s1_addr}";
+		.port = "${s1_port}";
+	}
+	sub vcl_recv {
+		if (req.url ~ "^/purge/") {
+			if (hogan.invalidate("hogan",
+			    regsub(req.url, "^/purge/", ""))) {
+				return (synth(200));
+			}
+			return (synth(503));
+		}
+		if (req.http.X-Origin == "new") {
+			set req.backend_hint = fresh;
+		} else {
+			set req.backend_hint = origin;
+		}
+	}
+	sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+		if (bereq.http.X-Origin != "new") {
+			set beresp.http.X-Cache-Tags = "foo";
+		}
+	}
+	sub vcl_hit { if (hogan.stale()) { return (restart); } }
+	sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	EOV
+}
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,256M,queue=64M,tags=X-Cache-Tags,walk=kill,test_walk_now=${tmpdir}/now" \
+	-vcl { backend none none; } -start
+vinyl v1 -cliok "vcl.load walk ${tmpdir}/walk.vcl"
+vinyl v1 -cliok "vcl.use walk"
+
+# The fetch, by a client that reads it all.
+shell -expect "33554432" {
+	python3 -I -c '
+import http.client, sys
+c = http.client.HTTPConnection(sys.argv[1], int(sys.argv[2]), timeout=60)
+c.request("GET", "/big", headers={"Host": "127.0.0.1"})
+r = c.getresponse()
+print(r.status, len(r.read()))
+' ${v1_addr} ${v1_port}
+}
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+shell {
+	python3 -I ${testdir}/hogan_slow_reader.py ${v1_addr} ${v1_port} /big \
+	    ${tmpdir}/stalled ${tmpdir}/resume ${tmpdir}/reader.out 33554432 o \
+	    </dev/null >/dev/null 2>&1 &
+	for n in $(seq 1 500); do
+		test -f ${tmpdir}/stalled && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
+
+client c1 {
+	txreq -url "/purge/foo"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/purge/spare"
+	rxresp
+	expect resp.status == 200
+} -run
+
+shell {touch ${tmpdir}/now}
+shell {
+	for n in $(seq 1 250); do
+		test -f ${tmpdir}/now.done && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
+vinyl v1 -expect HOGAN.hogan.c_walk_pass == 1
+vinyl v1 -expect HOGAN.hogan.c_walk_stale == 1
+vinyl v1 -expect HOGAN.hogan.c_walk_killed == 1
+vinyl v1 -expect HOGAN.hogan.g_walk_running == 0
+
+# The client still holds /big, so it is not freed and nothing is deleted.
+delay 1
+shell {test ! -f ${tmpdir}/reader.out}
+vinyl v1 -expect HOGAN.hogan.c_delete == 0
+vinyl v1 -expect HOGAN.hogan.g_objects == 1
+vinyl v1 -expect MAIN.n_object == 1
+
+shell {touch ${tmpdir}/resume}
+shell -expect "ok 33554432" {
+	for n in $(seq 1 1500); do
+		test -f ${tmpdir}/reader.out && break
+		sleep 0.02
+	done
+	cat ${tmpdir}/reader.out
+}
+# A worker adds its request counts to MAIN once the request is over.
+vinyl v1 -expect MAIN.cache_hit == 1
+vinyl v1 -expect HOGAN.hogan.c_delete == 1
+vinyl v1 -expect HOGAN.hogan.g_objects == 0
+vinyl v1 -expect MAIN.n_object == 0
+
+client c1 {
+	txreq -url "/big" -hdr "X-Origin: new"
+	rxresp
+	expect resp.body == "new"
+} -run
+server s1 -wait
+
+shell {kill $(cat ${tmpdir}/origin.pid)}

@@ -45,6 +45,36 @@ hogan_gen_collect(const struct hg_digest *digest, uint64_t generation,
 	return (0);
 }
 
+/* Rebuilds the history in RAM with that many probe slots; the caller holds
+ * tag_order_mtx. Every change to the history is made holding it, so the
+ * copy can be made while hit checks go on reading the old array under
+ * tag_view_mtx, which is taken only to swap the two. Returns -1, the map
+ * unchanged, if the allocation fails. */
+static int
+hogan_tag_gen_rebuild(struct hogan_sc *sc, size_t slots)
+{
+	void *old;
+
+	if (hg_map_rebuild_prepare(sc->tag_gen, slots) != 0)
+		return (-1);
+	if (sc->stats->g_tag_history_peak_bytes <
+	    hg_map_rebuild_bytes(sc->tag_gen))
+		sc->stats->g_tag_history_peak_bytes =
+		    hg_map_rebuild_bytes(sc->tag_gen);
+	PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
+	old = hg_map_rebuild_commit(sc->tag_gen);
+	PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
+	free(old);
+	HSTAT_ADD(sc, c_tag_history_rebuild, 1);
+#ifdef HOGAN_WALK_SUITE
+	/* So that a suite run can count the rebuilds of every store, also of
+	 * those a test kills before anyone reads their counters. */
+	fprintf(stderr, "hogan: walk suite: history rebuilt at %zu slots\n",
+	    slots);
+#endif
+	return (0);
+}
+
 static int
 hogan_gen_cmp(const void *a, const void *b)
 {
@@ -56,8 +86,10 @@ hogan_gen_cmp(const void *a, const void *b)
 
 /* The ordering barrier keeps reservations and publication behind the sync.
  * Hit decisions use the RAM view, published before the barrier is released.
- * Only a full history allocates a temporary list; normal purges cost at most
- * sixteen table updates, independent of object fan-out and history size. */
+ * Only a full history allocates a temporary list, and only a purge that
+ * fills the history's present size rebuilds it larger; other purges cost at
+ * most sixteen table updates, independent of object fan-out and history
+ * size. */
 static int
 hogan_tag_generation_write(struct hogan_sc *sc,
     struct hogan_purge_job **jobs, unsigned njobs, int *uncertain)
@@ -68,7 +100,7 @@ hogan_tag_generation_write(struct hogan_sc *sc,
 	rocksdb_writebatch_t *wb;
 	rocksdb_writeoptions_t *wopt;
 	uint64_t generation = 0, floor;
-	size_t count, capacity, added = 0, ndrop = 0;
+	size_t count, capacity, slots, added = 0, ndrop = 0;
 	unsigned nupdates = 0, i, j;
 	char value[8], *err = NULL;
 	int result = -1, injected = 0, ambiguous = 0;
@@ -77,7 +109,7 @@ hogan_tag_generation_write(struct hogan_sc *sc,
 	wb = rocksdb_writebatch_create();
 	wopt = rocksdb_writeoptions_create();
 	rocksdb_writeoptions_set_sync(wopt, 1);
-	PTOK(pthread_mutex_lock(&sc->tag_order_mtx));
+	hogan_order_lock(sc);
 	/* UINT64_MAX remains an exhausted sentinel, never an allocated ID. */
 	if (sc->next_id > UINT64_MAX - njobs || sc->tag_epoch == UINT64_MAX)
 		goto done;
@@ -98,6 +130,17 @@ hogan_tag_generation_write(struct hogan_sc *sc,
 	floor = hg_map_floor(sc->tag_gen);
 	capacity = hg_map_capacity(sc->tag_gen);
 	count = hg_map_count(sc->tag_gen);
+	/* Room is made before the write: once a purge is durable it has to be
+	 * published, and publication cannot fail. A failed allocation refuses
+	 * the purge as a failed trim allocation does; nothing is written and
+	 * the next purge tries again. Above the limit the trim makes room. */
+	slots = hg_map_grow_slots(sc->tag_gen,
+	    added > capacity - count ? capacity : count + added);
+	if (slots != 0 && hogan_tag_gen_rebuild(sc, slots) != 0) {
+		fprintf(stderr, "hogan: no memory to grow the purge history to "
+		    "%zu slots; purge refused\n", slots);
+		goto done;
+	}
 	if (sc->stats->g_tag_history_peak_bytes < hg_map_bytes(sc->tag_gen))
 		sc->stats->g_tag_history_peak_bytes = hg_map_bytes(sc->tag_gen);
 	if (added > capacity - count) {
@@ -212,6 +255,12 @@ hogan_tag_generation_write(struct hogan_sc *sc,
 	hg_map_set_floor(sc->tag_gen, floor);
 	sc->tag_gen_high = generation;
 	sc->tag_epoch++;
+#ifdef HOGAN_DEBUG
+	/* Before the acknowledgement, so that a test sending one purge at a
+	 * time can read the generation its purge was given. g_tag_history_high
+	 * is set only by the gauges thread, later. */
+	sc->stats->g_test_purge_generation = generation;
+#endif
 	PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
 	result = 0;
 done:

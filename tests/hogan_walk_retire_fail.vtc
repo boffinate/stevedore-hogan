@@ -1,0 +1,128 @@
+vtest "hogan: a retiring walker whose removal write fails keeps the entries in RAM and stops"
+
+# /x with tag foo is saved, the origin changes, foo is purged and then a
+# spare tag. Pass 1 kills /x, and its records are deleted. With
+# test_walk_retire_fail set, pass 2 treats its write that removes foo's
+# entry as failed: it stops, and the entry stays in RAM, so a request still
+# gets the new body. The history is not marked uncertain, and purges go on.
+# After a clean restart the entry is still there; with the hook gone, the
+# next pass retires it.
+
+server s1 {
+	rxreq
+	expect req.url == "/x"
+	txresp -hdr "X-Cache-Tags: foo" -body "old"
+	rxreq
+	expect req.url == "/x"
+	txresp -hdr "X-Cache-Tags: foo" -body "new"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,walk=on,test_walk_now=${tmpdir}/now,test_walk_retire_fail=${tmpdir}/retirefail" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.url ~ "^/purge/") {
+				if (hogan.invalidate("hogan",
+				    regsub(req.url, "^/purge/", ""))) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	} -start
+
+logexpect l1 -v v1 -g raw {
+	expect * 0 Error "^hogan walk: removal of 1 history entries failed: test_walk_retire_fail$"
+	expect * 0 Error "^hogan walk: 0 records .*clears nothing: a removal could not be written$"
+} -start
+
+client c1 {
+	txreq -url "/x"
+	rxresp
+	expect resp.body == "old"
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+client c1 {
+	txreq -url "/purge/foo"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/purge/spare"
+	rxresp
+	expect resp.status == 200
+} -run
+
+shell {touch ${tmpdir}/now}
+shell {
+	for n in $(seq 1 500); do
+		test -f ${tmpdir}/now.done && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
+vinyl v1 -expect HOGAN.hogan.c_walk_killed == 1
+vinyl v1 -expect HOGAN.hogan.c_walk_retired == 0
+vinyl v1 -expect HOGAN.hogan.c_delete == 1
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+shell {touch ${tmpdir}/retirefail; rm ${tmpdir}/now.done; touch ${tmpdir}/now}
+shell {
+	for n in $(seq 1 500); do
+		test -f ${tmpdir}/now.done && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
+vinyl v1 -expect HOGAN.hogan.c_walk_pass == 2
+vinyl v1 -expect HOGAN.hogan.c_walk_stopped == 1
+vinyl v1 -expect HOGAN.hogan.c_walk_would_retire == 1
+vinyl v1 -expect HOGAN.hogan.c_walk_retired == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_history_entries == 2
+vinyl v1 -expect HOGAN.hogan.g_tag_uncertain == 0
+logexpect l1 -wait
+
+client c1 {
+	txreq -url "/x"
+	rxresp
+	expect resp.body == "new"
+	txreq -url "/purge/spare2"
+	rxresp
+	expect resp.status == 200
+} -run
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_persist == 2
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+vinyl v1 -stop
+shell {rm ${tmpdir}/retirefail ${tmpdir}/now.done}
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.g_loaded == 1
+vinyl v1 -expect HOGAN.hogan.g_tag_history_entries == 3
+vinyl v1 -expect HOGAN.hogan.c_restored == 1
+
+shell {touch ${tmpdir}/now}
+shell {
+	for n in $(seq 1 500); do
+		test -f ${tmpdir}/now.done && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
+vinyl v1 -expect HOGAN.hogan.c_walk_pass == 1
+vinyl v1 -expect HOGAN.hogan.c_walk_stopped == 0
+vinyl v1 -expect HOGAN.hogan.c_walk_retired == 2
+vinyl v1 -expect HOGAN.hogan.g_tag_history_entries == 1
+client c1 {
+	txreq -url "/x"
+	rxresp
+	expect resp.body == "new"
+	expect resp.http.X-Vinyl ~ " "
+} -run

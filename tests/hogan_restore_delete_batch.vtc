@@ -3,6 +3,7 @@ vtest "hogan: restart batches interspersed stale tagged records and its tail"
 # The purge follows a fully persisted initial population. Odd keys are stale
 # and interspersed with live even keys, forcing one 256-delete loader batch
 # plus a 44-delete tail without treating a missing primary as eviction proof.
+# walk=off: a walker pass would delete the stale records before the restart.
 
 server s1 -repeat 600 {
 	rxreq
@@ -11,7 +12,7 @@ server s1 -repeat 600 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,sync=1" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,sync=1,walk=off" \
 	-vcl+backend {
 		import hogan from "${vmodhogan}";
 

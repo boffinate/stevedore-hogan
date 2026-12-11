@@ -1,0 +1,75 @@
+vtest "hogan: time the walker's look at the history spends waiting does not lengthen the gap to the next pass"
+
+# Passes are timed, with a base gap of one second (test_walk_interval),
+# not asked for. x1 and x2 are purged; the first pass retires x1 and is
+# held at its pause point retired, between two holds of the tag order
+# lock, for three seconds. That is time the look spends waiting, as it
+# waits for the lock behind purges. Then x3 is purged. The gap after a
+# pass is twenty times its length, but the waiting is left out of that
+# length, so the second pass runs within a few seconds, not a minute
+# later.
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,walk=on,test_walk_interval=1000,test_walk_gate=${tmpdir}/gate" \
+	-vcl {
+		import hogan from "${vmodhogan}";
+
+		backend none none;
+
+		sub vcl_recv {
+			if (req.url ~ "^/purge/") {
+				if (hogan.invalidate("hogan",
+				    regsub(req.url, "^/purge/", ""))) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+	} -start
+
+# started makes the first pass begin after both purges, or between them;
+# either way x1 is below its cut and not the newest entry.
+shell {mkdir ${tmpdir}/gate; touch ${tmpdir}/gate/started ${tmpdir}/gate/retired}
+
+client c1 {
+	txreq -url "/purge/x1"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/purge/x2"
+	rxresp
+	expect resp.status == 200
+} -run
+
+shell {
+	for n in $(seq 1 1500); do
+		test -f ${tmpdir}/gate/started.held && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
+shell {rm ${tmpdir}/gate/started}
+shell {
+	for n in $(seq 1 1500); do
+		test -f ${tmpdir}/gate/retired.held && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
+vinyl v1 -expect HOGAN.hogan.c_walk_retired == 1
+delay 3
+shell {rm ${tmpdir}/gate/retired}
+vinyl v1 -expect HOGAN.hogan.c_walk_pass == 1
+vinyl v1 -expect HOGAN.hogan.g_walk_last_ms >= 3000
+vinyl v1 -expect HOGAN.hogan.g_walk_history_us >= 3000000
+vinyl v1 -expect HOGAN.hogan.g_walk_history_held_us < 1000000
+vinyl v1 -expect HOGAN.hogan.g_walk_history_paused_us < 1000000
+
+client c1 {
+	txreq -url "/purge/x3"
+	rxresp
+	expect resp.status == 200
+} -run
+# 30 s at most; with the waiting counted, the gap would be a minute.
+shell {sh ${testdir}/hogan_stat.sh ${v1_name} c_walk_pass 2}
+vinyl v1 -expect HOGAN.hogan.c_walk_retired == 2

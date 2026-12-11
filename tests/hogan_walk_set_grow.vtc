@@ -1,0 +1,83 @@
+vtest "hogan: the walker's set of tags not cleared grows past its first size and loses none"
+
+# /m carries t01 .. t60 and /n carries u01 .. u40 and t01 .. t10 again.
+# All 100 distinct tags are purged, then z1, z2 and z3, which nobody
+# carries. Kills are off. The set of tags not cleared starts with 64
+# slots and grows at 49 tags and again at 97, so a pass that finds 100
+# has grown it twice. It must count exactly the 100, and exactly z1 and
+# z2 as entries it would retire (z3 is the newest, which is kept).
+
+server s1 {
+	rxreq
+	expect req.url == "/m"
+	txresp -hdr "X-Cache-Tags: t01,t02,t03,t04,t05,t06,t07,t08,t09,t10,t11,t12,t13,t14,t15,t16,t17,t18,t19,t20,t21,t22,t23,t24,t25,t26,t27,t28,t29,t30,t31,t32,t33,t34,t35,t36,t37,t38,t39,t40,t41,t42,t43,t44,t45,t46,t47,t48,t49,t50,t51,t52,t53,t54,t55,t56,t57,t58,t59,t60" -body "m"
+	rxreq
+	expect req.url == "/n"
+	txresp -hdr "X-Cache-Tags: u01,u02,u03,u04,u05,u06,u07,u08,u09,u10,u11,u12,u13,u14,u15,u16,u17,u18,u19,u20,u21,u22,u23,u24,u25,u26,u27,u28,u29,u30,u31,u32,u33,u34,u35,u36,u37,u38,u39,u40,t01,t02,t03,t04,t05,t06,t07,t08,t09,t10" -body "n"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,walk=kill,test_walk_nokill=1,test_walk_now=${tmpdir}/now" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.url ~ "^/purge/") {
+				if (hogan.invalidate("hogan",
+				    regsub(req.url, "^/purge/", ""))) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	} -start
+
+client c1 {
+	txreq -url "/m"
+	rxresp
+	expect resp.body == "m"
+	txreq -url "/n"
+	rxresp
+	expect resp.body == "n"
+} -run
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_persist == 2
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+shell {
+	python3 -I -c '
+import http.client, sys
+c = http.client.HTTPConnection(sys.argv[1], int(sys.argv[2]), timeout=30)
+for t in sys.argv[3:]:
+    c.request("GET", "/purge/" + t)
+    r = c.getresponse()
+    r.read()
+    if r.status != 200:
+        sys.exit("purge %s: %d" % (t, r.status))
+print("%d purges" % (len(sys.argv) - 3))
+' ${v1_addr} ${v1_port} $(seq -f t%02g 1 60) $(seq -f u%02g 1 40) z1 z2 z3
+}
+vinyl v1 -expect HOGAN.hogan.g_tag_history_entries == 103
+
+shell {touch ${tmpdir}/now}
+shell {
+	for n in $(seq 1 500); do
+		test -f ${tmpdir}/now.done && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
+vinyl v1 -expect HOGAN.hogan.c_walk_pass == 1
+vinyl v1 -expect HOGAN.hogan.c_walk_stopped == 0
+vinyl v1 -expect HOGAN.hogan.c_walk_scanned == 2
+vinyl v1 -expect HOGAN.hogan.c_walk_stale == 2
+vinyl v1 -expect HOGAN.hogan.c_walk_not_cleared == 100
+vinyl v1 -expect HOGAN.hogan.c_walk_would_retire == 2
+vinyl v1 -expect HOGAN.hogan.c_walk_held_fetch == 0
+vinyl v1 -expect HOGAN.hogan.c_walk_killed == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_history_entries == 103

@@ -1,0 +1,136 @@
+vtest "hogan: a retiring walker waits until the writer has written what was queued before its pass"
+
+# test_write_step holds every batch write until the test lets it through.
+# /x with tag foo is fetched, and its save sits in a batch not written.
+# The origin changes, foo is purged and then a spare tag. A request finds
+# /x stale and kills it; /x is freed, its queued tag set dropped and its
+# delete queued behind the held batch. A pass now finds /x nowhere: not
+# in the snapshot, not among the queued sets. Only the fence holds it
+# back. With test_walk_wait at 1 s it gives up waiting and retires
+# nothing. Then one batch is let through, which writes /x's record, and
+# the cache is killed before the delete is written. After the restart the
+# loader drops /x's record as stale and a request gets the new body.
+
+server s1 {
+	rxreq
+	expect req.url == "/x"
+	txresp -hdr "X-Cache-Tags: foo" -body "old"
+	rxreq
+	expect req.url == "/x"
+	txresp -hdr "X-Cache-Tags: foo" -body "new"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,walk=on,test_walk_now=${tmpdir}/now,test_walk_gate=${tmpdir}/gate,test_walk_wait=1000,test_write_step=${tmpdir}/step" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.url ~ "^/purge/") {
+				if (hogan.invalidate("hogan",
+				    regsub(req.url, "^/purge/", ""))) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+			# The refetch of a purged object is not kept, so that only
+			# /x's records are queued.
+			if (req.restarts > 0) {
+				return (pass);
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	} -start
+
+shell {mkdir ${tmpdir}/gate; touch ${tmpdir}/step.on}
+client c1 {
+	txreq -url "/x"
+	rxresp
+	expect resp.body == "old"
+} -run
+shell {
+	for n in $(seq 1 500); do
+		test -f ${tmpdir}/step.held && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 1
+vinyl v1 -expect HOGAN.hogan.c_persist == 0
+
+client c1 {
+	txreq -url "/purge/foo"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/purge/spare"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/x"
+	rxresp
+	expect resp.body == "new"
+} -run
+# /x's save and its delete.
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 2
+vinyl v1 -expect HOGAN.hogan.g_objects == 0
+
+shell {touch ${tmpdir}/gate/scanned ${tmpdir}/now}
+shell {
+	for n in $(seq 1 500); do
+		test -f ${tmpdir}/gate/scanned.held && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
+shell {rm ${tmpdir}/gate/scanned}
+shell {
+	for n in $(seq 1 500); do
+		test -f ${tmpdir}/now.done && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
+vinyl v1 -expect HOGAN.hogan.c_walk_pass == 1
+vinyl v1 -expect HOGAN.hogan.c_walk_stopped == 1
+vinyl v1 -expect HOGAN.hogan.c_walk_scanned == 0
+vinyl v1 -expect HOGAN.hogan.c_walk_stale == 0
+vinyl v1 -expect HOGAN.hogan.c_walk_retired == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_history_entries == 2
+vinyl v1 -expect HOGAN.hogan.c_persist == 0
+
+shell {touch ${tmpdir}/step}
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+shell {
+	for n in $(seq 1 500); do
+		test -f ${tmpdir}/step.held && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
+vinyl v1 -expect HOGAN.hogan.c_delete == 0
+
+server s1 -wait
+shell {kill -9 $(pgrep -P ${v1_pid})}
+vinyl v1 -wait-stopped
+shell {rm -rf ${tmpdir}/gate ${tmpdir}/now.done ${tmpdir}/step.on ${tmpdir}/step.held}
+server s1 {
+	rxreq
+	expect req.url == "/x"
+	txresp -hdr "X-Cache-Tags: foo" -body "new"
+} -start
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.g_loaded == 1
+vinyl v1 -expect HOGAN.hogan.c_restored == 0
+vinyl v1 -expect HOGAN.hogan.c_restore_skip == 1
+vinyl v1 -expect HOGAN.hogan.g_tag_history_entries == 2
+
+client c1 {
+	txreq -url "/x"
+	rxresp
+	expect resp.body == "new"
+} -run
+server s1 -wait
+vinyl v1 -expectexit 0x40

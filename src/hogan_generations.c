@@ -6,6 +6,19 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* The unit test replaces the allocator to make a rebuild fail. */
+#ifndef HG_CALLOC
+#define HG_CALLOC calloc
+#endif
+
+/* The fewest probe slots, 24 KiB: a store that is rarely purged pays for
+ * little more than its struct, and a map grows from here in about a dozen
+ * doublings to the largest size. */
+#define HG_MIN_SLOTS 1024
+/* hg_room() leaves an empty slot only from 4 slots up; a probe for an absent
+ * digest in a map with none would not end. */
+#define HG_MIN_SLOTS_TEST 4
+
 struct hg_slot {
 	struct hg_digest digest;
 	uint64_t generation;
@@ -17,6 +30,13 @@ struct hg_map {
 	size_t limit;
 	size_t count;
 	uint64_t floor;
+	/* Probe slots for limit entries, the largest size, and the smallest. */
+	size_t top;
+	size_t bottom;
+	/* A copy being made by hg_map_rebuild_prepare(), not yet in use. */
+	struct hg_slot *next;
+	size_t next_capacity;
+	uint64_t rebuilds;
 };
 
 static uint64_t
@@ -38,44 +58,87 @@ hg_hash(const struct hg_digest *d)
 	return (hg_mix(a) ^ hg_mix(b + UINT64_C(0x9e3779b97f4a7c15)));
 }
 
+/* Linear probing must always reach an empty slot, or a lookup of an absent
+ * digest would not end: hg_room() keeps every size short of full. */
 static size_t
-hg_find(const struct hg_map *m, const struct hg_digest *d, bool *found)
+hg_probe(const struct hg_slot *slots, size_t capacity, const struct hg_digest *d,
+    bool *found)
 {
-	size_t i = hg_hash(d) % m->capacity;
-	while (m->slots[i].generation != 0) {
-		if (memcmp(&m->slots[i].digest, d, sizeof *d) == 0) {
+	size_t i = hg_hash(d) % capacity;
+	while (slots[i].generation != 0) {
+		if (memcmp(&slots[i].digest, d, sizeof *d) == 0) {
 			*found = true;
 			return (i);
 		}
-		if (++i == m->capacity)
+		if (++i == capacity)
 			i = 0;
 	}
 	*found = false;
 	return (i);
 }
 
+static size_t
+hg_find(const struct hg_map *m, const struct hg_digest *d, bool *found)
+{
+	return (hg_probe(m->slots, m->capacity, d, found));
+}
+
+/* Entries a map of this many slots may hold: three quarters, and at the
+ * largest size the limit, which is three quarters of it too. */
+static size_t
+hg_room(const struct hg_map *m, size_t slots)
+{
+	size_t room = slots >= m->top ? m->limit : slots - slots / 4;
+	return (room < m->limit ? room : m->limit);
+}
+
+/* The sizes are the smallest doubled until the next would pass the
+ * largest, then the largest. The largest is not rounded up to a power of
+ * two: that would cost up to half as much again at the limit. */
+static size_t
+hg_step(const struct hg_map *m, size_t slots)
+{
+	return (slots >= m->top / 2 ? m->top : slots * 2);
+}
+
+static struct hg_slot *
+hg_alloc(size_t slots)
+{
+	return (HG_CALLOC(slots, sizeof(struct hg_slot)));
+}
+
 struct hg_map *
 hg_map_new(uint64_t cap_objects)
 {
+	return (hg_map_new_min(cap_objects, HG_MIN_SLOTS));
+}
+
+struct hg_map *
+hg_map_new_min(uint64_t cap_objects, size_t min_slots)
+{
 	struct hg_map *m;
-	size_t cap;
+	size_t top;
 	uint64_t want = cap_objects == 0 ? HG_DEFAULT_CAP_OBJECTS : cap_objects;
 
+	if (min_slots < HG_MIN_SLOTS_TEST || min_slots > HG_MIN_SLOTS)
+		return (NULL);
 	/* Leave slack for linear probing. Cap overflow must fail allocation rather
 	 * than silently creating a table that can never meet its stated bound. */
 	if (want > SIZE_MAX / 4)
 		return (NULL);
-	cap = (size_t)(want + want / 3 + 1);
+	top = (size_t)(want + want / 3 + 1);
 	m = calloc(1, sizeof *m);
 	if (m == NULL)
 		return (NULL);
-	m->slots = calloc(cap, sizeof *m->slots);
+	m->top = top;
+	m->bottom = top < min_slots ? top : min_slots;
+	m->slots = hg_alloc(m->bottom);
 	if (m->slots == NULL) {
 		free(m);
 		return (NULL);
 	}
-	m->capacity = cap;
-	m->limit = (size_t)(cap_objects == 0 ? HG_DEFAULT_CAP_OBJECTS : cap_objects);
+	m->capacity = m->bottom;
+	m->limit = (size_t)want;
 	return (m);
 }
 
@@ -85,6 +148,7 @@ hg_map_destroy(struct hg_map *m)
 	if (m == NULL)
 		return;
 	free(m->slots);
+	free(m->next);
 	free(m);
 }
 
@@ -93,6 +157,82 @@ size_t hg_map_count(const struct hg_map *m) { return (m->count); }
 size_t hg_map_bytes(const struct hg_map *m)
 {
 	return (sizeof *m + m->capacity * sizeof *m->slots);
+}
+size_t hg_map_rebuild_bytes(const struct hg_map *m)
+{
+	return (hg_map_bytes(m) + m->next_capacity * sizeof *m->next);
+}
+uint64_t hg_map_rebuilds(const struct hg_map *m) { return (m->rebuilds); }
+
+size_t
+hg_map_grow_slots(const struct hg_map *m, size_t n)
+{
+	size_t slots = m->bottom;
+
+	while (slots < m->top && hg_room(m, slots) < n)
+		slots = hg_step(m, slots);
+	return (slots > m->capacity ? slots : 0);
+}
+
+size_t
+hg_map_shrink_slots(const struct hg_map *m)
+{
+	size_t slots = m->bottom;
+
+	if (m->capacity == m->bottom || m->count >= m->capacity / 8)
+		return (0);
+	while (slots < m->top && slots / 4 < m->count)
+		slots = hg_step(m, slots);
+	return (slots < m->capacity ? slots : 0);
+}
+
+int
+hg_map_rebuild_prepare(struct hg_map *m, size_t slots)
+{
+	struct hg_slot *next;
+	bool found;
+
+	if (m->next != NULL || slots < m->bottom || slots > m->top ||
+	    m->count > hg_room(m, slots))
+		abort();
+	next = hg_alloc(slots);
+	if (next == NULL)
+		return (-1);
+	for (size_t i = 0; i < m->capacity; i++)
+		if (m->slots[i].generation != 0)
+			next[hg_probe(next, slots, &m->slots[i].digest, &found)] =
+			    m->slots[i];
+	m->next = next;
+	m->next_capacity = slots;
+	return (0);
+}
+
+void *
+hg_map_rebuild_commit(struct hg_map *m)
+{
+	struct hg_slot *old = m->slots;
+
+	if (m->next == NULL)
+		abort();
+	m->slots = m->next;
+	m->capacity = m->next_capacity;
+	m->next = NULL;
+	m->next_capacity = 0;
+	m->rebuilds++;
+	return (old);
+}
+
+int
+hg_map_reserve(struct hg_map *m, size_t n)
+{
+	size_t slots = hg_map_grow_slots(m, n);
+
+	if (slots == 0)
+		return (0);
+	if (hg_map_rebuild_prepare(m, slots) != 0)
+		return (-1);
+	free(hg_map_rebuild_commit(m));
+	return (0);
 }
 uint64_t hg_map_floor(const struct hg_map *m) { return (m->floor); }
 void hg_map_set_floor(struct hg_map *m, uint64_t floor) { m->floor = floor; }
@@ -118,7 +258,7 @@ hg_map_set(struct hg_map *m, const struct hg_digest *d, uint64_t g)
 		m->slots[i].generation = g;
 		return (true);
 	}
-	if (g == 0 || m->count == m->limit)
+	if (g == 0 || m->count >= hg_room(m, m->capacity))
 		return (false);
 	m->slots[i].digest = *d;
 	m->slots[i].generation = g;
@@ -167,6 +307,24 @@ hg_map_visit(const struct hg_map *m, hg_map_visit_f *visit, void *priv)
 		    m->slots[i].generation, priv) != 0)
 			return (-1);
 	return (0);
+}
+
+size_t hg_map_slots(const struct hg_map *m) { return (m->capacity); }
+
+size_t
+hg_map_visit_run(const struct hg_map *m, size_t from, size_t n,
+    hg_map_visit_f *visit, void *priv)
+{
+	size_t i, end;
+
+	if (from >= m->capacity)
+		return (m->capacity);
+	end = n > m->capacity - from ? m->capacity : from + n;
+	for (i = from; i < end; i++)
+		if (m->slots[i].generation != 0 && visit(&m->slots[i].digest,
+		    m->slots[i].generation, priv) != 0)
+			return (i + 1);
+	return (end);
 }
 
 static int

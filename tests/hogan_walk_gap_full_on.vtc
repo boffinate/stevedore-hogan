@@ -1,0 +1,126 @@
+vtest "hogan: with walk=on a history more than half full shortens the gap between passes only while passes retire entries"
+
+# Timed passes with a base gap of 8 s (test_walk_interval), tag_history=8.
+# a and b are purged, then a fetch of /x is held at the origin, then c to
+# g are purged: seven entries, more than half the limit. The first pass
+# after that comes within a second. It retires a and b, which are below
+# the fetch's reservation, and keeps the rest for the fetch, so the
+# history stays more than half full. Because that pass retired entries,
+# the pass after the next purge, of h, again comes within a second. It
+# retires nothing: every entry is held back by the fetch or is the newest.
+# After the next purge, of i, the gap is the base gap again. Released, the
+# fetch's entries are retired by the retry, and passes go on.
+
+barrier b_ready cond 2
+barrier b_release cond 2
+
+server s1 {
+	rxreq
+	expect req.url == "/x"
+	barrier b_ready sync
+	barrier b_release sync
+	# The refused fetch's request restarts, perhaps before this socket is
+	# recycled, so the refetch gets its own connection.
+	txresp -hdr "Connection: close" -hdr "X-Cache-Tags: c" -body "old"
+	accept
+	rxreq
+	expect req.url == "/x"
+	txresp -hdr "X-Cache-Tags: c" -body "new"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,walk=on,tag_history=8,test_walk_interval=8000" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.url ~ "^/purge/") {
+				if (hogan.invalidate("hogan",
+				    regsub(req.url, "^/purge/", ""))) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	} -start
+
+client c1 {
+	txreq -url "/purge/a"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/purge/b"
+	rxresp
+	expect resp.status == 200
+} -run
+
+client cfetch {
+	txreq -url "/x"
+	rxresp
+	expect resp.body == "new"
+} -start
+barrier b_ready sync
+
+client c1 {
+	txreq -url "/purge/c"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/purge/d"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/purge/e"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/purge/f"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/purge/g"
+	rxresp
+	expect resp.status == 200
+} -run
+
+# Well within the base gap of 8 s.
+shell {
+	for n in $(seq 1 40); do
+		test "$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.c_walk_pass | awk '{print $2}')" = 1 && exit 0
+		sleep 0.1
+	done
+	echo "no first pass within 4 s"
+	exit 1
+}
+vinyl v1 -expect HOGAN.hogan.c_walk_retired == 2
+vinyl v1 -expect HOGAN.hogan.g_tag_history_entries == 5
+
+client c1 {
+	txreq -url "/purge/h"
+	rxresp
+	expect resp.status == 200
+} -run
+shell {
+	for n in $(seq 1 40); do
+		test "$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.c_walk_pass | awk '{print $2}')" = 2 && exit 0
+		sleep 0.1
+	done
+	echo "no second pass within 4 s"
+	exit 1
+}
+vinyl v1 -expect HOGAN.hogan.c_walk_retired == 2
+vinyl v1 -expect HOGAN.hogan.g_tag_history_entries == 6
+
+client c1 {
+	txreq -url "/purge/i"
+	rxresp
+	expect resp.status == 200
+} -run
+delay 3
+vinyl v1 -expect HOGAN.hogan.c_walk_pass == 2
+
+barrier b_release sync
+client cfetch -wait
+server s1 -wait
+shell {sh ${testdir}/hogan_stat.sh ${v1_name} c_walk_pass 3}
+vinyl v1 -expect HOGAN.hogan.c_walk_retired_late > 0

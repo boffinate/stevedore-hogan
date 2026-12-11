@@ -1,0 +1,105 @@
+vtest "hogan: a retiring walker keeps the entry of a tag carried by an object disk= refused to save"
+
+# A 90 MiB file in the database directory takes it past disk=96M, so
+# saves stop. /x with tag foo is then fetched and kept in RAM without
+# being saved: its tags are only in its queued tag set, which stays as
+# long as the object. The origin changes, foo is purged and then a spare
+# tag. Two passes with kills off find /x through that set and retire
+# nothing, and a request gets the new body.
+
+server s1 {
+	rxreq
+	expect req.url == "/x"
+	txresp -hdr "X-Cache-Tags: foo" -body "old"
+	rxreq
+	expect req.url == "/x"
+	txresp -hdr "X-Cache-Tags: foo" -body "new"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,4M,disk=96M,memtable=512K,queue=512K,tags=X-Cache-Tags,walk=on,test_walk_now=${tmpdir}/now,test_walk_nokill=1" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.url ~ "^/purge/") {
+				if (hogan.invalidate("hogan",
+				    regsub(req.url, "^/purge/", ""))) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	} -start
+
+shell {
+	head -c 94371840 /dev/urandom > ${tmpdir}/hogan.db/filler
+	for i in $(seq 100); do
+		b=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes |
+		    awk '{print $2}')
+		test "$b" -gt 94000000 && exit 0
+		sleep 0.1
+	done
+	echo "disk bytes $b"
+	exit 1
+}
+
+client c1 {
+	txreq -url "/x"
+	rxresp
+	expect resp.body == "old"
+	txreq -url "/x"
+	rxresp
+	expect resp.body == "old"
+	expect resp.http.X-Vinyl ~ " "
+} -run
+vinyl v1 -expect HOGAN.hogan.c_disk_full == 1
+vinyl v1 -expect HOGAN.hogan.c_unsaved_kept == 1
+vinyl v1 -expect HOGAN.hogan.c_persist == 0
+
+client c1 {
+	txreq -url "/purge/foo"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/purge/spare"
+	rxresp
+	expect resp.status == 200
+} -run
+
+shell {touch ${tmpdir}/now}
+shell {
+	for n in $(seq 1 500); do
+		test -f ${tmpdir}/now.done && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
+shell {rm ${tmpdir}/now.done; touch ${tmpdir}/now}
+shell {
+	for n in $(seq 1 500); do
+		test -f ${tmpdir}/now.done && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
+vinyl v1 -expect HOGAN.hogan.c_walk_pass == 2
+vinyl v1 -expect HOGAN.hogan.c_walk_stopped == 0
+vinyl v1 -expect HOGAN.hogan.c_walk_scanned == 0
+vinyl v1 -expect HOGAN.hogan.c_walk_stale_queued == 2
+vinyl v1 -expect HOGAN.hogan.c_walk_not_cleared == 2
+vinyl v1 -expect HOGAN.hogan.c_walk_retired == 0
+vinyl v1 -expect HOGAN.hogan.c_persist == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_history_entries == 2
+
+client c1 {
+	txreq -url "/x"
+	rxresp
+	expect resp.body == "new"
+} -run
+server s1 -wait
+shell {rm ${tmpdir}/hogan.db/filler}

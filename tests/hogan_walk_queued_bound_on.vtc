@@ -1,0 +1,112 @@
+vtest "hogan: a retiring walker looks at every queued tag set, also past the bound of objects it kills"
+
+# test_write_gate holds the batch writes, so /a with tag foo and /b with
+# tag bar are published with their tags only in queued tag sets. The
+# origin changes and foo, bar and a spare tag are purged. With
+# test_walk_queued_max=1 the pass lists only one of the two stale
+# objects for killing, and with kills off neither is killed. It must
+# still look at both queued sets and keep both entries: had it stopped
+# looking once its list was full, it would retire the other object's tag
+# and that object would be served old.
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: foo" -body "a-old"
+	rxreq
+	expect req.url == "/b"
+	txresp -hdr "X-Cache-Tags: bar" -body "b-old"
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: foo" -body "a-new"
+	rxreq
+	expect req.url == "/b"
+	txresp -hdr "X-Cache-Tags: bar" -body "b-new"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,walk=on,test_walk_now=${tmpdir}/now,test_walk_gate=${tmpdir}/gate,test_walk_nokill=1,test_walk_queued_max=1,test_write_gate=${tmpdir}/write" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.url ~ "^/purge/") {
+				if (hogan.invalidate("hogan",
+				    regsub(req.url, "^/purge/", ""))) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	} -start
+
+shell {mkdir ${tmpdir}/gate; touch ${tmpdir}/write}
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "a-old"
+	txreq -url "/b"
+	rxresp
+	expect resp.body == "b-old"
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 0
+
+client c1 {
+	txreq -url "/purge/foo"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/purge/bar"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/purge/spare"
+	rxresp
+	expect resp.status == 200
+} -run
+
+# The pass waits for its fence, which the held writes would keep back:
+# they are let go once the start has judged the queued sets. The scan
+# reads a snapshot taken before they were written, so it cannot find the
+# two records, and only the queued sets keep foo and bar.
+shell {touch ${tmpdir}/gate/started ${tmpdir}/now}
+shell {
+	for n in $(seq 1 500); do
+		test -f ${tmpdir}/gate/started.held && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
+shell {rm ${tmpdir}/write ${tmpdir}/gate/started}
+shell {
+	for n in $(seq 1 500); do
+		test -f ${tmpdir}/now.done && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
+vinyl v1 -expect HOGAN.hogan.c_walk_pass == 1
+vinyl v1 -expect HOGAN.hogan.c_persist == 2
+vinyl v1 -expect HOGAN.hogan.c_walk_stopped == 0
+vinyl v1 -expect HOGAN.hogan.c_walk_scanned == 0
+vinyl v1 -expect HOGAN.hogan.c_walk_stale_queued == 2
+vinyl v1 -expect HOGAN.hogan.c_walk_queued_left == 1
+vinyl v1 -expect HOGAN.hogan.c_walk_killed == 0
+vinyl v1 -expect HOGAN.hogan.c_walk_not_cleared == 2
+vinyl v1 -expect HOGAN.hogan.c_walk_retired == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_history_entries == 3
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "a-new"
+	txreq -url "/b"
+	rxresp
+	expect resp.body == "b-new"
+} -run
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_persist == 4
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0

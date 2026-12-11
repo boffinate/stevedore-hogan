@@ -1,10 +1,25 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
 #include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
-#include "hogan_generations.h"
-#include "hogan_tags.h"
+/* The map's source is built into the test, so that its allocator can be
+ * made to fail. */
+static int fail_alloc;
+
+static void *
+test_calloc(size_t n, size_t size)
+{
+	if (fail_alloc)
+		return (NULL);
+	return (calloc(n, size));
+}
+
+#define HG_CALLOC test_calloc
+#include "hogan_generations.c"
 
 struct pruned {
 	unsigned count;
@@ -27,6 +42,201 @@ digest(const char *tag, struct hg_digest *d)
 	hg_digest_tag(tag, strlen(tag), d);
 }
 
+static void
+digest_n(unsigned i, struct hg_digest *d)
+{
+	char t[24];
+
+	snprintf(t, sizeof t, "n%u", i);
+	digest(t, d);
+}
+
+static double
+now(void)
+{
+	struct timespec ts;
+
+	assert(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+	return (ts.tv_sec + ts.tv_nsec * 1e-9);
+}
+
+/* Entry i has generation 10 * i, so a lookup shows it kept its own. */
+static void
+add(struct hg_map *m, unsigned i)
+{
+	struct hg_digest d;
+	size_t slots;
+
+	digest_n(i, &d);
+	slots = hg_map_grow_slots(m, hg_map_count(m) + 1);
+	if (slots != 0) {
+		assert(hg_map_rebuild_prepare(m, slots) == 0);
+		free(hg_map_rebuild_commit(m));
+	}
+	assert(hg_map_set(m, &d, 10 * (uint64_t)i));
+}
+
+static void
+drop(struct hg_map *m, unsigned i)
+{
+	struct hg_digest d;
+	uint64_t g;
+
+	digest_n(i, &d);
+	assert(hg_map_remove(m, &d, &g) && g == 10 * (uint64_t)i);
+}
+
+/* Entries first..last are present with their generations, and nothing
+ * else is. */
+static void
+check(const struct hg_map *m, unsigned first, unsigned last)
+{
+	struct hg_digest d;
+	struct pruned p = { 0 };
+	uint64_t g;
+
+	assert(hg_map_count(m) == (size_t)(last - first + 1));
+	for (unsigned i = first; i <= last; i++) {
+		digest_n(i, &d);
+		assert(hg_map_get(m, &d, &g) && g == 10 * (uint64_t)i);
+	}
+	digest_n(last + 1, &d);
+	assert(!hg_map_get(m, &d, NULL));
+	assert(hg_map_visit(m, seen, &p) == 0 && p.count == hg_map_count(m));
+}
+
+/* The policy a store applies: grow before an add, shrink at the end of a
+ * walker's look. */
+static void
+fit(struct hg_map *m)
+{
+	size_t slots = hg_map_shrink_slots(m);
+
+	if (slots != 0) {
+		assert(hg_map_rebuild_prepare(m, slots) == 0);
+		free(hg_map_rebuild_commit(m));
+	}
+}
+
+/* A count that goes up and down by one at a size boundary costs at most
+ * one rebuild. */
+static void
+no_flap(struct hg_map *m, unsigned top)
+{
+	uint64_t before = hg_map_rebuilds(m);
+
+	for (unsigned k = 0; k < 50; k++) {
+		add(m, top + 1);
+		fit(m);
+		drop(m, top + 1);
+		fit(m);
+	}
+	assert(hg_map_rebuilds(m) - before <= 1);
+}
+
+/* Covers the map in runs of n slots from pos, as the walker does. */
+static unsigned
+visit_from(const struct hg_map *m, size_t pos, size_t n)
+{
+	struct pruned p = { 0 };
+
+	while (pos < hg_map_slots(m)) {
+		size_t next = hg_map_visit_run(m, pos, n, seen, &p);
+		assert(next > pos && next <= hg_map_slots(m));
+		pos = next;
+	}
+	assert(hg_map_visit_run(m, pos, n, seen, &p) == hg_map_slots(m));
+	return (p.count);
+}
+
+struct remove_visit {
+	struct hg_digest d[16];
+	unsigned n;
+};
+
+static int
+collect(const struct hg_digest *d, uint64_t generation, void *priv)
+{
+	struct remove_visit *r = priv;
+	(void)generation;
+	assert(r->n < 16);
+	r->d[r->n++] = *d;
+	return (0);
+}
+
+/* The longest rebuilds a store can make with this limit, timed. */
+static void
+timing(uint64_t limit)
+{
+	struct hg_map *m = hg_map_new(limit);
+	double t0, t1, t2, t3;
+	size_t slots, from = 0, moved = 0;
+	void *old;
+
+	assert(m != NULL);
+	for (unsigned i = 1; i <= limit; i++) {
+		struct hg_digest d;
+
+		digest_n(i, &d);
+		slots = hg_map_grow_slots(m, hg_map_count(m) + 1);
+		if (slots != 0) {
+			from = hg_map_slots(m);
+			moved = hg_map_count(m);
+			t0 = now();
+			assert(hg_map_rebuild_prepare(m, slots) == 0);
+			t1 = now();
+			old = hg_map_rebuild_commit(m);
+			t2 = now();
+			free(old);
+			t3 = now();
+			if (slots == m->top)
+				printf("limit %ju: growth %zu -> %zu slots with %zu "
+				    "entries: copy %.1f ms, swap %.3f us, free of "
+				    "the old %.1f ms\n", (uintmax_t)limit, from,
+				    slots, moved, (t1 - t0) * 1e3,
+				    (t2 - t1) * 1e6, (t3 - t2) * 1e3);
+		}
+		assert(hg_map_set(m, &d, i));
+	}
+	assert(hg_map_count(m) == limit && hg_map_slots(m) == m->top);
+	/* A full map copied whole: more than any rebuild a store makes. */
+	t0 = now();
+	assert(hg_map_rebuild_prepare(m, m->top) == 0);
+	t1 = now();
+	old = hg_map_rebuild_commit(m);
+	t2 = now();
+	free(old);
+	t3 = now();
+	printf("limit %ju: full map, %zu entries into %zu slots: copy %.1f ms, "
+	    "swap %.3f us, free of the old %.1f ms; %zu bytes\n",
+	    (uintmax_t)limit, hg_map_count(m), hg_map_slots(m),
+	    (t1 - t0) * 1e3, (t2 - t1) * 1e6, (t3 - t2) * 1e3,
+	    hg_map_bytes(m));
+	/* The largest shrink: from the largest size, an eighth full less
+	 * one. */
+	while (hg_map_count(m) >= m->top / 8) {
+		struct hg_digest d;
+
+		digest_n((unsigned)hg_map_count(m), &d);
+		assert(hg_map_remove(m, &d, NULL));
+	}
+	slots = hg_map_shrink_slots(m);
+	assert(slots != 0);
+	moved = hg_map_count(m);
+	t0 = now();
+	assert(hg_map_rebuild_prepare(m, slots) == 0);
+	t1 = now();
+	old = hg_map_rebuild_commit(m);
+	t2 = now();
+	free(old);
+	t3 = now();
+	printf("limit %ju: shrink %zu -> %zu slots with %zu entries: copy "
+	    "%.1f ms, swap %.3f us, free of the old %.1f ms\n",
+	    (uintmax_t)limit, (size_t)m->top, slots, moved, (t1 - t0) * 1e3,
+	    (t2 - t1) * 1e6, (t3 - t2) * 1e3);
+	hg_map_destroy(m);
+}
+
 int
 main(void)
 {
@@ -36,13 +246,47 @@ main(void)
 	struct hogan_tagset *set;
 	const struct hg_digest *packed;
 	void *record;
-	size_t len;
+	size_t len, slots, bytes;
 	unsigned n;
 	char *err = NULL;
 
 	/* objects=off still gives purges a useful finite table. */
 	m = hg_map_new(0);
 	assert(m != NULL && hg_map_capacity(m) == HG_DEFAULT_CAP_OBJECTS);
+	/* It starts small, whatever its limit. */
+	assert(hg_map_slots(m) == HG_MIN_SLOTS);
+	assert(hg_map_bytes(m) == sizeof *m + HG_MIN_SLOTS * 24);
+	hg_map_destroy(m);
+	/* A test build's smaller smallest size: below 4 slots a full map
+	 * would have no empty slot to end a probe. Same rules from there:
+	 * 4 slots hold 3, 8 hold 6, and a map shrinks under an eighth full
+	 * to the smallest size at most a quarter full. */
+	assert(hg_map_new_min(100, 3) == NULL);
+	assert(hg_map_new_min(100, HG_MIN_SLOTS + 1) == NULL);
+	m = hg_map_new_min(100, 4);
+	assert(m != NULL && hg_map_slots(m) == 4);
+	for (unsigned i = 1; i <= 3; i++)
+		add(m, i);
+	assert(hg_map_slots(m) == 4 && hg_map_rebuilds(m) == 0);
+	add(m, 4);
+	assert(hg_map_slots(m) == 8 && hg_map_rebuilds(m) == 1);
+	for (unsigned i = 5; i <= 7; i++)
+		add(m, i);
+	assert(hg_map_slots(m) == 16 && hg_map_rebuilds(m) == 2);
+	check(m, 1, 7);
+	for (unsigned i = 1; i <= 5; i++)
+		drop(m, i);
+	fit(m);
+	assert(hg_map_slots(m) == 16 && hg_map_rebuilds(m) == 2);
+	drop(m, 6);
+	fit(m);
+	assert(hg_map_slots(m) == 4 && hg_map_rebuilds(m) == 3);
+	check(m, 7, 7);
+	/* A largest size below the smallest still gives one size. */
+	hg_map_destroy(m);
+	m = hg_map_new_min(2, 4);
+	assert(m != NULL && hg_map_slots(m) == 3 &&
+	    hg_map_grow_slots(m, 2) == 0);
 	hg_map_destroy(m);
 	m = hg_map_new(2);
 	assert(m != NULL);
@@ -53,6 +297,8 @@ main(void)
 	assert(hg_map_set(m, &a, 30));
 	assert(hg_map_get(m, &a, &p.last) && p.last == 30);
 	assert(!hg_map_set(m, &c, 40));
+	/* A map whose largest size is below the smallest has one size. */
+	assert(hg_map_slots(m) == 3 && hg_map_grow_slots(m, 3) == 0);
 	assert(hg_map_prune(m, 1, seen, &p) == 0);
 	assert(p.count == 1 && p.last == 20 && hg_map_floor(m) == 20);
 	assert(!hg_map_get(m, &b, NULL));
@@ -68,6 +314,212 @@ main(void)
 	digest("full", &a);
 	assert(!hg_map_set(m, &a, 99));
 	hg_map_destroy(m);
+	/* Short runs from the returned position cover every entry once. */
+	m = hg_map_new(100);
+	assert(m != NULL);
+	for (unsigned i = 1; i <= 100; i++) {
+		char t[16];
+		snprintf(t, sizeof t, "run%u", i);
+		digest(t, &a);
+		assert(hg_map_set(m, &a, i));
+	}
+	memset(&p, 0, sizeof p);
+	for (size_t pos = 0; pos < hg_map_slots(m);) {
+		size_t next = hg_map_visit_run(m, pos, 7, seen, &p);
+		assert(next > pos && next - pos <= 7);
+		pos = next;
+	}
+	assert(p.count == 100);
+	assert(hg_map_visit_run(m, hg_map_slots(m), 7, seen, &p) ==
+	    hg_map_slots(m));
+	assert(hg_map_visit_run(m, 0, SIZE_MAX, seen, &p) == hg_map_slots(m));
+	assert(p.count == 200);
+	hg_map_destroy(m);
+
+	/* Growth at three quarters, by doubling, up to the size for the
+	 * limit and no further; the largest size is today's 4/3 of the limit
+	 * and one, not a power of two. */
+	m = hg_map_new(5000);
+	assert(m != NULL && hg_map_slots(m) == 1024);
+	for (unsigned i = 1; i <= 768; i++)
+		add(m, i);
+	assert(hg_map_slots(m) == 1024 && hg_map_rebuilds(m) == 0);
+	/* Without room made first, an add past three quarters is refused. */
+	digest_n(769, &a);
+	assert(!hg_map_set(m, &a, 7690));
+	assert(hg_map_grow_slots(m, 768) == 0);
+	assert(hg_map_grow_slots(m, 769) == 2048);
+	assert(hg_map_grow_slots(m, 1537) == 4096);
+	assert(hg_map_grow_slots(m, 3073) == 6667);
+	assert(hg_map_grow_slots(m, 5000) == 6667);
+	assert(hg_map_grow_slots(m, 5001) == 6667);
+	hg_map_set_floor(m, 5);
+	add(m, 769);
+	assert(hg_map_slots(m) == 2048 && hg_map_rebuilds(m) == 1);
+	assert(hg_map_bytes(m) == sizeof *m + 2048 * 24);
+	/* Every entry, its generation, the count and the floor survive. */
+	check(m, 1, 769);
+	assert(hg_map_floor(m) == 5);
+	for (unsigned i = 770; i <= 5000; i++)
+		add(m, i);
+	assert(hg_map_slots(m) == 6667 && hg_map_rebuilds(m) == 3);
+	check(m, 1, 5000);
+	/* At the limit the map is full at its largest size. */
+	digest_n(5001, &a);
+	assert(!hg_map_set(m, &a, 1));
+	assert(hg_map_grow_slots(m, 5001) == 0);
+
+	/* Shrinking: not while an eighth full or more, then to the smallest
+	 * size at most a quarter full. */
+	for (unsigned i = 5000; i > 833; i--)
+		drop(m, i);
+	/* 6667 / 8 is 833. */
+	assert(hg_map_count(m) == 833 && hg_map_shrink_slots(m) == 0);
+	drop(m, 833);
+	/* 4096 is the smallest size whose quarter holds 832. */
+	assert(hg_map_shrink_slots(m) == 4096);
+	fit(m);
+	assert(hg_map_slots(m) == 4096 && hg_map_rebuilds(m) == 4);
+	check(m, 1, 832);
+	assert(hg_map_floor(m) == 5);
+	/* No flapping: from here it needs 3073 entries to grow, and fewer
+	 * than 512 to shrink. */
+	no_flap(m, 832);
+	assert(hg_map_slots(m) == 4096 && hg_map_rebuilds(m) == 4);
+	for (unsigned i = 833; i <= 3072; i++)
+		add(m, i);
+	assert(hg_map_slots(m) == 4096 && hg_map_rebuilds(m) == 4);
+	/* Full at 4096: one more grows it once, one fewer does not shrink
+	 * it back. */
+	no_flap(m, 3072);
+	assert(hg_map_slots(m) == 6667 && hg_map_rebuilds(m) == 5);
+	check(m, 1, 3072);
+	/* At 6667 with 832 left, one more and one fewer: it shrinks once and
+	 * stays. */
+	for (unsigned i = 3072; i > 832; i--)
+		drop(m, i);
+	assert(hg_map_slots(m) == 6667);
+	no_flap(m, 832);
+	assert(hg_map_slots(m) == 4096 && hg_map_rebuilds(m) == 6);
+	/* Down to a few: the smallest size. */
+	for (unsigned i = 832; i > 3; i--)
+		drop(m, i);
+	fit(m);
+	assert(hg_map_slots(m) == 1024);
+	check(m, 1, 3);
+	assert(hg_map_shrink_slots(m) == 0);
+	/* Empty, it stays at the smallest. */
+	for (unsigned i = 3; i > 0; i--)
+		drop(m, i);
+	assert(hg_map_shrink_slots(m) == 0 && hg_map_count(m) == 0);
+	hg_map_destroy(m);
+
+	/* A failed allocation for a larger map leaves the map as it was and
+	 * says so; so does one for a smaller map. */
+	m = hg_map_new(5000);
+	assert(m != NULL);
+	for (unsigned i = 1; i <= 768; i++)
+		add(m, i);
+	bytes = hg_map_bytes(m);
+	fail_alloc = 1;
+	assert(hg_map_rebuild_prepare(m, 2048) == -1);
+	assert(hg_map_reserve(m, 769) == -1);
+	assert(hg_map_slots(m) == 1024 && hg_map_bytes(m) == bytes);
+	assert(hg_map_rebuild_bytes(m) == bytes && hg_map_rebuilds(m) == 0);
+	check(m, 1, 768);
+	digest_n(769, &a);
+	assert(!hg_map_set(m, &a, 7690));
+	fail_alloc = 0;
+	assert(hg_map_reserve(m, 769) == 0 && hg_map_slots(m) == 2048);
+	add(m, 769);
+	for (unsigned i = 770; i <= 1600; i++)
+		add(m, i);
+	assert(hg_map_slots(m) == 4096);
+	for (unsigned i = 1600; i > 100; i--)
+		drop(m, i);
+	slots = hg_map_shrink_slots(m);
+	assert(slots == 1024);
+	fail_alloc = 1;
+	assert(hg_map_rebuild_prepare(m, slots) == -1);
+	fail_alloc = 0;
+	assert(hg_map_slots(m) == 4096);
+	check(m, 1, 100);
+	/* While a rebuild is prepared, the map serves from the old array and
+	 * both are counted. */
+	assert(hg_map_rebuild_prepare(m, slots) == 0);
+	assert(hg_map_slots(m) == 4096 && hg_map_bytes(m) == sizeof *m +
+	    4096 * 24);
+	assert(hg_map_rebuild_bytes(m) == sizeof *m + (4096 + 1024) * 24);
+	check(m, 1, 100);
+	free(hg_map_rebuild_commit(m));
+	assert(hg_map_slots(m) == 1024 && hg_map_rebuild_bytes(m) ==
+	    hg_map_bytes(m));
+	check(m, 1, 100);
+	hg_map_destroy(m);
+
+	/* Removal during a visit: the entries of each run are removed before
+	 * the next, as the walker retires them. A removal can move a later
+	 * entry back across the boundary, so it is skipped and kept; nothing
+	 * is read outside the array and the visit ends. */
+	m = hg_map_new(5000);
+	assert(m != NULL);
+	for (unsigned i = 1; i <= 3000; i++)
+		add(m, i);
+	{
+		struct remove_visit r;
+		size_t pos = 0, gone = 0;
+
+		while (pos < hg_map_slots(m)) {
+			r.n = 0;
+			pos = hg_map_visit_run(m, pos, 3, collect, &r);
+			for (unsigned k = 0; k < r.n; k++)
+				assert(hg_map_remove(m, &r.d[k], NULL));
+			gone += r.n;
+		}
+		assert(gone + hg_map_count(m) == 3000);
+		/* What was skipped is still there, and a second visit finds
+		 * it. */
+		assert(visit_from(m, 0, 3) == hg_map_count(m));
+	}
+	hg_map_destroy(m);
+
+	/* A visit resumed with a position from before a rebuild neither reads
+	 * outside the array nor misses its end. */
+	m = hg_map_new(5000);
+	assert(m != NULL);
+	for (unsigned i = 1; i <= 1500; i++)
+		add(m, i);
+	assert(hg_map_slots(m) == 2048);
+	{
+		size_t pos;
+
+		/* Larger: an old position inside the new array. */
+		pos = hg_map_visit_run(m, 0, 1500, seen, &p);
+		assert(pos == 1500);
+		for (unsigned i = 1501; i <= 1600; i++)
+			add(m, i);
+		assert(hg_map_slots(m) == 4096);
+		n = visit_from(m, pos, 7);
+		assert(n <= 1600);
+		/* Smaller: an old position past the new end, and one inside. */
+		pos = 4000;
+		for (unsigned i = 1600; i > 100; i--)
+			drop(m, i);
+		fit(m);
+		assert(hg_map_slots(m) == 1024);
+		assert(hg_map_visit_run(m, pos, 7, seen, &p) == 1024);
+		assert(visit_from(m, pos, 7) == 0);
+		assert(visit_from(m, 1000, 7) <= 100);
+		assert(visit_from(m, 0, 7) == 100);
+	}
+	hg_map_destroy(m);
+
+	/* The default limit, filled: the ladder ends at the largest size, the
+	 * longest rebuilds are timed, and lookups of absent digests end at
+	 * every size. */
+	timing(HG_DEFAULT_CAP_OBJECTS);
+	if (getenv("HOGAN_GEN_TIMING") != NULL)
+		timing(3600000);
 
 	set = hogan_tags_parse("green, blue", 11, 8, 64, &err);
 	assert(set != NULL && err == NULL);
@@ -95,5 +547,6 @@ main(void)
 	assert(hg_packed_decode(record, len, &packed, &n) == 0 && n == 0);
 	free(record);
 	hogan_tagset_free(set);
+	printf("hogan_generations_test: ok\n");
 	return (0);
 }

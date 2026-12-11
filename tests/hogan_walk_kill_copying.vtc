@@ -1,0 +1,91 @@
+vtest "hogan: a save refused because a walker kill expired its object first is a cancel, not a persistence failure"
+
+# test_save_gate holds the writer in its copy of /x, after it took the
+# save from the queue and before it looked at the object's flags. foo is
+# purged, and a pass (walk=kill) finds /x's tag set still queued and kills
+# it. Its OEV_EXPIRE marks it invalid (c_test_tag_invalid) and its free
+# waits for the copy (c_copy_wait). Let go, the writer finds the object
+# invalid and writes nothing for it: that counts in c_cancel, as a save
+# cancelled in the queue does, and not in c_persist_fail, which operators
+# are told to treat as a storage failure.
+
+server s1 {
+	rxreq
+	expect req.url == "/x"
+	txresp -hdr "X-Cache-Tags: foo" -body "old"
+	rxreq
+	expect req.url == "/x"
+	txresp -hdr "X-Cache-Tags: foo" -body "new"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,walk=kill,test_walk_now=${tmpdir}/now,test_save_gate=${tmpdir}/save" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.url ~ "^/purge/") {
+				if (hogan.invalidate("hogan",
+				    regsub(req.url, "^/purge/", ""))) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	} -start
+
+shell {touch ${tmpdir}/save}
+client c1 {
+	txreq -url "/x"
+	rxresp
+	expect resp.body == "old"
+} -run
+shell {
+	for n in $(seq 1 500); do
+		test -f ${tmpdir}/save.held && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
+client c1 {
+	txreq -url "/purge/foo"
+	rxresp
+	expect resp.status == 200
+} -run
+
+# The pass's own counts are published at its end, which may wait for the
+# copy too: the free runs on whichever thread lets go last, the walker or
+# the expiry thread. c_walk_killed is counted at the kill.
+shell {touch ${tmpdir}/now}
+vinyl v1 -expect HOGAN.hogan.c_walk_killed == 1
+vinyl v1 -expect HOGAN.hogan.c_test_tag_invalid == 1
+vinyl v1 -expect HOGAN.hogan.c_copy_wait == 1
+shell {rm ${tmpdir}/save}
+shell {
+	for n in $(seq 1 500); do
+		test -f ${tmpdir}/now.done && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.c_walk_pass == 1
+vinyl v1 -expect HOGAN.hogan.c_walk_stale_queued == 1
+vinyl v1 -expect HOGAN.hogan.c_persist == 0
+vinyl v1 -expect HOGAN.hogan.c_persist_fail == 0
+vinyl v1 -expect HOGAN.hogan.c_cancel == 1
+vinyl v1 -expect HOGAN.hogan.c_delete == 0
+
+client c1 {
+	txreq -url "/x"
+	rxresp
+	expect resp.body == "new"
+} -run
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vinyl v1 -expect HOGAN.hogan.c_persist_fail == 0

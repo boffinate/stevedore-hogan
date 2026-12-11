@@ -11,7 +11,11 @@ server s1 {
 	expect req.url == "/a"
 	barrier b_ready sync
 	barrier b_release sync
-	txresp -hdr "X-Cache-Tags: foo" -body "old"
+	# The refetch can ask for a connection before the first fetch has
+	# handed this one back, and then opens another; closing it makes the
+	# refetch always open a new one.
+	txresp -hdr "Connection: close" -hdr "X-Cache-Tags: foo" -body "old"
+	accept
 	rxreq
 	expect req.url == "/a"
 	txresp -hdr "X-Cache-Tags: foo" -body "new"

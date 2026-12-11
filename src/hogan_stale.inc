@@ -198,6 +198,9 @@ hogan_tag_stale(const struct vrt_ctx *ctx)
 	 * reach that mutex while holding an object lock. */
 	HSH_Ref(oc);
 	held = oc;
+#ifdef HOGAN_DEBUG
+	hogan_test_gate(sc->test_stale_gate);
+#endif
 
 	PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
 	uncertain = sc->tag_uncertain;

@@ -54,6 +54,7 @@ def main():
         output.write_text(json.dumps(evidence) + '\n')
     else:
         database, witness, ledger = Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4])
+        walk = sys.argv[5] if len(sys.argv) > 5 else 'off'
         evidence = json.loads(witness.read_text())
         spec = importlib.util.spec_from_file_location('audit', Path(__file__).resolve().parents[1] / 'tools/hogan_cleanup_verify.py')
         verify = importlib.util.module_from_spec(spec)
@@ -71,11 +72,13 @@ def main():
                 out.write(json.dumps(row) + '\n')
         store = verify.Store(database)
         try:
-            report = verify.audit(store, ledger, 'vtc-exact-audit')
+            report = verify.audit(store, ledger, 'vtc-exact-audit', walk)
         finally:
             store.close_all()
         print(json.dumps(report, sort_keys=True))
-        if not report['ok'] or report['invalidated_primaries'] != 2:
+        # Both objects left are purged: on disk and covered by the history,
+        # or, only where the audit was told the walker ran, gone.
+        if not report['ok'] or report['invalidated_primaries'] + report['purged_absent'] != 2:
             raise RuntimeError('actual Hogan store failed exact HTTP-witness audit')
 
 

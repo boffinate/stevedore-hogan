@@ -1,0 +1,102 @@
+vtest "hogan: a walker pass kills at most its bound of objects found in queued tag sets"
+
+# test_write_gate holds the writer's batch writes, so /a, /b and /c, all
+# with tag foo, are published with their tags only in queued tag sets.
+# (test_save_gate would hold the writer while it copies /a, and a free of
+# /a waits for that copy, so killing /a would hold the pass.) foo is purged. With test_walk_queued_max=1 the pass copies one
+# stale ID out of the queued sets, kills that one and counts the other
+# two as left for later. Once the writer goes on, the next pass finds
+# the other two in saved records and kills them.
+
+server s1 {
+	rxreq
+	txresp -hdr "X-Cache-Tags: foo" -body "old"
+	rxreq
+	txresp -hdr "X-Cache-Tags: foo" -body "old"
+	rxreq
+	txresp -hdr "X-Cache-Tags: foo" -body "old"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,walk=kill,test_walk_now=${tmpdir}/now,test_walk_queued_max=1,test_write_gate=${tmpdir}/wgate" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.url ~ "^/purge/") {
+				if (hogan.invalidate("hogan",
+				    regsub(req.url, "^/purge/", ""))) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	} -start
+
+shell {touch ${tmpdir}/wgate}
+client c1 {
+	txreq -url "/a"
+	rxresp
+	txreq -url "/b"
+	rxresp
+	txreq -url "/c"
+	rxresp
+} -run
+server s1 -wait
+shell {
+	for n in $(seq 1 500); do
+		test -f ${tmpdir}/wgate.held && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
+
+client c1 {
+	txreq -url "/purge/foo"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/purge/spare"
+	rxresp
+	expect resp.status == 200
+} -run
+
+shell {touch ${tmpdir}/now}
+shell {
+	for n in $(seq 1 500); do
+		test -f ${tmpdir}/now.done && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
+vinyl v1 -expect HOGAN.hogan.c_walk_pass == 1
+vinyl v1 -expect HOGAN.hogan.c_walk_stopped == 0
+vinyl v1 -expect HOGAN.hogan.c_walk_scanned == 0
+vinyl v1 -expect HOGAN.hogan.c_walk_stale_queued == 3
+vinyl v1 -expect HOGAN.hogan.c_walk_queued_left == 2
+vinyl v1 -expect HOGAN.hogan.c_walk_resolved == 1
+vinyl v1 -expect HOGAN.hogan.c_walk_killed == 1
+
+shell {rm ${tmpdir}/wgate ${tmpdir}/now.done}
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.g_objects == 2
+
+shell {touch ${tmpdir}/now}
+shell {
+	for n in $(seq 1 500); do
+		test -f ${tmpdir}/now.done && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
+vinyl v1 -expect HOGAN.hogan.c_walk_pass == 2
+vinyl v1 -expect HOGAN.hogan.c_walk_scanned == 2
+vinyl v1 -expect HOGAN.hogan.c_walk_stale_queued == 3
+vinyl v1 -expect HOGAN.hogan.c_walk_queued_left == 2
+vinyl v1 -expect HOGAN.hogan.c_walk_killed == 3
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.g_objects == 0

@@ -1,0 +1,62 @@
+vtest "hogan: walk= takes off, count, kill and on, and all but off need tags="
+
+# walk=count, walk=kill and walk=on start a walker in a store with tags=,
+# which makes no pass while nothing has been purged. walk=off and a store
+# without tags= start none. Any other value, and walk=count, walk=kill or
+# walk=on without tags=, are refused.
+
+vinyl v1 -jail "-jnone" -arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/h1,16M,tags=X-Cache-Tags,walk=count" \
+	-vcl { backend none none; } -start
+vinyl v1 -expect HOGAN.hogan.g_loaded == 1
+vinyl v1 -expect HOGAN.hogan.c_walk_pass == 0
+vinyl v1 -expect HOGAN.hogan.g_walk_running == 0
+vinyl v1 -expectexit 0
+vinyl v1 -stop
+
+vinyl v2 -jail "-jnone" -arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/h2,16M,tags=X-Cache-Tags,walk=off" \
+	-vcl { backend none none; } -start
+vinyl v2 -expect HOGAN.hogan.c_walk_pass == 0
+vinyl v2 -expectexit 0
+vinyl v2 -stop
+
+vinyl v5 -jail "-jnone" -arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/h5,16M,tags=X-Cache-Tags,walk=kill" \
+	-vcl { backend none none; } -start
+vinyl v5 -expect HOGAN.hogan.g_loaded == 1
+vinyl v5 -expect HOGAN.hogan.c_walk_pass == 0
+vinyl v5 -expect HOGAN.hogan.c_walk_killed == 0
+vinyl v5 -expect HOGAN.hogan.g_walk_running == 0
+vinyl v5 -expectexit 0
+vinyl v5 -stop
+
+vinyl v7 -jail "-jnone" -arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/h7,16M,tags=X-Cache-Tags,walk=on" \
+	-vcl { backend none none; } -start
+vinyl v7 -expect HOGAN.hogan.g_loaded == 1
+vinyl v7 -expect HOGAN.hogan.c_walk_pass == 0
+vinyl v7 -expect HOGAN.hogan.c_walk_retired == 0
+vinyl v7 -expect HOGAN.hogan.g_walk_running == 0
+vinyl v7 -expectexit 0
+vinyl v7 -stop
+
+shell -err -expect "walk must be off, count, kill or on" {
+	exec timeout 20 vinyld -F -n ${tmpdir}/v3 -a 127.0.0.1:0 -b none \
+	    -E ${libhogan} -s hogan=hogan,${tmpdir}/h3,16M,tags=X-Cache-Tags,walk=all
+}
+
+shell -err -expect "walk=count, walk=kill and walk=on need tags=" {
+	exec timeout 20 vinyld -F -n ${tmpdir}/v4 -a 127.0.0.1:0 -b none \
+	    -E ${libhogan} -s hogan=hogan,${tmpdir}/h4,16M,walk=count
+}
+
+shell -err -expect "walk=count, walk=kill and walk=on need tags=" {
+	exec timeout 20 vinyld -F -n ${tmpdir}/v6 -a 127.0.0.1:0 -b none \
+	    -E ${libhogan} -s hogan=hogan,${tmpdir}/h6,16M,walk=kill
+}
+
+shell -err -expect "walk=count, walk=kill and walk=on need tags=" {
+	exec timeout 20 vinyld -F -n ${tmpdir}/v8 -a 127.0.0.1:0 -b none \
+	    -E ${libhogan} -s hogan=hogan,${tmpdir}/h8,16M,walk=on
+}

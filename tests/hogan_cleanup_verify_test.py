@@ -18,7 +18,18 @@ spec.loader.exec_module(verify)
 
 
 class Fixture:
+    """faults: names of the changes to make to an otherwise exact store.
+
+    missing_history  blue's entry (9, not the newest) is not written
+    missing_newest   red's entry (10, the newest) is not written
+    walked           purged object 1 has no records at all
+    partial          purged object 1 has no metadata record
+    blue_carrier     object 3, with tag blue and an ID below blue's
+                     generation, is in the ledger and on disk
+    missing_whole, bad_length, bad_body, cancelled_primary: as named
+    """
     def __init__(self, directory, fault=None):
+        faults = {fault} if isinstance(fault, str) else set(fault or ())
         self.path = Path(directory) / 'store'
         self.ledger = Path(directory) / 'ledger.jsonl'
         self.lib = verify.rocksdb_library()
@@ -56,27 +67,32 @@ class Fixture:
             {'id': 12, 'state': 'cancelled', 'version': 'cancelled', 'tags': ['shared', 'cancel', 'third']},
             {'id': 13, 'state': 'failed', 'version': 'failed-save', 'tags': ['shared', 'failed', 'third', 'fourth']},
         ]
+        if 'blue_carrier' in faults:
+            self.items.append({'id': 3, 'state': 'retained', 'version': 'blue-old', 'tags': ['blue', 'third']})
         put('default', b'tag_gen_floor', bytes(8))
         put('default', b'tag_gen_high', (10).to_bytes(8, 'big'))
+        unwritten = {'blue' if 'missing_history' in faults else None, 'red' if 'missing_newest' in faults else None}
         for tag, generation in [('red', 10), ('blue', 9)]:
-            if fault != 'missing_history' or tag != 'blue':
+            if tag not in unwritten:
                 put('tag_gen', verify.digest(tag), generation.to_bytes(8, 'big'))
         for item in self.items:
             body = ('object:' + item['version']).encode()
             item['body_sha256'] = hashlib.sha256(body).hexdigest()
             oid = item['id'].to_bytes(8, 'big')
-            primary = item['state'] == 'retained' or fault == 'cancelled_primary' and item['state'] == 'cancelled'
-            if primary and not (fault == 'missing_whole' and item['id'] == 11):
-                meta = struct.pack('<IHHdfffId', 0x354d4748, 5, 0, 1.0, 3600, 0, 0, 0, 0.0)
-                put('meta', oid, meta)
+            primary = item['state'] == 'retained' or 'cancelled_primary' in faults and item['state'] == 'cancelled'
+            if primary and not ('missing_whole' in faults and item['id'] == 11 or
+                                'walked' in faults and item['id'] == 1):
+                if not ('partial' in faults and item['id'] == 1):
+                    meta = struct.pack('<IHHdfffId', 0x354d4748, 5, 0, 1.0, 3600, 0, 0, 0, 0.0)
+                    put('meta', oid, meta)
                 fixed = bytearray(64)
                 struct.pack_into('<IH', fixed, 0, 0x35464748, 5)
-                fixed[40:48] = (len(body) + (1 if fault == 'bad_length' and item['id'] == 11 else 0)).to_bytes(8, 'big')
+                fixed[40:48] = (len(body) + (1 if 'bad_length' in faults and item['id'] == 11 else 0)).to_bytes(8, 'big')
                 fixed[59] = 1
                 packed = b'\x01\x01' + len(item['tags']).to_bytes(2, 'big') + b''.join(sorted(verify.digest(t) for t in item['tags']))
                 put('fixed', oid, bytes(fixed) + packed)
                 attr = struct.pack('<IHHII', 0x35414748, 5, 0, 0, 0) + bytes(40)
-                put('body', oid, attr + (b'wrong-version' if fault == 'bad_body' and item['id'] == 11 else body))
+                put('body', oid, attr + (b'wrong-version' if 'bad_body' in faults and item['id'] == 11 else body))
         for handle in handles:
             self.column_family_handle_destroy(handle)
         self.close(db)
@@ -102,8 +118,10 @@ class Fixture:
                          {'type': 'generation', 'tag': 'blue', 'generation': 9}, *self.items]:
                 out.write(json.dumps(item) + '\n')
 
-    def run(self):
+    def run(self, walk=None):
         command = [sys.executable, str(Path(verify.__file__)), str(self.path), '--ledger', str(self.ledger), '--store-id', 'fixture-incarnation']
+        if walk is not None:
+            command += ['--walk', walk]
         process = subprocess.run(command, text=True, capture_output=True, timeout=20)
         if not process.stdout:
             raise AssertionError(process.stderr)
@@ -132,6 +150,57 @@ class AuditTests(unittest.TestCase):
                 code, report = Fixture(directory, fault).run()
                 self.assertEqual(code, 1, report)
                 self.assertIn(error, report['errors'])
+
+    def test_walker_store_passes_only_when_told(self):
+        # Object 1 is purged by red and gone; blue's entry is gone and no
+        # object on disk carries blue below 9.
+        for walk, errors in [('on', set()), ('kill', {'history_mismatch'}),
+                             ('count', {'history_mismatch', 'missing_primary'}),
+                             ('off', {'history_mismatch', 'missing_primary'}),
+                             (None, {'history_mismatch', 'missing_primary'})]:
+            with self.subTest(walk=walk), tempfile.TemporaryDirectory() as directory:
+                code, report = Fixture(directory, ('walked', 'missing_history')).run(walk)
+                self.assertEqual(set(report['errors']), errors, report)
+                self.assertEqual(code, 1 if errors else 0, report)
+                if not errors:
+                    self.assertEqual(report['purged_absent'], 1)
+                    self.assertEqual(report['history_retired'], 1)
+                    self.assertEqual(report['invalidated_primaries'], 0)
+                    self.assertEqual(report['valid_primaries'], 1)
+        with tempfile.TemporaryDirectory() as directory:
+            code, report = Fixture(directory, 'walked').run('kill')
+            self.assertEqual(code, 0, report)
+            self.assertEqual(report['purged_absent'], 1)
+            self.assertEqual(report['history_retired'], 0)
+
+    def test_walker_faults_cannot_pass(self):
+        for faults, walk, error in [
+                # An object on disk still carries blue below its generation.
+                (('blue_carrier', 'missing_history'), 'on', 'history_still_needed'),
+                (('missing_whole',), 'on', 'missing_primary'),
+                (('partial',), 'on', 'missing_primary'),
+                (('walked', 'missing_history'), 'kill', 'history_mismatch'),
+                (('cancelled_primary',), 'on', 'unexpected_primary')]:
+            with self.subTest(faults=faults, walk=walk), tempfile.TemporaryDirectory() as directory:
+                code, report = Fixture(directory, faults).run(walk)
+                self.assertEqual(code, 1, report)
+                self.assertIn(error, report['errors'])
+        with tempfile.TemporaryDirectory() as directory:
+            code, report = Fixture(directory, ('blue_carrier', 'missing_history')).run('on')
+            self.assertEqual(report['samples']['history_still_needed'],
+                             ['tag blue generation 9 is gone from the history, but object 3 on disk '
+                              'carries it below that generation'])
+            self.assertEqual(report['history_retired'], 0)
+        with tempfile.TemporaryDirectory() as directory:
+            code, report = Fixture(directory, 'missing_newest').run('on')
+            self.assertEqual(code, 2, report)
+            self.assertIn('high-water mark', report['fatal'])
+
+    def test_unknown_walk_is_refused(self):
+        fixture = self.fixture()
+        command = [sys.executable, str(Path(verify.__file__)), str(fixture.path), '--ledger', str(fixture.ledger),
+                   '--store-id', 'fixture-incarnation', '--walk', 'sometimes']
+        self.assertEqual(subprocess.run(command, capture_output=True, timeout=20).returncode, 2)
 
     def test_checkpoint_mismatch_is_fatal(self):
         fixture = self.fixture()

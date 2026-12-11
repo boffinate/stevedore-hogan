@@ -79,6 +79,23 @@ ifeq ($(HOGAN_DEBUG),1)
 DEBUG_DEFS	:= -DHOGAN_DEBUG
 endif
 
+# HOGAN_WALK_SUITE=off, count, kill or on builds hogan for running the
+# whole test suite with that walk= default in every store with tags=, a
+# short gap between passes and a purge history table that starts at 4
+# slots. For testing only; see scripts/docker-test.sh.
+ifeq ($(HOGAN_WALK_SUITE),off)
+DEBUG_DEFS	+= -DHOGAN_WALK_SUITE=HOGAN_WALK_OFF
+endif
+ifeq ($(HOGAN_WALK_SUITE),count)
+DEBUG_DEFS	+= -DHOGAN_WALK_SUITE=HOGAN_WALK_COUNT
+endif
+ifeq ($(HOGAN_WALK_SUITE),kill)
+DEBUG_DEFS	+= -DHOGAN_WALK_SUITE=HOGAN_WALK_KILL
+endif
+ifeq ($(HOGAN_WALK_SUITE),on)
+DEBUG_DEFS	+= -DHOGAN_WALK_SUITE=HOGAN_WALK_ON
+endif
+
 # NOT_IN_A_VMOD: hogan links into vinyld like a built-in stevedore and
 # needs the same view of the private headers (VSC_main.h for worker stats).
 ALL_CFLAGS	:= $(CFLAGS) $(DEBUG_DEFS) -std=gnu11 -fPIC -pthread \
@@ -119,7 +136,7 @@ $(BUILDDIR)/VSC_hogan.c $(BUILDDIR)/VSC_hogan.h: \
 $(BUILDDIR)/hogan_storage.o: $(HOGAN_SRCDIR)src/hogan_storage.c \
 	$(HOGAN_SRCDIR)src/hogan_api.h $(HOGAN_SRCDIR)src/hogan_tags.h \
 	$(HOGAN_SRCDIR)src/hogan_vary.h $(HOGAN_SRCDIR)src/hogan_purge.inc \
-	$(HOGAN_SRCDIR)src/hogan_stale.inc \
+	$(HOGAN_SRCDIR)src/hogan_stale.inc $(HOGAN_SRCDIR)src/hogan_walk.inc \
     $(BUILDDIR)/VSC_hogan.h $(FLAGS_STAMP)
 	$(CC) $(ALL_CFLAGS) -c -o $@ $<
 

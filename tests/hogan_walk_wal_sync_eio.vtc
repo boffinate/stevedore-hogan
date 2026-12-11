@@ -1,0 +1,110 @@
+vtest "hogan: a retiring walker whose real sync of the write-ahead log fails retires nothing"
+
+# Needs the fault shim of HOGAN_WAL_FAULTS=1. /x with tag foo is saved,
+# the origin changes, foo is purged and then a spare tag. Pass 1 kills /x
+# and its records are deleted. An untagged object is saved after that, so
+# the write-ahead log has a write not yet synced. Pass 2 is held at
+# scanned while the shim is armed to fail the next sync of a log file with
+# EIO; released, its own sync fails, and it stops with nothing retired,
+# though nothing carries foo any more.
+
+feature cmd {test -n "$HOGAN_WAL_FAULT_CONTROL" && test -n "$LD_PRELOAD"}
+
+server s1 {
+	rxreq
+	expect req.url == "/x"
+	txresp -hdr "X-Cache-Tags: foo" -body "old"
+	rxreq
+	expect req.url == "/u"
+	txresp -body "u"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,walk=on,test_walk_now=${tmpdir}/now,test_walk_gate=${tmpdir}/gate" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.url ~ "^/purge/") {
+				if (hogan.invalidate("hogan",
+				    regsub(req.url, "^/purge/", ""))) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	} -start
+
+logexpect l1 -v v1 -g raw {
+	expect * 0 Error "^hogan walk: sync of the write-ahead log failed: "
+} -start
+
+shell {test -n "$HOGAN_WAL_FAULT_CONTROL"; test ! -e "$HOGAN_WAL_FAULT_CONTROL"}
+client c1 {
+	txreq -url "/x"
+	rxresp
+	expect resp.body == "old"
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+client c1 {
+	txreq -url "/purge/foo"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/purge/spare"
+	rxresp
+	expect resp.status == 200
+} -run
+
+shell {touch ${tmpdir}/now}
+shell {
+	for n in $(seq 1 500); do
+		test -f ${tmpdir}/now.done && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
+vinyl v1 -expect HOGAN.hogan.c_walk_killed == 1
+vinyl v1 -expect HOGAN.hogan.c_walk_retired == 0
+vinyl v1 -expect HOGAN.hogan.c_delete == 1
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+client c1 {
+	txreq -url "/u"
+	rxresp
+	expect resp.body == "u"
+} -run
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_persist == 2
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+shell {mkdir ${tmpdir}/gate; touch ${tmpdir}/gate/scanned; rm ${tmpdir}/now.done; touch ${tmpdir}/now}
+shell {
+	for n in $(seq 1 500); do
+		test -f ${tmpdir}/gate/scanned.held && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
+shell {printf '%s\n%s\n' '${tmpdir}/hogan.db/' '${tmpdir}/wal-sync-eio-fired' >"$HOGAN_WAL_FAULT_CONTROL"}
+shell {rm ${tmpdir}/gate/scanned}
+shell {
+	for n in $(seq 1 500); do
+		test -f ${tmpdir}/now.done && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
+shell {test -f ${tmpdir}/wal-sync-eio-fired; test ! -e "$HOGAN_WAL_FAULT_CONTROL"}
+vinyl v1 -expect HOGAN.hogan.c_walk_pass == 2
+vinyl v1 -expect HOGAN.hogan.c_walk_stopped == 1
+vinyl v1 -expect HOGAN.hogan.c_walk_retired == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_history_entries == 2
+logexpect l1 -wait
+vinyl v1 -stop

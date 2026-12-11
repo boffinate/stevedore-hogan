@@ -17,6 +17,24 @@
 #                       AddressSanitizer and run the tests under it
 #   HOGAN_WAL_FAULTS    set to 1 to build the one-shot WAL-sync fault shim
 #                       and run selected fault fixtures sequentially
+#   HOGAN_WALK_SUITE    set to off, count, kill or on to build hogan with
+#                       that walk= value as the default for every store
+#                       with tags= (the shipped default is kill), and
+#                       0.1 s in place of 60 s as the shortest gap between
+#                       passes, so that walker passes run during the
+#                       tests; off runs every such store without a
+#                       walker. Every purge history table starts at 4
+#                       slots instead of 1,024 (a store's own
+#                       test_tag_history_min= still wins), so that tests
+#                       rebuild it as a matter of course, and each rebuild
+#                       prints "hogan: walk suite: history rebuilt" on the
+#                       child's stderr for counting. The build goes to
+#                       .work/hogan-walk-off for off,
+#                       .work/hogan-walk-suite for count,
+#                       .work/hogan-walk-kill for kill and
+#                       .work/hogan-walk-on for on (with -production
+#                       or -asan before -walk for those builds). For
+#                       testing only: the shipped default does not change.
 #   HOGAN_REBUILD_VINYL set to 1 to discard the cached Vinyl build
 #   HOGAN_IMAGE         image to use (default: see scripts/docker-image.sh)
 #   HOGAN_SHELL         set to 1 to get a shell in the container instead
@@ -74,6 +92,7 @@ exec docker run --rm \
     -e HOGAN_CFLAGS="${HOGAN_CFLAGS:-}" \
     -e HOGAN_ASAN="${HOGAN_ASAN:-0}" \
     -e HOGAN_WAL_FAULTS="${HOGAN_WAL_FAULTS:-0}" \
+    -e HOGAN_WALK_SUITE="${HOGAN_WALK_SUITE:-}" \
     -e HOGAN_DEBUG="${HOGAN_DEBUG:-1}" \
     -e HOGAN_REBUILD_VINYL="${HOGAN_REBUILD_VINYL:-0}" \
     "$IMAGE" sh -eu -c '
@@ -92,6 +111,28 @@ else
 		OUT=$W/hogan-production
 	fi
 	VTC_TIMEOUT=300
+fi
+if [ -n "$HOGAN_WALK_SUITE" ]; then
+	case "$HOGAN_WALK_SUITE" in
+	off)	WSFX=-walk-off ;;
+	count)	WSFX=-walk-suite ;;
+	kill)	WSFX=-walk-kill ;;
+	on)	WSFX=-walk-on ;;
+	*)
+		echo "HOGAN_WALK_SUITE must be off, count, kill or on" >&2
+		exit 2
+		;;
+	esac
+	if [ "$OUT" = /hogan ]; then
+		OUT=$W/hogan$WSFX
+	else
+		OUT=$OUT$WSFX
+	fi
+	if [ "$HOGAN_WALK_SUITE" = off ]; then
+		echo "=== walker suite: walk=off by default"
+	else
+		echo "=== walker suite: walk=$HOGAN_WALK_SUITE by default, 0.1 s between passes"
+	fi
 fi
 
 SRC=$W/vinyl-src$SFX
@@ -136,10 +177,11 @@ echo "=== building hogan$SFX"
 if [ -n "$HOGAN_CFLAGS" ]; then
 	make -B -C /hogan VINYLSRC="$SRC" VINYLBUILD="$BLD" O="$OUT" \
 	    ROCKSDB="$ROCKSDB" HOGAN_DEBUG="$HOGAN_DEBUG" \
-	    CFLAGS="$HOGAN_CFLAGS"
+	    HOGAN_WALK_SUITE="$HOGAN_WALK_SUITE" CFLAGS="$HOGAN_CFLAGS"
 else
 	make -B -C /hogan VINYLSRC="$SRC" VINYLBUILD="$BLD" O="$OUT" \
-	    ROCKSDB="$ROCKSDB" HOGAN_DEBUG="$HOGAN_DEBUG"
+	    ROCKSDB="$ROCKSDB" HOGAN_DEBUG="$HOGAN_DEBUG" \
+	    HOGAN_WALK_SUITE="$HOGAN_WALK_SUITE"
 fi
 
 if [ "$HOGAN_ASAN" = 1 ]; then
@@ -175,7 +217,8 @@ cd /hogan/tests
 if [ -n "$HOGAN_TESTS" ]; then
 	TESTS=$HOGAN_TESTS
 elif [ "$HOGAN_WAL_FAULTS" = 1 ]; then
-	TESTS="hogan_tags_wal_sync_eio.vtc hogan_restore_delete_eio.vtc"
+	TESTS="hogan_tags_wal_sync_eio.vtc hogan_restore_delete_eio.vtc
+	    hogan_walk_wal_sync_eio.vtc"
 else
 	TESTS=$(ls hogan_*.vtc)
 fi

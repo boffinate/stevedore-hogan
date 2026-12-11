@@ -22,13 +22,27 @@ Example header (replace every fingerprint and sequence with the described checkp
 {"id":25,"state":"failed","version":"failed/v0","body_sha256":"...","tags":["site","failed","example","fourth"]}
 ```
 
-IDs and generations are unsigned integers, never floating-point numbers. Each object attempt needs a distinct ID and exact origin body SHA-256. Tags are distinct RFC tokens; their cardinality is per object. A `retained` row requires all three primaries, with the exact tag set packed in its fixed record, even when its generation is invalidated. `deleted`, `cancelled` and `failed` require no primaries. A response carrying an object ID alone is a reservation witness, not a persistence acknowledgement; the ledger and audit must detect attempts that never committed.
+IDs and generations are unsigned integers, never floating-point numbers. Each object attempt needs a distinct ID and exact origin body SHA-256. Tags are distinct RFC tokens; their cardinality is per object. A `retained` row requires all three primaries, with the exact tag set packed in its fixed record, even when its generation is invalidated, unless the store ran with the walker (next section). `deleted`, `cancelled` and `failed` require no primaries. A response carrying an object ID alone is a reservation witness, not a persistence acknowledgement; the ledger and audit must detect attempts that never committed.
 
-Provide the complete expected retained history and independent floor/high values for the cut, including floor raises and duplicate purges. A lost nonmaximum generation must fail the audit. Do not infer expected invalidations from the inspected store's own surviving history. An empty history has no persisted floor/high records and uses zero in the ledger.
+Provide the complete expected retained history and independent floor/high values for the cut, including floor raises and duplicate purges. A lost nonmaximum generation must fail the audit, unless the store ran with `walk=on` and the walker could have retired it (next section). Do not infer expected invalidations from the inspected store's own surviving history. An empty history has no persisted floor/high records and uses zero in the ledger.
+
+## Stores run with the walker
+
+The background walker deletes things a ledger expects, so the audit must be told the store's `walk=` setting with `--walk off|count|kill|on` (`walk=` argument of `audit()` for test helpers). Give the strongest setting any run of the store used since the ledger began; a store with `tags=` that does not set `walk=` runs `kill`. The default is `off`, the strictest, so that a forgotten `--walk` can only make an audit fail, never let one pass that should not. `off` and `count` are held to every rule above: `count` deletes nothing.
+
+With `--walk kill` or `--walk on`, a `retained` object that the ledger's own purges cover (its ID is below the floor, or below the generation of one of its tags) may have all three primaries or none. Missing some but not all still fails as `missing_primary`, and so does a missing object that no purge covers. The report counts the purged objects found gone in `purged_absent`.
+
+With `--walk on`, an entry of the ledger's history may also be gone from `tag_gen`, but only if the walker could have retired it:
+
+- it is not the newest entry: an entry at the ledger's `high` generation must be there, and the stored high-water mark must still equal the ledger's `high` and the highest generation left;
+- no other generation for the same tag is in the store in its place;
+- no object left in the store carries the tag with an ID below the entry's generation. Such an object would be served again once the entry is gone, so its presence fails the audit as `history_still_needed`, naming the tag, the generation and the lowest such object ID.
+
+The report counts the entries found gone in this way in `history_retired`. Everything else is checked as without the walker: an object the ledger marks `deleted`, `cancelled` or `failed` that is on disk still fails as `unexpected_primary`, and an entry in the store that the ledger does not have still fails as `history_mismatch`. With `--walk kill`, every entry must still be there.
 
 ## Results and limits
 
-The header's `boundary` must be `intermediate` or `covered` and is copied to the report; both are checked the same way. The audit fails on missing whole objects, unexpected primaries, malformed records, fixed-record tags that differ from the ledger, body/version hash mismatches, fixed/body length mismatches, checkpoint mismatch or history mismatch. A ledger header may still carry `index_enabled`; the verifier ignores it.
+The header's `boundary` must be `intermediate` or `covered` and is copied to the report; both are checked the same way. The audit fails on missing whole objects, unexpected primaries, malformed records, fixed-record tags that differ from the ledger, body/version hash mismatches, fixed/body length mismatches, checkpoint mismatch, history mismatch, or a retired entry still needed. A ledger header may still carry `index_enabled`; the verifier ignores it. The report names the `walk` setting it was given.
 
 `invalidated_primaries` counts retained primary objects covered by the floor or a generation. `valid_primaries` means generation-valid only; it does not validate TTL, bans, stored HTTP headers, URL hashes or actual delivered bytes. Those need the versioned HTTP witness and recovery tests.
 
@@ -38,7 +52,7 @@ Run the audit with:
 
 ```sh
 HOGAN_ROCKSDB_LIB=/hogan/.work/rocksdb/$(cat /hogan/.work/rocksdb/current)/tools/librocksdb.so \
-  python3 -I tools/hogan_cleanup_verify.py /data/store.db --store-id node-a/rebuild-42 --ledger /evidence/ledger.jsonl
+  python3 -I tools/hogan_cleanup_verify.py /data/store.db --store-id node-a/rebuild-42 --ledger /evidence/ledger.jsonl --walk kill
 ```
 
 Exit 0 means all declared checks passed, 1 means logical mismatches, and 2 means the audit could not establish its prerequisites or parse the data. Preserve the full JSON and its ledger/checkpoint hashes, including failures. The verifier's bounded SQLite cache keeps memory independent of the object population; allow temporary disk proportional to the exact ledger and primary rows.

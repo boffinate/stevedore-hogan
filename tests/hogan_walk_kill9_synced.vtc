@@ -1,0 +1,129 @@
+vtest "hogan: kill -9 while a retiring walker pass is held at synced, and a restart"
+
+# /a and /b with tag foo are saved, foo is purged and then a spare tag.
+# Pass 1 kills both and retires nothing, since both still carried foo when
+# it looked; their records are deleted. Pass 2 finds foo carried by nothing
+# and is held at synced. kill -9 there and a restart: the loader finds no
+# record of either object, the entry is still there, both requests get
+# the new bodies, and a later pass retires the entry.
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: foo" -body "a-old"
+	rxreq
+	expect req.url == "/b"
+	txresp -hdr "X-Cache-Tags: foo" -body "b-old"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,walk=on,test_walk_now=${tmpdir}/now,test_walk_gate=${tmpdir}/gate" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.url ~ "^/purge/") {
+				if (hogan.invalidate("hogan",
+				    regsub(req.url, "^/purge/", ""))) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	} -start
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "a-old"
+	txreq -url "/b"
+	rxresp
+	expect resp.body == "b-old"
+} -run
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_persist == 2
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+client c1 {
+	txreq -url "/purge/foo"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/purge/spare"
+	rxresp
+	expect resp.status == 200
+} -run
+
+shell {touch ${tmpdir}/now}
+shell {
+	for n in $(seq 1 500); do
+		test -f ${tmpdir}/now.done && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
+vinyl v1 -expect HOGAN.hogan.c_walk_killed == 2
+vinyl v1 -expect HOGAN.hogan.c_walk_retired == 0
+vinyl v1 -expect HOGAN.hogan.c_delete == 2
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.g_objects == 0
+
+shell {mkdir ${tmpdir}/gate; touch ${tmpdir}/gate/synced; rm ${tmpdir}/now.done; touch ${tmpdir}/now}
+shell {
+	for n in $(seq 1 500); do
+		test -f ${tmpdir}/gate/synced.held && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
+vinyl v1 -expect HOGAN.hogan.g_walk_running == 1
+vinyl v1 -expect HOGAN.hogan.c_walk_retired == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_history_entries == 2
+
+shell {kill -9 $(pgrep -P ${v1_pid})}
+vinyl v1 -wait-stopped
+shell {rm -rf ${tmpdir}/gate ${tmpdir}/now ${tmpdir}/now.done}
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: foo" -body "a-new"
+	rxreq
+	expect req.url == "/b"
+	txresp -hdr "X-Cache-Tags: foo" -body "b-new"
+} -start
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.g_loaded == 1
+vinyl v1 -expect HOGAN.hogan.c_restored == 0
+vinyl v1 -expect HOGAN.hogan.c_restore_skip == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_history_entries == 2
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "a-new"
+	txreq -url "/b"
+	rxresp
+	expect resp.body == "b-new"
+} -run
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_persist == 2
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+shell {touch ${tmpdir}/now}
+shell {
+	for n in $(seq 1 500); do
+		test -f ${tmpdir}/now.done && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
+vinyl v1 -expect HOGAN.hogan.c_walk_pass == 1
+vinyl v1 -expect HOGAN.hogan.c_walk_stopped == 0
+vinyl v1 -expect HOGAN.hogan.c_walk_stale == 0
+vinyl v1 -expect HOGAN.hogan.c_walk_retired == 1
+vinyl v1 -expect HOGAN.hogan.g_tag_history_entries == 1
+vinyl v1 -expectexit 0x40

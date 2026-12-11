@@ -111,4 +111,10 @@ vinyl v1 -expect HOGAN.hogan.c_delete == 2
 vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
 vinyl v1 -expect HOGAN.hogan.c_persist_fail == 0
 vinyl v1 -stop
-shell {python3 -I ${testdir}/hogan_cap_ledger.py ${tmpdir}/hogan.db ${tmpdir}/cap-ledger.jsonl}
+# The store ran with the default walk= setting, which the ledger check must
+# be told.
+shell {
+	walk=$HOGAN_WALK_SUITE
+	test -n "$walk" || walk=kill
+	python3 -I ${testdir}/hogan_cap_ledger.py ${tmpdir}/hogan.db ${tmpdir}/cap-ledger.jsonl cap $walk
+}

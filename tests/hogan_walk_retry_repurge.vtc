@@ -1,0 +1,124 @@
+vtest "hogan: the retry of an entry held back by a fetch reads the entry's generation afresh"
+
+# A fetch for /f is held at the origin. foo is purged and then spare1, and
+# a pass keeps foo's entry for the running fetch. /y with tag foo is then
+# fetched and saved, the origin changes, and foo is purged again, then
+# spare2: foo's entry now has a generation newer than the pass. The fetch
+# is released and refused. The once-a-second retry must judge foo by its
+# new generation and keep it; judged by the one the pass saw, it would go
+# once the fetch is over, and /y would be fresh again. Nothing is retired,
+# and a request for /y gets the newest body.
+
+barrier b_ready cond 2
+barrier b_release cond 2
+
+server s1 {
+	rxreq
+	expect req.url == "/f"
+	barrier b_ready sync
+	barrier b_release sync
+	txresp -hdr "X-Cache-Tags: foo" -body "f"
+} -start
+
+server s2 {
+	rxreq
+	expect req.url == "/y"
+	txresp -hdr "X-Cache-Tags: foo" -body "v2"
+	rxreq
+	expect req.url == "/y"
+	txresp -hdr "X-Cache-Tags: foo" -body "v3"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,walk=on,test_walk_now=${tmpdir}/now" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.url ~ "^/purge/") {
+				if (hogan.invalidate("hogan",
+				    regsub(req.url, "^/purge/", ""))) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+			# The refused fetch is not tried again.
+			if (req.url == "/f" && req.restarts > 0) {
+				return (synth(503));
+			}
+			if (req.url == "/y") {
+				set req.backend_hint = s2;
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	} -start
+
+client cfetch {
+	txreq -url "/f"
+	rxresp
+	expect resp.status == 503
+} -start
+barrier b_ready sync
+
+client c1 {
+	txreq -url "/purge/foo"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/purge/spare1"
+	rxresp
+	expect resp.status == 200
+} -run
+
+shell {touch ${tmpdir}/now}
+shell {
+	for n in $(seq 1 500); do
+		test -f ${tmpdir}/now.done && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
+vinyl v1 -expect HOGAN.hogan.c_walk_pass == 1
+vinyl v1 -expect HOGAN.hogan.c_walk_stopped == 0
+vinyl v1 -expect HOGAN.hogan.c_walk_held_fetch == 1
+vinyl v1 -expect HOGAN.hogan.c_walk_retired == 0
+
+client c1 {
+	txreq -url "/y"
+	rxresp
+	expect resp.body == "v2"
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+client c1 {
+	txreq -url "/purge/foo"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/purge/spare2"
+	rxresp
+	expect resp.status == 200
+} -run
+vinyl v1 -expect HOGAN.hogan.g_tag_history_entries == 3
+
+barrier b_release sync
+client cfetch -wait
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_tag_reject == 1
+
+# Long enough for two retries after the fetch is over.
+delay 2.5
+vinyl v1 -expect HOGAN.hogan.c_walk_retries > 0
+vinyl v1 -expect HOGAN.hogan.c_walk_retired_late == 0
+vinyl v1 -expect HOGAN.hogan.c_walk_retired == 0
+vinyl v1 -expect HOGAN.hogan.c_walk_pass == 1
+vinyl v1 -expect HOGAN.hogan.g_tag_history_entries == 3
+
+client c1 {
+	txreq -url "/y"
+	rxresp
+	expect resp.body == "v3"
+} -run
+server s2 -wait
