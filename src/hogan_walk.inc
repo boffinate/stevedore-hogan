@@ -2,15 +2,16 @@
 /* The walker: one thread for each store with tags= that from time to time
  * makes a pass over the store. A pass reads every saved tag record in
  * fixed and every tag set still queued for saving, compares their tags
- * with the purge history, and then looks at each history entry to see
- * whether any object the pass found still needs it. With walk=count it
- * only counts: it takes no reference, kills nothing, removes no entry and
- * writes nothing. With walk=kill it also kills the objects it finds stale,
- * as a hit check would; it still removes no entry and writes nothing
+ * with the purge history, and with walk=count and walk=on then looks at
+ * each history entry to see whether any object the pass found still needs
+ * it. With walk=count it only counts: it takes no reference, kills
+ * nothing, removes no entry and writes nothing. With walk=kill it kills
+ * the objects it finds stale, as a hit check would, and does not look at
+ * the history at all, since it would remove nothing; it writes nothing
  * itself, and the records of a killed object are deleted by
  * hogan_objfree() once its last reference is gone, as after any kill.
- * With walk=on it also retires the entries no object needs any more:
- * removes them from tag_gen and from the history in RAM.
+ * With walk=on it kills too, and also retires the entries no object needs
+ * any more: removes them from tag_gen and from the history in RAM.
  *
  * A pass begins in one hold of tag_order_mtx, in which it notes the cut,
  * the next ID to be drawn, takes a RocksDB snapshot and looks at the
@@ -1327,11 +1328,13 @@ hogan_walk_held_unique(struct hogan_walk *w)
 	w->nheld = n;
 }
 
-/* Looks at every history entry, in short holds of tag_order_mtx that give
- * way to a waiting thread, and counts those the pass would drop; with
- * walk=on it drops them. An entry that a purge's trim or a removal moves
- * between two holds can be looked at twice or not at all: one not looked
- * at is kept. After a rebuild the look begins again (hogan_walk_rebuilt()).
+/* With walk=count and walk=on: looks at every history entry, in short
+ * holds of tag_order_mtx that give way to a waiting thread, and counts
+ * those the pass would drop; with walk=on it drops them. An entry that a
+ * purge's trim or a removal moves between two holds can be looked at twice
+ * or not at all: one not looked at is kept, for the pass that follows one
+ * that retired anything (hogan_walk_next()). After a rebuild the look
+ * begins again (hogan_walk_rebuilt()).
  * With walk=on the writer must first have written everything queued
  * before the pass began, and the write-ahead log be synced (see the top of
  * this file); a pass that clears nothing retires nothing and need not
@@ -1430,6 +1433,7 @@ static void
 hogan_walk_publish(const struct hogan_walk *w, double len)
 {
 	struct hogan_sc *sc = w->sc;
+	char entries[96];
 
 	HSTAT_ADD(sc, c_walk_pass, 1);
 	if (w->clears_nothing)
@@ -1454,16 +1458,20 @@ hogan_walk_publish(const struct hogan_walk *w, double len)
 	sc->stats->g_walk_history_held_us = w->history_held_us;
 	sc->stats->g_walk_history_paused_us = w->history_paused_us;
 	__atomic_store_n(&sc->stats->g_walk_running, 0, __ATOMIC_RELEASE);
+	entries[0] = '\0';
+	if (sc->walk != HOGAN_WALK_KILL)
+		bprintf(entries, "; entries: %ju would be retired, %ju held "
+		    "by a fetch", (uintmax_t)w->would_retire,
+		    (uintmax_t)w->held_fetch);
 	hogan_walk_log(w, w->error ? SLT_Error : SLT_Debug,
 	    "hogan walk: %ju records in %.3f s; stale: %ju "
 	    "(%ju below the floor, %ju queued, %ju queued left for later, "
-	    "%ju not in the registry); killed: %ju; tags not cleared: %zu; "
-	    "entries: %ju would be retired, %ju held by a fetch%s%s",
+	    "%ju not in the registry); killed: %ju; tags not cleared: %zu"
+	    "%s%s%s",
 	    (uintmax_t)w->scanned, len, (uintmax_t)w->stale,
 	    (uintmax_t)w->stale_floor, (uintmax_t)w->stale_queued,
 	    (uintmax_t)w->queued_left, (uintmax_t)w->unresolved,
-	    (uintmax_t)w->killed, w->set.count,
-	    (uintmax_t)w->would_retire, (uintmax_t)w->held_fetch,
+	    (uintmax_t)w->killed, w->set.count, entries,
 	    w->clears_nothing ? "; clears nothing: " : "",
 	    w->clears_nothing ? w->why : "");
 	/* A line of its own: VSL cuts records at vsl_reclen, and the one
@@ -1505,7 +1513,10 @@ hogan_walk_pass(struct hogan_walk *w)
 		hogan_walk_scan(w, snap);
 	rocksdb_release_snapshot(sc->db, snap);
 	HOGAN_WALK_GATE(sc, "scanned");
-	if (!w->stopped)
+	/* walk=kill never retires, so its look would only count, and in a
+	 * store purged for a long time it takes tag_order_mtx hundreds of
+	 * times a pass, each time behind purges and fetch starts. */
+	if (!w->stopped && sc->walk != HOGAN_WALK_KILL)
 		hogan_walk_settle(w, fence);
 	if (w->stopped || w->clears_nothing)
 		w->nheld = 0;
@@ -1533,7 +1544,10 @@ hogan_walk_pass(struct hogan_walk *w)
  * A pass is due when a purge has been acknowledged since the last pass
  * began, which gives it a generation at or above that pass's cut, or when
  * the last pass found a tag still carried or killed an object, which a
- * later pass has to see gone. It waits for the larger of walk_base and
+ * later pass has to see gone, or when the last pass retired an entry: a
+ * removal can move an entry the look had not reached to a slot it had
+ * passed (see hogan_walk_settle()), and with no purge to follow such an
+ * entry would stay until the next one. It waits for the larger of walk_base and
  * HOGAN_WALK_SLOW times the last pass's length, less the time its look at
  * the history waited for tag_order_mtx or gave way, from the end of that
  * pass. A pass due only for the second reason that neither killed nor
@@ -1593,7 +1607,8 @@ hogan_walk_next(struct hogan_walk *w)
 		w->backoff = 1;
 	else if (!purged && w->backoff < HOGAN_WALK_BACKOFF_MAX)
 		w->backoff *= 2;
-	w->confirm = w->set.count > 0 || w->clears_nothing || w->killed > 0;
+	w->confirm = w->set.count > 0 || w->clears_nothing || w->killed > 0 ||
+	    w->retired > 0;
 	return (hogan_closing(sc));
 }
 

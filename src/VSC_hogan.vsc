@@ -1014,16 +1014,18 @@
 
 	Entries purged before the pass began, carried by no object the pass
 	found, below every running fetch's reservation, and not the newest.
-	With walk=on the pass removes them (c_walk_retired); otherwise
-	nothing is removed.
+	Counted with walk=count and walk=on only: a walk=kill pass does not
+	look at the history. With walk=on the pass removes them
+	(c_walk_retired); with walk=count nothing is removed.
 
 .. vinyl_vsc:: c_walk_held_fetch
 	:type:	counter
 	:level:	info
 	:oneliner:	History entries kept only because a fetch older than the purge still runs
 
-	With walk=on such entries are tried again once a second, without a
-	new scan, until they are removed or the next pass begins.
+	Counted with walk=count and walk=on only. With walk=on such entries
+	are tried again once a second, without a new scan, until they are
+	removed or the next pass begins.
 
 .. vinyl_vsc:: c_walk_retired
 	:type:	counter
@@ -1094,7 +1096,8 @@
 	The hold at the
 	start of the pass is g_walk_last_start_us; the once-a-second retry of
 	entries held back by a fetch is not counted. Every new object ID, tag
-	registration and purge waits for that lock.
+	registration and purge waits for that lock. 0 with walk=kill, whose
+	passes do not look at the history.
 
 .. vinyl_vsc:: g_walk_history_us
 	:type:	gauge
@@ -1108,7 +1111,9 @@
 	g_walk_history_paused_us the pauses for threads that waited for it;
 	the rest is the walker waiting for the lock itself, as behind purges,
 	which hold it across a synced write. The time to the next
-	pass is reckoned without the pauses and the waits.
+	pass is reckoned without the pauses and the waits. This gauge and the
+	two below are 0 with walk=kill, whose passes do not look at the
+	history.
 
 .. vinyl_vsc:: g_walk_history_held_us
 	:type:	gauge

@@ -42,6 +42,11 @@ client c1 {
 	expect resp.body == "a-1"
 	txreq -url "/fill/1"
 	rxresp
+} -run
+# An object that is not saved yet cannot be evicted, and the second fill
+# does not fit beside the first.
+vinyl v1 -expect HOGAN.hogan.c_persist == 2
+client c1 {
 	txreq -url "/fill/2"
 	rxresp
 } -run

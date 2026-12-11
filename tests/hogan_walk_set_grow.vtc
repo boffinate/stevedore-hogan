@@ -2,7 +2,8 @@ vtest "hogan: the walker's set of tags not cleared grows past its first size and
 
 # /m carries t01 .. t60 and /n carries u01 .. u40 and t01 .. t10 again.
 # All 100 distinct tags are purged, then z1, z2 and z3, which nobody
-# carries. Kills are off. The set of tags not cleared starts with 64
+# carries. walk=count kills nothing and, unlike walk=kill, looks at the
+# history. The set of tags not cleared starts with 64
 # slots and grows at 49 tags and again at 97, so a pass that finds 100
 # has grown it twice. It must count exactly the 100, and exactly z1 and
 # z2 as entries it would retire (z3 is the newest, which is kept).
@@ -18,7 +19,7 @@ server s1 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,walk=kill,test_walk_nokill=1,test_walk_now=${tmpdir}/now" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,walk=count,test_walk_now=${tmpdir}/now" \
 	-vcl+backend {
 		import hogan from "${vmodhogan}";
 

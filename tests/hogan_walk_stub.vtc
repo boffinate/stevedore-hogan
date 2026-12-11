@@ -4,6 +4,8 @@ vtest "hogan: a walker pass kills a purged object that was evicted to a stub"
 # of them out of the 1M store whole, leaving stubs (g_stub 2). foo is
 # purged and one pass kills /x from its stub: it is deleted and the stub
 # goes, and /push1, also a stub, stays. A request for /x gets the new body.
+# unused, which no object carries, is purged first, so that a look at the
+# history would find an entry to count.
 
 server s1 {
 	rxreq
@@ -66,6 +68,9 @@ vinyl v1 -expect HOGAN.hogan.g_stub == 2
 vinyl v1 -expect HOGAN.hogan.g_objects == 3
 
 client c1 {
+	txreq -url "/purge/unused"
+	rxresp
+	expect resp.status == 200
 	txreq -url "/purge/foo"
 	rxresp
 	expect resp.status == 200
@@ -89,6 +94,12 @@ vinyl v1 -expect HOGAN.hogan.c_delete == 1
 vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
 vinyl v1 -expect HOGAN.hogan.g_stub == 1
 vinyl v1 -expect HOGAN.hogan.g_objects == 2
+# walk=kill does not look at the history: the entry of unused, which no
+# object needs, is not counted, and the look's gauges stay at 0.
+vinyl v1 -expect HOGAN.hogan.g_tag_history_entries == 3
+vinyl v1 -expect HOGAN.hogan.c_walk_would_retire == 0
+vinyl v1 -expect HOGAN.hogan.g_walk_history_us == 0
+vinyl v1 -expect HOGAN.hogan.g_walk_order_max_us == 0
 
 client c1 {
 	txreq -url "/x"

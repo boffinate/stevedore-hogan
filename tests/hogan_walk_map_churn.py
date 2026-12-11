@@ -136,7 +136,9 @@ def main():
 
     fields = ["g_tag_history_entries", "g_tag_history_bytes",
               "c_tag_history_rebuild", "g_tag_history_peak_bytes",
-              "c_walk_pass", "c_walk_retired", "c_walk_killed"]
+              "c_walk_pass", "c_walk_retired", "c_walk_killed",
+              "c_walk_stopped", "c_walk_held_fetch", "g_walk_last_ms",
+              "g_walk_history_us", "g_walk_history_paused_us"]
     deadline = time.monotonic() + 30
     v = stats(name, fields)
     while v.get("g_tag_history_entries") != 1 and time.monotonic() < deadline:

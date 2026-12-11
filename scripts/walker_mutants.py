@@ -215,6 +215,20 @@ MUTANTS = {
           "\t    (!w->last_full || 0) && wait > HOGAN_WALK_FULL_WAIT)\n")],
         ["hogan_walk_gap_full_on.vtc"]),
 
+    # An entry the look skipped stays until the next purge; nothing is
+    # forgotten, and the body run fails only on its wait for the pass.
+    "walk_confirm_retired": ("gate", "no pass follows one that retired",
+        [(WALK, "\tw->confirm = w->set.count > 0 || w->clears_nothing || w->killed > 0 ||\n\t    w->retired > 0;\n",
+          "\tw->confirm = w->set.count > 0 || w->clears_nothing || w->killed > 0;\n")],
+        ["hogan_walk_confirm_retired.vtc"]),
+
+    # Cost only: a walk=kill pass that looks at the history forgets
+    # nothing, so the body runs cannot fail.
+    "walk_kill_look": ("gate", "walk=kill does not look at the history",
+        [(WALK, "\tif (!w->stopped && sc->walk != HOGAN_WALK_KILL)\n",
+          "\tif (!w->stopped)\n")],
+        ["hogan_walk_stub.vtc"]),
+
     "walk_r8_unready": ("equivalent", "R8: startup not ready, checked at retirement only",
         [(WALK, "\telse if (sc->tag_startup_unready)\n",
           "\telse if (sc->tag_startup_unready && !order)\n")],

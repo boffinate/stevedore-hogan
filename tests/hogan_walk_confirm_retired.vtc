@@ -1,0 +1,45 @@
+vtest "hogan: a pass that retired a history entry is followed by one more pass, and that by none"
+
+# Removing entries can move one the look had not reached to a slot it had
+# passed, and after the last purge only another pass finds it. Timed
+# passes with a base gap of 2 s (test_walk_interval). Two purges of tags
+# no object carries: the first pass retires the older entry and keeps the
+# newest. No purge follows, so the second pass is due only because the
+# first retired something; it retires nothing, so no third comes.
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,walk=on,test_walk_interval=2000" \
+	-vcl {
+		import hogan from "${vmodhogan}";
+		backend none none;
+		sub vcl_recv {
+			if (req.url ~ "^/purge/") {
+				if (hogan.invalidate("hogan",
+				    regsub(req.url, "^/purge/", ""))) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+	} -start
+
+client c1 {
+	txreq -url "/purge/t1"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/purge/t2"
+	rxresp
+	expect resp.status == 200
+} -run
+
+shell {sh ${testdir}/hogan_stat.sh ${v1_name} c_walk_pass 1}
+vinyl v1 -expect HOGAN.hogan.c_walk_retired == 1
+vinyl v1 -expect HOGAN.hogan.g_tag_history_entries == 1
+
+shell {sh ${testdir}/hogan_stat.sh ${v1_name} c_walk_pass 2}
+vinyl v1 -expect HOGAN.hogan.c_walk_retired == 1
+
+delay 6
+vinyl v1 -expect HOGAN.hogan.c_walk_pass == 2
+vinyl v1 -expect HOGAN.hogan.g_tag_history_entries == 1
