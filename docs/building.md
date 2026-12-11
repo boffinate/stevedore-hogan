@@ -85,6 +85,8 @@ HOGAN_VMOD_DIR=/hogan/.work/hogan-production \
 
 The arguments are RAM size, prefilled objects, duration in seconds, requested purges per second and mode. For historical comparability, `hogan` mode explicitly uses `walk=off` unless the RAM argument includes `walk=`, for example `256M,walk=kill`. The script otherwise defaults to the debug library at `/hogan/libhogan.so`. A short local run checks behaviour; use the [qualification harness](../qualification/README.md) for recorded remote experiments.
 
+For a fetch-start comparison, set `HOGAN_LOAD_MISS_READS=1` so each reader requests a fresh URL, and `HOGAN_LOAD_WRITERS=0` to remove the separate insertion stream. `HOGAN_LOAD_READERS` defaults to 12 and `HOGAN_LOAD_WRITERS` to 2. With `hogan` mode, `HOGAN_LOAD_PURGE_TAG_PREFIX=unused-` makes each purge use a distinct unrelated tag instead of `site`. Reader traffic is closed-loop: a faster cache receives more requests, so compare throughput as well as latency and actual purge completion rate.
+
 ## Install and load
 
 The Makefile’s `install` target installs the extension under `PREFIX/lib` and the VMOD under `VMODDIR`, which defaults to `PREFIX/lib/vinyl/vmods`. Run it inside the prepared build environment, using the same source, build and RocksDB directories as the build. For example, to stage the production libraries under `.work/package/`:

@@ -294,7 +294,7 @@
  * rebuild it smaller, in every test. */
 #define HOGAN_HISTORY_MIN	4
 #else
-#define HOGAN_WALK_DEFAULT	HOGAN_WALK_KILL
+#define HOGAN_WALK_DEFAULT	HOGAN_WALK_ON
 #define HOGAN_WALK_BASE		60.0
 #define HOGAN_HISTORY_MIN	0
 #endif
@@ -309,6 +309,8 @@
  * writer's queue or more objects in the expiry thread's inbox. Each kill
  * becomes a delete record of 120 bytes that queue= does not count. */
 #define HOGAN_WALK_BACKLOG	4096
+/* The most history entries retained for a running fetch. */
+#define HOGAN_WALK_HELD_MAX	65536
 
 static const char hogan_bans_key[] = "bans";
 static const char hogan_ban_prefix[] = "ban+";
@@ -627,6 +629,7 @@ struct hogan_sc {
 	char			*test_walk_record_corrupt;
 	uint64_t		test_walk_iter_fail;
 	size_t			test_walk_queued_max;
+	size_t			test_walk_held_max;
 	unsigned		test_walk_backlog;
 	char			*test_walk_kill_id;
 	char			*test_insert_gate;
@@ -637,6 +640,7 @@ struct hogan_sc {
 	char			*test_free_gate;
 	char			*test_write_step;
 	size_t			test_tag_trim;
+	char			*test_tag_trim_gate;
 #endif
 
 	const struct stevedore	*stv;
@@ -665,8 +669,9 @@ struct hogan_sc {
 	 * with tag_order_mtx free, to choose a trim's entries while fetches
 	 * go on. Start-up loads the history before any of these threads runs.
 	 *
-	 * Order serializes reservations and durable publication; view protects
-	 * RAM readers without holding them behind the durable write. */
+	 * Order serializes reservations and RAM publication. Change keeps the
+	 * published invalidation stable until its durable write finishes; view
+	 * protects readers without holding them behind that write. */
 	pthread_mutex_t		tag_change_mtx;
 	pthread_mutex_t		tag_order_mtx;
 	/* Threads waiting in hogan_order_lock() or hogan_change_lock(). */
@@ -948,6 +953,10 @@ hogan_change_lock(struct hogan_sc *sc)
 	r = pthread_mutex_trylock(&sc->tag_change_mtx);
 	if (r != 0) {
 		assert(r == EBUSY);
+#ifdef HOGAN_DEBUG
+		(void)__atomic_add_fetch(&sc->stats->c_test_change_wait, 1,
+		    __ATOMIC_RELAXED);
+#endif
 		(void)__atomic_add_fetch(&sc->order_waiting, 1,
 		    __ATOMIC_RELAXED);
 		PTOK(pthread_mutex_lock(&sc->tag_change_mtx));
@@ -1700,6 +1709,40 @@ hogan_tag_pending_drop(struct hogan_sc *sc, uint64_t id)
 	hogan_tagset_free(p->set);
 	free(p);
 	return (1);
+}
+
+/* The writer removes memberships only after its batch has committed. Doing
+ * a whole committed batch in one hold keeps a purge from waiting once per
+ * saved object; a purge on either side still sees a conservative state:
+ * pending memberships before the hold, or durable fixed records after it. */
+static unsigned
+hogan_tag_pending_drop_batch(struct hogan_sc *sc, const uint64_t *ids,
+    unsigned nids)
+{
+	struct hogan_tag_pending *p, *dropped = NULL, **link;
+	unsigned dropped_n = 0, i;
+
+	hogan_order_lock(sc);
+	PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
+	for (i = 0; i < nids; i++) {
+		link = hogan_tag_pending_link_locked(sc, ids[i], 1);
+		if (link == NULL || (p = *link) == NULL)
+			continue;
+		*link = p->next;
+		sc->tag_pending_bytes -= p->bytes;
+		p->next = dropped;
+		dropped = p;
+		dropped_n++;
+	}
+	sc->stats->g_tag_pending_bytes = sc->tag_pending_bytes;
+	PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
+	PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
+	while ((p = dropped) != NULL) {
+		dropped = p->next;
+		hogan_tagset_free(p->set);
+		free(p);
+	}
+	return (dropped_n);
 }
 
 /* Either mutex protects this comparison because history writers hold both.
@@ -3196,6 +3239,9 @@ hogan_writer(void *priv)
 	uint64_t seq, saved_bytes, queued_bytes, prior_mark, fence;
 	uint64_t tag_saved[HOGAN_BATCH];
 	unsigned ntag_saved;
+#ifdef HOGAN_DEBUG
+	unsigned ntag_dropped;
+#endif
 	size_t wbsize;
 	int64_t len;
 
@@ -3411,16 +3457,17 @@ hogan_writer(void *priv)
 			sc->q_lost = 1;
 			continue;
 		}
-		for (unsigned u = 0; u < ntag_saved; u++)
-		{
+		if (ntag_saved > 0) {
 #ifdef HOGAN_DEBUG
-			if (hogan_tag_pending_drop(sc, tag_saved[u]))
-				HSTAT_ADD(sc, c_test_pending_drop_writer, 1);
+			ntag_dropped = hogan_tag_pending_drop_batch(sc, tag_saved,
+			    ntag_saved);
+			HSTAT_ADD(sc, c_test_pending_drop_writer, ntag_dropped);
 #else
-			(void)hogan_tag_pending_drop(sc, tag_saved[u]);
+			(void)hogan_tag_pending_drop_batch(sc, tag_saved, ntag_saved);
 #endif
-			HSTAT_ADD(sc, c_tag_save, 1);
 		}
+		for (unsigned u = 0; u < ntag_saved; u++)
+			HSTAT_ADD(sc, c_tag_save, 1);
 		sc->id_mark_written = sc->id_mark;
 		if (!sc->q_lost)
 			__atomic_store_n(&sc->written_seq, seq,
@@ -7483,6 +7530,14 @@ hogan_init(struct stevedore *parent, int ac, char * const *av)
 				e = "test_tag_history_min must be 4 to 1024 (slots)";
 			else
 				sc->tag_history_min = (size_t)u;
+		} else if (!strncmp(arg, "test_tag_trim_gate=", 19)) {
+			if (arg[19] != '/')
+				e = "test_tag_trim_gate must be an absolute path";
+			else {
+				sc->test_tag_trim_gate = strdup(arg + 19);
+				AN(sc->test_tag_trim_gate);
+				e = NULL;
+			}
 		} else if (!strncmp(arg, "test_tag_trim=", 14)) {
 			errno = 0;
 			u = strtoumax(arg + 14, &p, 10);
@@ -7538,6 +7593,14 @@ hogan_init(struct stevedore *parent, int ac, char * const *av)
 				e = "test_walk_queued_max must be 1 to 4096";
 			else
 				sc->test_walk_queued_max = (size_t)u;
+		} else if (!strncmp(arg, "test_walk_held_max=", 19)) {
+			errno = 0;
+			u = strtoumax(arg + 19, &p, 10);
+			if (errno != 0 || !hogan_isdigit(arg[19]) || *p != '\0' ||
+			    u == 0 || u > HOGAN_WALK_HELD_MAX)
+				e = "test_walk_held_max must be 1 to 65536";
+			else
+				sc->test_walk_held_max = (size_t)u;
 		} else if (!strncmp(arg, "test_walk_backlog=", 18)) {
 			errno = 0;
 			lu = strtoul(arg + 18, &p, 10);

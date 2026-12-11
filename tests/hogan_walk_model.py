@@ -227,6 +227,7 @@ class Driver:
         self.host, self.port = host, port
         self.origin_port = origin_port
         self.instance, self.tmpdir, self.walk = instance, tmpdir, walk
+        self.trim = os.environ.get("HOGAN_MODEL_TRIM", "0") == "1"
         self.passes = walk != "off"
         self.now = os.path.join(tmpdir, "now")
         self.gate = os.path.join(tmpdir, "gate")
@@ -339,9 +340,13 @@ class Driver:
                        # scripts/walker_model.py requires rebuilds of the
                        # history table in every batch, too.
                        "c_tag_history_rebuild"])
-        if c["g_tag_history_floor"] != 0:
+        if not self.trim and c["g_tag_history_floor"] != 0:
             raise Failure("the history floor moved to %d" %
                           c["g_tag_history_floor"])
+        if self.trim:
+            self.seed_tot["g_tag_history_floor"] = max(
+                self.seed_tot.get("g_tag_history_floor", 0),
+                c["g_tag_history_floor"])
         for k, v in c.items():
             if k.startswith("c_"):
                 self.seed_tot[k] = self.seed_tot.get(k, 0) + v
@@ -364,12 +369,14 @@ class Driver:
         if st == 200 and m and m.group(1).decode() == path:
             version = int(m.group(2))
         with self.lock:
-            self.responses.append({
+            result = {
                 "path": path, "start": start, "end": end, "status": st,
                 "version": version, "oid": int(oid) if oid else None,
                 "tags": [t.strip() for t in tags.split(",")] if tags else [],
-                "slow": slow, "phase": self.phase})
+                "slow": slow, "phase": self.phase}
+            self.responses.append(result)
             self.log("resp", path, st, version, oid)
+        return result
 
     def purge(self, tag, n, with_spare):
         t0 = self.t()
@@ -576,25 +583,68 @@ class Driver:
             raise Failure("start failed: %s" % r.stdout)
         self.wait_ready()
 
+    def force_trim(self, witness):
+        """Make a floor invalidate one cached object, then prove its reload.
+
+        The witness has no tags: it makes this check exercise the floor itself,
+        rather than an entry-specific invalidation that happens to agree.
+        """
+        old = self.get(witness)
+        if old is None or old["status"] != 200 or old["oid"] is None:
+            raise Failure("the trim witness did not enter the cache")
+        before = self.stat(["g_tag_history_floor"])["g_tag_history_floor"]
+        first = len(self.purges)
+        for n in range(9):
+            self.purge_one("model-trim-%d-%d-%d" %
+                           (self.seed, self.trim_round, n),
+                           10000 + 10 * self.trim_round + n, False)
+        ack = self.purges[-1]["ack"]
+        deadline = self.t() + 10
+        floor = before
+        while self.t() < deadline:
+            floor = self.stat(["g_tag_history_floor"])["g_tag_history_floor"]
+            if floor > before:
+                break
+            time.sleep(0.02)
+        if floor <= before:
+            raise Failure("the forced trim did not advance the history floor")
+        self.floors.append({"ack": ack, "floor": floor,
+                            "tag": "floor %d" % floor})
+        self.log("trim-floor", floor, old["oid"], witness)
+        new = self.get(witness)
+        if new is None or new["status"] != 200 or new["oid"] is None or \
+                new["oid"] <= floor:
+            raise Failure("the trim witness was not reloaded above floor %d" %
+                          floor)
+        # These synthetic purges cannot share a response tag. Keep the
+        # oracle's normal tag checks focused on the generated workload.
+        del self.purges[first:]
+        self.trim_round += 1
+
     def run_seed(self, seed):
         self.seed = seed
         self.history, self.responses, self.purges = [], [], []
+        self.floors = []
         self.futures, self.pfutures, self.holds = [], [], []
         self.lock = threading.Lock()
         self.pass_running = False
         self.npurge = self.npass = 0
+        self.trim_round = 0
         self.seed_tot = {}
         self.keys = {"/s%d/k%d" % (seed, i): key_tags(seed, i)
                      for i in range(NKEYS)}
         phases, self.kill_held = events_for(seed)
         self.timing = []
         self.stats = {}
+        self.phase = -1
         t = self.t()
         self.fresh_store()
         self.timing.append(("fresh", self.t() - t))
         self.pool = ThreadPoolExecutor(6)
         self.purger = ThreadPoolExecutor(1)
         try:
+            if self.trim:
+                self.force_trim("/s%d/trim-prelude" % seed)
             for self.phase, events in enumerate(phases):
                 t = self.t()
                 self.play(events)
@@ -602,11 +652,18 @@ class Driver:
                 t = self.t()
                 if self.phase == 0:
                     self.restart(kill=False)
+                    if self.trim:
+                        self.force_trim("/s%d/trim-between" % seed)
                 elif self.phase == 1:
                     self.restart(kill=True)
                 self.timing.append(("r%d" % self.phase, self.t() - t))
             self.drain()
             self.counters()
+            # fresh_store() gives each seed a new database, so this proves
+            # this seed itself advanced the floor rather than inheriting it
+            # across either restart.
+            if self.trim and self.seed_tot.get("g_tag_history_floor", 0) == 0:
+                raise Failure("the history floor did not move")
         finally:
             self.release_gates()
             for p in self.files.values():
@@ -647,6 +704,13 @@ class Driver:
                 if r["oid"] is not None and r["oid"] <= p["gen"]:
                     bad.append((r, p, "object ID %d is not above %d, the "
                                 "purge's generation" % (r["oid"], p["gen"])))
+            for floor in self.floors:
+                if floor["ack"] >= r["start"] or r["oid"] is None:
+                    continue
+                checked += 1
+                if r["oid"] < floor["floor"]:
+                    bad.append((r, floor, "object ID %d is below history "
+                                "floor %d" % (r["oid"], floor["floor"])))
         return bad, checked
 
     def show(self, seed, bad):

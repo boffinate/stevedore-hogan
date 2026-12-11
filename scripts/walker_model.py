@@ -37,7 +37,7 @@ def seeds_of(text):
     return out
 
 
-def variant(walk, kills):
+def variant(walk, kills, trim):
     with open(os.path.join(wm.HOGAN, "tests", MODEL)) as f:
         lines = f.readlines()
     drop = "v2" if kills else "v1"
@@ -50,6 +50,8 @@ def variant(walk, kills):
         if skipping and line.startswith("vinyl %s -expectexit" % drop):
             skipping = False
     text = "".join(out).replace("walk=on", "walk=" + walk)
+    if trim:
+        text = text.replace("tag_history=100000", "tag_history=8")
     if walk == "off":
         text = re.sub(r",test_walk_[a-z_]+=[^,\"]*", "", text)
     return text
@@ -74,7 +76,7 @@ def ensure_build(name):
     return out
 
 
-def unexercised(totals):
+def unexercised(totals, trim):
     """A batch must evict objects to stubs and reload them, or the seeds
     have not tried the walker against stubs at all, and must rebuild the
     history table, or they have not tried hit checks and passes across a
@@ -85,6 +87,8 @@ def unexercised(totals):
             sums[k] = sums.get(k, 0) + v
     missing = [k for k in ("c_evict", "c_reload", "c_tag_history_rebuild")
                if sums.get(k, 0) == 0]
+    if trim and sums.get("g_tag_history_floor", 0) == 0:
+        missing.append("g_tag_history_floor")
     if missing:
         return "FAILED: no %s in the batch" % " or ".join(missing)
     return "passed"
@@ -142,18 +146,20 @@ def main():
     jobs = int(os.environ.get("HOGAN_MODEL_JOBS", "3"))
     walk = os.environ.get("HOGAN_MODEL_WALK", "on")
     kills = os.environ.get("HOGAN_MODEL_KILLS", "1") == "1"
+    trim = os.environ.get("HOGAN_MODEL_TRIM", "0") == "1"
     builds = os.environ.get("HOGAN_MODEL_BUILDS", "baseline").split()
     results = os.path.join(wm.HOGAN, os.environ.get(
         "HOGAN_MODEL_OUT", ".work/walker-gate/model"))
     os.makedirs(results, exist_ok=True)
-    tag = "walk-%s-%s" % (walk, "kills" if kills else "nokill")
+    tag = "walk-%s-%s%s" % (walk, "kills" if kills else "nokill",
+                              "-trim" if trim else "")
     # Per run: several runs at once must not share or delete one copy, and
     # the PID is the same in every container.
     tdir = os.path.join(wm.ROOT, "model-tests", "%s.%s" % (tag, os.urandom(4).hex()))
     shutil.rmtree(tdir, ignore_errors=True)
     shutil.copytree(os.path.join(wm.HOGAN, "tests"), tdir)
     with open(os.path.join(tdir, MODEL), "w") as f:
-        f.write(variant(walk, kills))
+        f.write(variant(walk, kills, trim))
     chunks = [seeds[i::jobs] for i in range(jobs) if seeds[i::jobs]]
     status = 0
     summary = []
@@ -189,7 +195,7 @@ def main():
             else ("FAILED: %s" % fails[0] if fails else
                   ("VTC FAILED: %s" % other[0][2] if other else "passed"))
         if verdict == "passed":
-            verdict = unexercised(totals)
+            verdict = unexercised(totals, trim)
         line = "%s\t%s\tseeds run %d of %d\t%s\t%.0fs" % (
             b, tag, len(done), len(seeds), verdict, time.time() - t0)
         summary.append(line)

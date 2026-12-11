@@ -1,8 +1,9 @@
-vtest "hogan: generation publication holds the reservation lock until sync"
+vtest "hogan: generation publication releases reservations before sync"
 
-# The gated writer asks another thread to try the publication mutex just
-# before sync. Dropping the lock there must fail the purge rather than expose
-# a partial order between reservations, old hits and the pending generation.
+# The gated writer asks another thread to try the reservation mutex after it
+# has published the conservative generation view but before it syncs it. The
+# mutex must be free: later fetches use IDs above that generation and older
+# matching fetches are rejected by the published view.
 shell {touch ${tmpdir}/gate}
 vinyl v1 -jail "-jnone" \
     -arg "-E${libhogan}" \

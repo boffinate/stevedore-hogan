@@ -1,0 +1,86 @@
+vtest "hogan: floor-stale objects missed before insertion get another automatic pass"
+
+# The first fetch is held between publication and registry insertion.
+# Unrelated purges fill a tiny history and raise its floor over that ID.
+# No tag entry matches the object, so only unresolved cleanup can make
+# another pass due after the gate opens. The client does not call stale()
+# at delivery: the test must not perform the walker's cleanup for it.
+
+server s1 {
+	rxreq
+	txresp -hdr "X-Cache-Tags: object" -body "initial"
+} -start
+shell {touch ${tmpdir}/insert}
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,walk=kill,tag_history=4,test_tag_history_min=4,test_walk_interval=100,test_insert_gate=${tmpdir}/insert" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+		sub vcl_recv {
+			if (req.url ~ "^/purge/") {
+				if (hogan.invalidate("hogan", regsub(req.url, "^/purge/", ""))) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+	} -start
+
+client coriginal {
+	txreq -url "/object"
+	rxresp
+	expect resp.body == "initial"
+} -start
+shell {
+	for n in $(seq 1 250); do
+		test -f ${tmpdir}/insert.held && exit 0
+		sleep 0.02
+	done
+	rm -f ${tmpdir}/insert
+	exit 1
+}
+client cpurges {
+	txreq -url "/purge/a"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/purge/b"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/purge/c"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/purge/d"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/purge/e"
+	rxresp
+	expect resp.status == 200
+} -run
+
+shell {
+	trap 'rm -f ${tmpdir}/insert' EXIT
+	for n in $(seq 1 250); do
+		set -- $(vinylstat -n ${v1_name} -1 \
+		    -f HOGAN.hogan.c_walk_stale_floor \
+		    -f HOGAN.hogan.c_walk_unresolved \
+		    -f HOGAN.hogan.g_walk_running | awk '{v[$1]=$2} END {
+		    print v["HOGAN.hogan.c_walk_stale_floor"],
+		    v["HOGAN.hogan.c_walk_unresolved"], v["HOGAN.hogan.g_walk_running"]}')
+		if test "$1" -gt 0 && test "$2" -gt 0 && test "$3" -eq 0; then
+			exit 0
+		fi
+		sleep 0.02
+	done
+	echo "no complete pass missed the floor-stale object"
+	exit 1
+}
+client coriginal -wait
+server s1 -wait
+
+# No request or purge follows insertion; only the automatic retry kills it.
+vinyl v1 -expect HOGAN.hogan.c_walk_killed == 1
+vinyl v1 -expect HOGAN.hogan.g_objects == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_history_floor > 0
+vinyl v1 -expect HOGAN.hogan.c_tag_purge_complete == 5

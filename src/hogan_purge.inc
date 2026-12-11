@@ -1,31 +1,11 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
 
-#ifdef HOGAN_DEBUG
-struct hogan_gen_lock_probe {
-	struct hogan_sc *sc;
-	int held;
-};
-
-static void *
-hogan_gen_lock_probe(void *priv)
-{
-	struct hogan_gen_lock_probe *probe = priv;
-	int error = pthread_mutex_trylock(&probe->sc->tag_order_mtx);
-
-	probe->held = error == EBUSY;
-	if (error == 0)
-		PTOK(pthread_mutex_unlock(&probe->sc->tag_order_mtx));
-	return (NULL);
-}
-#endif
-
-
 /* A trim takes the history down to its limit less this many entries. Its
- * deletes go in the purge's own synced write, made under tag_order_mtx,
- * which every fetch start waits for, so a trim is kept small rather than a
- * share of a large limit. A limit under four times as many trims a quarter
- * of itself, so that a small history is not trimmed at nearly every
- * purge. */
+ * deletes join the purge's synced write, but its selection and RAM
+ * publication happen before that write while fetches can continue. Keeping
+ * it small bounds the short publication hold and the temporary selection.
+ * A limit under four times as many trims a quarter of itself, so that a
+ * small history is not trimmed at nearly every purge. */
 #define HOGAN_TRIM_CHUNK	4096
 
 static size_t
@@ -77,8 +57,12 @@ hogan_tag_gen_rebuild(struct hogan_sc *sc, size_t slots)
 	return (0);
 }
 
-/* The ordering barrier keeps reservations and publication behind the sync.
- * Hit decisions use the RAM view, published before the barrier is released.
+/* The ordering barrier gives the batch its generations and publishes its
+ * complete conservative view. The synced write happens after that short
+ * hold: fetches and publication can proceed during it, but see the new
+ * generation and cannot make an older matching object reusable. Until the
+ * write succeeds the caller has no acknowledgement. tag_change_mtx stays
+ * held, so a trim or walker retirement cannot act on the early view.
  * Only a full history allocates a temporary list, and only a purge that
  * fills the history's present size rebuilds it larger; other purges cost at
  * most sixteen table updates, independent of object fan-out and history
@@ -106,7 +90,7 @@ hogan_tag_generation_write(struct hogan_sc *sc,
 	size_t found, bytes;
 	unsigned job_update[16], nupdates = 0, nskip = 0, i, j;
 	char value[8], *err = NULL;
-	int result = -1, injected = 0, ambiguous = 0;
+	int result = -1, injected = 0, ambiguous = 0, order_locked = 0;
 
 	assert(njobs > 0 && njobs <= 16);
 	wb = rocksdb_writebatch_create();
@@ -148,10 +132,17 @@ hogan_tag_generation_write(struct hogan_sc *sc,
 			sc->stats->g_tag_history_peak_bytes = bytes;
 		found = hg_map_oldest(sc->tag_gen, nold, skip, nskip, old);
 		assert(found == nold);
+#ifdef HOGAN_DEBUG
+		/* Retirement must not invalidate this selection before its write. */
+		hogan_test_gate(sc->test_tag_trim_gate);
+#endif
 	}
 	hogan_order_lock(sc);
+	order_locked = 1;
 	/* UINT64_MAX remains an exhausted sentinel, never an allocated ID. */
-	if (sc->next_id > UINT64_MAX - njobs || sc->tag_epoch == UINT64_MAX)
+	/* A failed post-publication write also advances the epoch as it fences
+	 * cached service, so reserve room for both transitions. */
+	if (sc->next_id > UINT64_MAX - njobs || sc->tag_epoch > UINT64_MAX - 2)
 		goto done;
 	/* A tag purged twice in the batch keeps the later generation. */
 	for (i = 0; i < njobs; i++) {
@@ -196,22 +187,42 @@ hogan_tag_generation_write(struct hogan_sc *sc,
 	rocksdb_writebatch_put_cf(wb, sc->cf_default, hogan_taggen_high_key,
 	    sizeof hogan_taggen_high_key - 1, value, sizeof value);
 #ifdef HOGAN_DEBUG
-	if (sc->test_tag_gen_gate != NULL) {
-		struct hogan_gen_lock_probe probe = { .sc = sc, .held = 0 };
-		pthread_t thread;
-		/* A different thread distinguishes a held mutex from a recursive
-		 * self-lock check, without timing assumptions about request scheduling. */
-		hogan_test_gate(sc->test_tag_gen_gate);
-		PTOK(pthread_create(&thread, NULL, hogan_gen_lock_probe, &probe));
-		PTOK(pthread_join(thread, NULL));
-		if (!probe.held)
-			goto done;
-	}
 	injected = sc->test_tag_gen_fail != NULL &&
 	    access(sc->test_tag_gen_fail, F_OK) == 0;
 #endif
 	if (injected)
 		goto done;
+	/* Make the complete invalidation visible before its synchronous write.
+	 * That makes matching content unavailable a little before acknowledgement,
+	 * which is conservative. More importantly, it lets unrelated work and
+	 * fetches with later reservations proceed while storage acknowledges the
+	 * purge. A write outcome after this point can be ambiguous, so errors
+	 * fence serving instead of rolling the view back. */
+	HOGAN_CHANGE_HELD(sc);
+	PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
+	/* Removed first, so that the limit leaves room for the sets. A dropped
+	 * entry of the batch's own that was not there before is not found. */
+	for (size_t k = 0; k < ndrop; k++)
+		(void)hg_map_remove(sc->tag_gen, &trim[k].digest, NULL);
+	for (i = 0; i < nupdates; i++)
+		if (updates[i].generation > floor)
+			AN(hg_map_set(sc->tag_gen, &updates[i].digest,
+			    updates[i].generation));
+	hg_map_set_floor(sc->tag_gen, floor);
+	sc->tag_gen_high = generation;
+	sc->tag_epoch++;
+#ifdef HOGAN_DEBUG
+	/* Before acknowledgement, so a one-at-a-time test can read its generation.
+	 * g_tag_history_high is updated later by the gauges thread. */
+	sc->stats->g_test_purge_generation = generation;
+#endif
+	PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
+	PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
+	order_locked = 0;
+#ifdef HOGAN_DEBUG
+	if (sc->test_tag_gen_gate != NULL)
+		hogan_test_gate(sc->test_tag_gen_gate);
+#endif
 #ifdef HOGAN_DEBUG
 	/* A write error gives the caller no commit evidence. Exercise both
 	 * durable outcomes through the same failure path. */
@@ -229,21 +240,26 @@ hogan_tag_generation_write(struct hogan_sc *sc,
 #endif
 	rocksdb_write(sc->db, wopt, wb, &err);
 #ifdef HOGAN_DEBUG
-	/* Test the client-visible failure after a durable write. The history is
-	 * deliberately left unpublished: serving cannot assume which outcome won. */
+	/* Test the client-visible failure after a durable write. The published
+	 * conservative view remains in force until reopen fences the uncertainty. */
 	ambiguous = sc->test_tag_gen_ambiguous != NULL &&
 	    access(sc->test_tag_gen_ambiguous, F_OK) == 0;
 #endif
 	if (err != NULL || ambiguous) {
 		/* RocksDB may have committed despite reporting failure. Until open
 		 * reloads durable history, issuing another purge could overwrite an
-		 * unknown generation. Fence cache service before reporting failure. */
+		 * unknown generation. The early view is never rolled back: fence cache
+		 * service before reporting failure. */
 		*uncertain = 1;
+		hogan_order_lock(sc);
+		order_locked = 1;
 		PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
 		sc->tag_uncertain = 1;
 		sc->stats->g_tag_uncertain = 1;
 		sc->tag_epoch++;
 		PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
+		PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
+		order_locked = 0;
 		if (err != NULL) {
 			fprintf(stderr, "hogan: tag history write failed; store fenced "
 			    "until reopen: %s\n", err);
@@ -253,32 +269,10 @@ hogan_tag_generation_write(struct hogan_sc *sc,
 			    "store fenced until reopen\n");
 		goto done;
 	}
-	/* Readers may use the previous view during sync, but acknowledgment
-	 * must follow publication of the complete durable generation. */
-	HOGAN_CHANGE_HELD(sc);
-	PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
-	/* Removed first, so that the limit leaves room for the sets. A
-	 * dropped entry of the batch's own that was not there before is not
-	 * found. */
-	for (size_t k = 0; k < ndrop; k++)
-		(void)hg_map_remove(sc->tag_gen, &trim[k].digest, NULL);
-	for (i = 0; i < nupdates; i++)
-		if (updates[i].generation > floor)
-			AN(hg_map_set(sc->tag_gen, &updates[i].digest,
-			    updates[i].generation));
-	hg_map_set_floor(sc->tag_gen, floor);
-	sc->tag_gen_high = generation;
-	sc->tag_epoch++;
-#ifdef HOGAN_DEBUG
-	/* Before the acknowledgement, so that a test sending one purge at a
-	 * time can read the generation its purge was given. g_tag_history_high
-	 * is set only by the gauges thread, later. */
-	sc->stats->g_test_purge_generation = generation;
-#endif
-	PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
 	result = 0;
 done:
-	PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
+	if (order_locked)
+		PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
 out:
 	hogan_change_unlock(sc);
 	free(old);

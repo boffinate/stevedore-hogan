@@ -11,6 +11,8 @@
 #   HOGAN_MODEL_WALK    walk= for the store: on, kill or off (default on)
 #   HOGAN_MODEL_KILLS   1 (default) for passes that kill, 0 for
 #                       test_walk_nokill=1 (walk=on and walk=kill only)
+#   HOGAN_MODEL_TRIM    1 uses an eight-entry history and requires a trim
+#                       and non-zero history floor across the batch
 #   HOGAN_MODEL_BUILDS  builds to run against: "baseline" (default) or
 #                       mutant names; a missing build, or one made from
 #                       other source, is rebuilt from the
@@ -31,6 +33,7 @@ exec docker run --rm --label ai.ephemeral=true -v "$HOGAN_DIR:/hogan" -w /hogan 
     -e HOGAN_MODEL_JOBS="${HOGAN_MODEL_JOBS:-3}" \
     -e HOGAN_MODEL_WALK="${HOGAN_MODEL_WALK:-on}" \
     -e HOGAN_MODEL_KILLS="${HOGAN_MODEL_KILLS:-1}" \
+    -e HOGAN_MODEL_TRIM="${HOGAN_MODEL_TRIM:-0}" \
     -e HOGAN_MODEL_BUILDS="${HOGAN_MODEL_BUILDS:-baseline}" \
     -e HOGAN_MODEL_FIRST="${HOGAN_MODEL_FIRST:-1}" \
     -e HOGAN_WALK_MODEL_DEBUG="${HOGAN_WALK_MODEL_DEBUG:-}" \

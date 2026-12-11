@@ -1,0 +1,87 @@
+vtest "hogan: a purge rejects a tagged fetch that crossed its generation"
+
+# Both the originator and the busy waiter must reject the crossed fetch.
+# Publication rejection is asserted separately from the delivery check.
+
+barrier b_ready cond 2
+barrier b_release cond 2
+shell {touch ${tmpdir}/gate}
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	barrier b_ready sync
+	barrier b_release sync
+	# The refetch can ask for a connection before the first fetch has
+	# handed this one back, and then opens another; closing it makes the
+	# refetch always open a new one.
+	txresp -hdr "Connection: close" -hdr "X-Cache-Tags: foo" -body "old"
+	accept
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: foo" -body "new"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_tag_gen_gate=${tmpdir}/gate" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+
+		sub vcl_recv {
+			if (req.url == "/invalidate") {
+				if (hogan.invalidate("hogan", "foo")) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch {
+			hogan.begin_fetch("hogan");
+		}
+		sub vcl_backend_response {
+			set beresp.ttl = 1h;
+		}
+	} -start
+
+client coriginator {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "new"
+} -start
+
+barrier b_ready sync
+
+client cpurge {
+	txreq -url "/invalidate"
+	rxresp
+	expect resp.status == 200
+} -start
+
+shell {
+	for n in $(seq 1 250); do
+		test -f ${tmpdir}/gate.held && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
+shell {test -f ${tmpdir}/gate.held && : HOGAN_LOCK_ORDER_GATE_HELD}
+
+client cwaiter {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "new"
+} -start
+
+barrier b_release sync
+client coriginator -wait
+client cwaiter -wait
+shell {rm ${tmpdir}/gate}
+client cpurge -wait
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 2
+vinyl v1 -expect HOGAN.hogan.c_tag_reject > 0
+vinyl v1 -vsc HOGAN.*

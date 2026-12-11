@@ -108,17 +108,23 @@ def main():
     sequential = os.environ.get("HOGAN_LOAD_SEQUENTIAL") == "1"
     tagged = os.environ.get("HOGAN_LOAD_TAGS") == "1"
     disk_tags = os.environ.get("HOGAN_LOAD_DISK_TAGS") == "1"
+    purge_tag_prefix = os.environ.get("HOGAN_LOAD_PURGE_TAG_PREFIX")
+    miss_reads = os.environ.get("HOGAN_LOAD_MISS_READS") == "1"
     cursor = [0]
 
     def reader():
         box = [None]
         rng = random.Random()
         while not done[0]:
-            with lock:
-                n = next_id[0]
-                cursor[0] += 1
-                c = cursor[0]
-            fetch(box, "/o%d" % (c % prefill if sequential else rng.randrange(n)))
+            if miss_reads:
+                url_id = new_id()
+            else:
+                with lock:
+                    n = next_id[0]
+                    cursor[0] += 1
+                    c = cursor[0]
+                url_id = c % prefill if sequential else rng.randrange(n)
+            fetch(box, "/o%d" % url_id)
             with lock:
                 stats["reads"] += 1
 
@@ -141,7 +147,9 @@ def main():
                 n = next_id[0]
             i = rng.randrange(n)
             if purge_all and tagged:
-                fetch(box, "/", "PURGE", {"Key": "site"}, check=False)
+                key = "site" if purge_tag_prefix is None else "%s%d" % (
+                    purge_tag_prefix, k)
+                fetch(box, "/", "PURGE", {"Key": key}, check=False)
             elif purge_all:
                 fetch(box, "/", "BAN", check=False)
             elif k % 2:

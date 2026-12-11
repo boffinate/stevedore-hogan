@@ -41,6 +41,10 @@ exec docker run --rm --label ai.ephemeral=true -v "$HERE:/hogan" $MOUNT_CT \
     -e RAM="$1" -e OBJECTS="$2" -e SECS="$3" -e RATE="$4" -e MODE="$5" \
     -e LIB="$LIB" -e HOGAN_VMOD_DIR="${HOGAN_VMOD_DIR:-/hogan}" \
     -e HOGAN_LOAD_TIMEOUT="${HOGAN_LOAD_TIMEOUT:-30}" \
+    ${HOGAN_LOAD_PURGE_TAG_PREFIX:+-e HOGAN_LOAD_PURGE_TAG_PREFIX} \
+    ${HOGAN_LOAD_MISS_READS:+-e HOGAN_LOAD_MISS_READS} \
+    ${HOGAN_LOAD_READERS:+-e HOGAN_LOAD_READERS} \
+    ${HOGAN_LOAD_WRITERS:+-e HOGAN_LOAD_WRITERS} \
     -e STORAGE="${HOGAN_STORAGE:-hogan}" ${MALLOC_ARENA_MAX:+-e MALLOC_ARENA_MAX=$MALLOC_ARENA_MAX} \
     "$IMAGE" sh -eu -c '
 PFX=/hogan/.work/vinyl-prefix
@@ -169,7 +173,7 @@ if [ "$MODE" = hogan ]; then TAGS=1; DISK_TAGS=1; fi
 set +e
 HOGAN_LOAD_SEQUENTIAL=1 HOGAN_LOAD_TAGS=$TAGS HOGAN_LOAD_DISK_TAGS=$DISK_TAGS python3 -I \
     /hogan/tests/hogan_load.py 127.0.0.1 8080 $D/body.bin \
-    $OBJECTS 12 2 $SECS $RATE all &
+    $OBJECTS ${HOGAN_LOAD_READERS:-12} ${HOGAN_LOAD_WRITERS:-2} $SECS $RATE all &
 LP=$!
 F="-f MAIN.fetch_failed -f MAIN.n_lru_nuked -f MAIN.n_object -f MAIN.exp_mailed -f MAIN.exp_received -f HOGAN.hogan.c_fail -f HOGAN.hogan.c_reload -f HOGAN.hogan.g_resident -f HOGAN.hogan.g_queue_items -f HOGAN.hogan.g_queue_bytes -f SMA.s0.g_bytes"
 while kill -0 $LP 2>/dev/null; do

@@ -40,9 +40,11 @@
  * Each hold of tag_order_mtx in which it may change the history, in
  * hogan_walk_run() and hogan_walk_fit(), is inside one of tag_change_mtx
  * (see struct hogan_sc).
- * It writes the removal of entries to RocksDB holding tag_order_mtx, as a
- * purge does, so that no purge, reservation or tag registration comes
- * between the decision and the removal. It calls HSH_Kill() and
+ * It writes removals holding tag_order_mtx so that no reservation or tag
+ * registration comes between the decision and the removal. Purges instead
+ * release that lock after publishing their conservative RAM view, while
+ * tag_change_mtx excludes retirement until their synced write finishes.
+ * It calls HSH_Kill() and
  * HSH_DerefObjCore() holding none of them: those take oh->mtx, a ban event
  * can take a meta stripe and q_mtx under oh->mtx, publication can reach
  * tag_view_mtx under it, and the last dereference runs hogan_objfree(),
@@ -62,9 +64,9 @@
  * look at the history pauses as long after a hold of tag_order_mtx that
  * another thread waited for. */
 #define HOGAN_WALK_PACE		3
-/* The gap after a pass is at least this many times its length, less what
- * its look at the history spent waiting for the lock or giving way, so
- * that slow passes take about 5% of the time. */
+/* The gap after a pass is at least this many times its active duration,
+ * excluding deliberate scan sleeps, writer/expiry waits, and the waits or
+ * yields inside history review, so slow scans take about 5% of the time. */
 #define HOGAN_WALK_SLOW		20
 /* A pass due only to confirm the one before waits up to this many times
  * the usual gap. */
@@ -84,9 +86,6 @@
 #define HOGAN_WALK_TEST_IDS	16
 /* Seconds between two tries of the entries a running fetch held back. */
 #define HOGAN_WALK_RETRY	1.0
-/* The most such entries a pass remembers: 1.5M. The rest wait for the
- * next pass. */
-#define HOGAN_WALK_HELD_MAX	65536
 
 /* The tags a pass has found still carried by an object below their
  * generation. Open addressing over digests, which are hashes already. */
@@ -171,6 +170,8 @@ struct hogan_walk {
 	uint64_t		kills;
 	/* Seconds paused for the backlogs and waited for the fence. */
 	double			waited;
+	/* Seconds deliberately slept between fixed-record scan groups. */
+	double			scan_slept;
 	uint64_t		would_retire;
 	uint64_t		held_fetch;
 	uint64_t		held_left;
@@ -197,6 +198,9 @@ struct hogan_walk {
 	uint64_t		last_cut;
 	/* The history was more than half full when the last pass ended. */
 	int			last_full;
+	/* A later full pass must cover work this pass could not finish. The
+	 * delayed fetch retry covers entries it remembers; an overflow needs a
+	 * new snapshot, because those entries were deliberately not retained. */
 	int			confirm;
 	unsigned		backoff;
 };
@@ -896,7 +900,8 @@ hogan_walk_scan(struct hogan_walk *w, const rocksdb_snapshot_t *snap)
 	char *iter_err = NULL;
 	size_t ndig;
 	uint64_t floor, held_us;
-	vtim_mono t0, t1;
+	vtim_mono t0, t1, sleep0;
+	double active, waited;
 	unsigned n, nstale, i;
 	int by_floor, error;
 
@@ -934,6 +939,7 @@ hogan_walk_scan(struct hogan_walk *w, const rocksdb_snapshot_t *snap)
 		PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
 		if (held_us > w->view_max_us)
 			w->view_max_us = held_us;
+		waited = w->waited;
 		for (i = 0; i < nstale; i++)
 			if (hogan_walk_kill(w, w->stale_id[i]))
 				break;
@@ -941,9 +947,16 @@ hogan_walk_scan(struct hogan_walk *w, const rocksdb_snapshot_t *snap)
 			break;
 
 		why = hogan_walk_blocked(sc, 0, &error);
-		if (why == NULL && hogan_walk_valid(w, it) && hogan_walk_sleep(sc,
-		    HOGAN_WALK_PACE * (VTIM_mono() - t0)))
-			why = "the store is closing";
+		/* Pacing gives the scan and its kills a quarter of a core. Waiting
+		 * for the writer or expiry thread uses no such resource, so it must
+		 * neither make this group sleep longer nor lengthen the next gap. */
+		active = VTIM_mono() - t0 - (w->waited - waited);
+		if (why == NULL && hogan_walk_valid(w, it)) {
+			sleep0 = VTIM_mono();
+			if (hogan_walk_sleep(sc, HOGAN_WALK_PACE * active))
+				why = "the store is closing";
+			w->scan_slept += VTIM_mono() - sleep0;
+		}
 		if (why != NULL) {
 			hogan_walk_stop(w, why, error);
 			break;
@@ -1014,11 +1027,16 @@ hogan_walk_hold(struct hogan_walk *w, const struct hg_digest *d,
     uint64_t generation)
 {
 	struct hogan_walk_entry *held;
+	size_t max = HOGAN_WALK_HELD_MAX;
 	size_t size;
 
+#ifdef HOGAN_DEBUG
+	if (w->sc->test_walk_held_max > 0)
+		max = w->sc->test_walk_held_max;
+#endif
 	if (w->nheld == w->held_size) {
 		size = w->held_size == 0 ? 64 : 2 * w->held_size;
-		held = size > HOGAN_WALK_HELD_MAX ? NULL :
+		held = size > max ? NULL :
 		    realloc(w->held, size * sizeof *held);
 		if (held == NULL) {
 			w->held_left++;
@@ -1207,8 +1225,8 @@ hogan_walk_run(struct hogan_walk *w, size_t *pos, int late)
 	PTOK(pthread_mutex_lock(&sc->tag_order_mtx));
 	t0 = VTIM_mono();
 	w->nret = 0;
-	/* A purge that failed since the pass began may have changed the
-	 * history on disk and not in RAM. */
+	/* A failed purge leaves durability uncertain even with its conservative
+	 * RAM view, so retirement must not proceed after that failure. */
 	if ((why = hogan_walk_blocked(sc, 1, &error)) != NULL) {
 		hogan_walk_stop(w, why, error);
 		goto done;
@@ -1416,7 +1434,7 @@ hogan_walk_reset(struct hogan_walk *w)
 	w->stale = w->stale_floor = w->stale_queued = w->queued_left = 0;
 	w->resolved = w->unresolved = 0;
 	w->killed = w->kills = 0;
-	w->waited = 0;
+	w->waited = w->scan_slept = 0;
 	w->would_retire = w->held_fetch = w->held_left = w->retired = 0;
 	w->read_bytes = 0;
 	w->start_us = w->view_max_us = 0;
@@ -1451,6 +1469,9 @@ hogan_walk_publish(const struct hogan_walk *w, double len)
 	HSTAT_ADD(sc, c_walk_held_fetch, w->held_fetch);
 	HSTAT_ADD(sc, c_walk_read_bytes, w->read_bytes);
 	sc->stats->g_walk_last_ms = (uint64_t)(len * 1e3);
+	sc->stats->g_walk_work_us = (uint64_t)(w->last_work * 1e6);
+	sc->stats->g_walk_wait_us = (uint64_t)(w->waited * 1e6);
+	sc->stats->g_walk_paced_us = (uint64_t)(w->scan_slept * 1e6);
 	sc->stats->g_walk_last_start_us = w->start_us;
 	sc->stats->g_walk_view_max_us = w->view_max_us;
 	sc->stats->g_walk_order_max_us = w->order_max_us;
@@ -1526,11 +1547,12 @@ hogan_walk_pass(struct hogan_walk *w)
 	Pool_Sumstat(w->wrk);
 	w->last_end = VTIM_mono();
 	w->last_len = w->last_end - t0;
-	/* The look at the history can spend most of a pass waiting for
-	 * tag_order_mtx behind purges, or giving way to them, which costs the
-	 * machine nothing; the gap after a pass is there to bound its work. */
+	/* Account for scan work without multiplying a writer/expiry outage or
+	 * deliberate pacing. History-review contention is excluded separately;
+	 * waiting for the initial snapshot lock still contributes to this value. */
 	w->last_work = w->last_len -
-	    (double)(w->history_us - w->history_held_us) / 1e6;
+	    (double)(w->history_us - w->history_held_us) / 1e6 -
+	    w->waited - w->scan_slept;
 	if (w->last_work < 0)
 		w->last_work = 0;
 	w->last_cut = w->cut;
@@ -1541,17 +1563,17 @@ hogan_walk_pass(struct hogan_walk *w)
 /* Waits until a pass is due, and makes it. Returns non-zero once the
  * store is closing.
  *
- * A pass is due when a purge has been acknowledged since the last pass
- * began, which gives it a generation at or above that pass's cut, or when
+ * A pass is due when published purge history has advanced since the last
+ * pass began, which gives it a generation at or above that pass's cut, or when
  * the last pass found a tag still carried or killed an object, which a
  * later pass has to see gone, or when the last pass retired an entry: a
  * removal can move an entry the look had not reached to a slot it had
  * passed (see hogan_walk_settle()), and with no purge to follow such an
  * entry would stay until the next one. It waits for the larger of walk_base and
- * HOGAN_WALK_SLOW times the last pass's length, less the time its look at
- * the history waited for tag_order_mtx or gave way, from the end of that
- * pass. A pass due only for the second reason that neither killed nor
- * retired anything doubles the gap for the next, up to
+ * HOGAN_WALK_SLOW times the last pass's active work from the end of that
+ * pass. Writer and expiry waits, deliberate scan sleeps, and history-review
+ * lock waits or yields are excluded. A pass due only for the second reason
+ * that neither killed nor retired anything doubles the gap for the next, up to
  * HOGAN_WALK_BACKOFF_MAX times, until the next purge, kill or retirement:
  * an object that a client holds for a long time would otherwise make every
  * pass due.
@@ -1571,9 +1593,16 @@ hogan_walk_next(struct hogan_walk *w)
 	uint64_t high;
 	size_t count, limit;
 	double poll, wait, left;
+	uint64_t retired;
 	int purged;
 
+	/* A remembered slow fetch is retried in place. Only a retry that could
+	 * not finish, or that removed an entry and may have moved another one,
+	 * needs a fresh snapshot. */
+	retired = w->retired;
 	hogan_walk_retry(w);
+	if (w->clears_nothing || w->retired != retired)
+		w->confirm = 1;
 	poll = sc->walk_base < 1.0 ? sc->walk_base : 1.0;
 	PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
 	high = sc->tag_gen_high;
@@ -1607,8 +1636,14 @@ hogan_walk_next(struct hogan_walk *w)
 		w->backoff = 1;
 	else if (!purged && w->backoff < HOGAN_WALK_BACKOFF_MAX)
 		w->backoff *= 2;
+	/* A registry miss can be an object between publication and insertion,
+	 * and a bounded pending list can leave stale IDs behind. The next pass
+	 * is their only cleanup path when no request or purge follows. An
+	 * overflow was not retained for the delayed retry, so it needs a new
+	 * snapshot too. */
 	w->confirm = w->set.count > 0 || w->clears_nothing || w->killed > 0 ||
-	    w->retired > 0;
+	    w->retired > 0 || w->unresolved > 0 || w->queued_left > 0 ||
+	    w->held_left > 0;
 	return (hogan_closing(sc));
 }
 

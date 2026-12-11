@@ -1,0 +1,82 @@
+vtest "hogan: an automatic pass recovers history discarded by a failed delayed retry"
+
+# The running fetch holds foo back without any object carrying it. Once an
+# ordinary delayed retry has run, the last pass covers both purges and needs
+# no confirming scan. A failed removal then discards the retry list; only
+# the automatic scheduler can arrange a new proof after the fault clears.
+
+barrier b_ready cond 2
+barrier b_release cond 2
+
+server s1 {
+	rxreq
+	barrier b_ready sync
+	barrier b_release sync
+	txresp -body "unrelated"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,walk=on,test_walk_interval=100,test_walk_retire_fail=${tmpdir}/retirefail" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+		sub vcl_recv {
+			if (req.url ~ "^/purge/") {
+				if (hogan.invalidate("hogan",
+				    regsub(req.url, "^/purge/", ""))) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	} -start
+
+client cfetch {
+	txreq -url "/x"
+	rxresp
+	expect resp.body == "unrelated"
+} -start
+barrier b_ready sync
+
+client cpurge {
+	txreq -url "/purge/foo"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/purge/spare"
+	rxresp
+	expect resp.status == 200
+} -run
+
+vinyl v1 -expect HOGAN.hogan.c_walk_held_fetch >= 1
+vinyl v1 -expect HOGAN.hogan.c_walk_retries >= 1
+vinyl v1 -expect HOGAN.hogan.c_walk_retired == 0
+vinyl v1 -expect HOGAN.hogan.c_walk_stopped == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_history_entries == 2
+
+logexpect l1 -v v1 -g raw {
+	expect * 0 Error "^hogan walk: removal of 1 history entries failed: test_walk_retire_fail$"
+	expect * 0 Error "^hogan walk: retry stopped, 1 entries left for the next pass: a removal could not be written$"
+} -start
+
+shell {touch ${tmpdir}/retirefail}
+barrier b_release sync
+client cfetch -wait
+server s1 -wait
+logexpect l1 -wait
+shell {rm ${tmpdir}/retirefail}
+
+vinyl v1 -expect HOGAN.hogan.c_walk_retired == 1
+vinyl v1 -expect HOGAN.hogan.g_tag_history_entries == 1
+vinyl v1 -expect HOGAN.hogan.g_tag_uncertain == 0
+vinyl v1 -expect HOGAN.hogan.c_tag_purge_complete == 2
+vinyl v1 -expect HOGAN.hogan.c_walk_retired_late == 0
+
+client ccheck {
+	txreq -url "/x"
+	rxresp
+	expect resp.body == "unrelated"
+} -run

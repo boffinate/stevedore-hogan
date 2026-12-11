@@ -47,7 +47,7 @@ Request threads do not wait for those samples. Short jobs may not appear; the Ro
 
 ## Background cleanup
 
-Tagged stores now default to `walk=kill`. Use `c_walk_pass`, `g_walk_running` and `g_walk_last_ms` to observe passes; `c_walk_killed` counts removed objects, while `c_walk_kill_wait`, `c_walk_queued_left` and `c_walk_stopped` show pauses or unfinished work. Outstanding readers and later compaction can delay memory or physical-space recovery.
+Tagged stores now default to `walk=on`. Use `c_walk_pass`, `g_walk_running` and `g_walk_last_ms` to observe passes; `g_walk_work_us`, `g_walk_wait_us` and `g_walk_paced_us` split their active work, writer or expiry waits and deliberate scan sleeps. `c_walk_killed` counts removed objects, while `c_walk_kill_wait`, `c_walk_queued_left` and `c_walk_stopped` show pauses or unfinished work. Outstanding readers and later compaction can delay memory or physical-space recovery.
 
 `walk=on` can also retire history. Watch `c_walk_retired`, `c_walk_retired_late` and `c_walk_held_fetch` alongside the history gauges. Zero retirement is expected with `walk=kill`; it does not review individual history entries. The [cleanup guide](background-cleanup.md#monitor-cleanup) explains scan counts, lock timings, I/O accounting and logs.
 

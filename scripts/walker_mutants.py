@@ -40,6 +40,7 @@ VTC_TIMEOUT = "300"
 
 WALK = "src/hogan_walk.inc"
 STORAGE = "src/hogan_storage.c"
+STALE = "src/hogan_stale.inc"
 GEN = "src/hogan_generations.c"
 PURGE = "src/hogan_purge.inc"
 
@@ -199,6 +200,18 @@ MUTANTS = {
         [(PURGE, "found = hg_map_oldest(sc->tag_gen, nold, skip, nskip, old);",
           "found = hg_map_oldest(sc->tag_gen, nold, skip, 0, old);")],
         ["hogan_tags_trim_chunk.vtc"]),
+    "floor_ignore": ("gate", "objects below the trim floor are stale",
+        [(STALE, "\tif (id < floor || id == 0) {\n",
+          "\tif (id == 0) {\n")],
+        ["hogan_tags_floor.vtc"]),
+    "walk_trim_unlocked": ("gate", "retirement cannot change history while a purge selects a trim",
+        [(WALK, "\tint error, more = 0, retired = 0;\n\n\thogan_change_lock(sc);\n",
+          "\tint error, more = 0, retired = 0;\n"),
+         (WALK, "\tPTOK(pthread_mutex_unlock(&sc->tag_order_mtx));\n\thogan_change_unlock(sc);\n\tif (!late) {\n",
+          "\tPTOK(pthread_mutex_unlock(&sc->tag_order_mtx));\n\tif (!late) {\n"),
+         (STORAGE, "#define HOGAN_CHANGE_HELD(sc)\tassert(hogan_change_holder == (sc))\n",
+          "#define HOGAN_CHANGE_HELD(sc)\t((void)0)\n")],
+        ["hogan_walk_trim_lock.vtc"]),
 
     # The short gap while the history is more than half full. Timing only:
     # no purge can be forgotten, so the body runs cannot fail.
@@ -218,9 +231,17 @@ MUTANTS = {
     # An entry the look skipped stays until the next purge; nothing is
     # forgotten, and the body run fails only on its wait for the pass.
     "walk_confirm_retired": ("gate", "no pass follows one that retired",
-        [(WALK, "\tw->confirm = w->set.count > 0 || w->clears_nothing || w->killed > 0 ||\n\t    w->retired > 0;\n",
-          "\tw->confirm = w->set.count > 0 || w->clears_nothing || w->killed > 0;\n")],
+        [(WALK, "\tw->confirm = w->set.count > 0 || w->clears_nothing || w->killed > 0 ||\n\t    w->retired > 0 || w->unresolved > 0 || w->queued_left > 0 ||\n\t    w->held_left > 0;\n",
+          "\tw->confirm = w->set.count > 0 || w->clears_nothing || w->killed > 0 ||\n\t    w->unresolved > 0 || w->queued_left > 0 || w->held_left > 0;\n")],
         ["hogan_walk_confirm_retired.vtc"]),
+    "walk_unresolved_no_retry": ("gate", "a registry miss receives another pass",
+        [(WALK, "\tw->confirm = w->set.count > 0 || w->clears_nothing || w->killed > 0 ||\n\t    w->retired > 0 || w->unresolved > 0 || w->queued_left > 0 ||\n\t    w->held_left > 0;\n",
+          "\tw->confirm = w->set.count > 0 || w->clears_nothing || w->killed > 0 ||\n\t    w->retired > 0 || w->queued_left > 0 || w->held_left > 0;\n")],
+        ["hogan_walk_floor_unresolved.vtc"]),
+    "walk_retry_failure_no_confirm": ("gate", "a failed delayed retry schedules a new pass",
+        [(WALK, "\tif (w->clears_nothing || w->retired != retired)\n",
+          "\tif (w->retired != retired)\n")],
+        ["hogan_walk_retry_failure.vtc"]),
 
     # Cost only: a walk=kill pass that looks at the history forgets
     # nothing, so the body runs cannot fail.
@@ -408,12 +429,27 @@ def inconclusive(line):
     return None
 
 
-def body_line(line):
+def body_assertion_line(line):
     # http_rxchar asserts when a client is sent more than vtest can hold:
     # hogan_walk_held.vtc's old /big is 32 MiB, its new body 3 bytes.
+    # A generic shell expectation can be a progress wait. Calling that a
+    # served body made the report claim evidence it did not have.
     return ("resp.body" in line or "resp.bodylen" in line or
-            "http_rxchar" in line or
-            "shell_expect" in line or "expect" in line and "shell" in line)
+            "http_rxchar" in line)
+
+
+def classifier_selftest():
+    cases = {
+        "expect resp.body == \"old\"": True,
+        "expect resp.bodylen == 3": True,
+        "http_rxchar failed": True,
+        "shell_expect pass did not arrive": False,
+        "shell expect timed out waiting for a pass": False,
+        "client c1 -wait failed": False,
+    }
+    for line, expected in cases.items():
+        if body_assertion_line(line) != expected:
+            raise AssertionError("body classifier misread: %s" % line)
 
 
 def make_body_tests(dest, tests):
@@ -458,6 +494,10 @@ def make_body_tests(dest, tests):
 
 
 def main():
+    if os.environ.get("HOGAN_MUTANT_SELFTEST") == "1":
+        classifier_selftest()
+        print("walker mutant classifier self-test passed")
+        return
     names = selected()
     body = os.environ.get("HOGAN_MUTANT_BODY", "1") == "1"
     jobs = int(os.environ.get("HOGAN_MUTANT_JOBS", "3"))
@@ -535,7 +575,7 @@ def main():
         if why:
             return job, rc, line, secs, "inconclusive:" + why, soft
         if mode == "body":
-            kind = "body" if body_line(line) else "other"
+            kind = "body-assertion" if body_assertion_line(line) else "other"
             return job, rc, line, secs, "failed:" + kind, soft
         return job, rc, line, secs, "failed", soft
 
@@ -591,7 +631,7 @@ def main():
                          if (n, t, "body", r) in out]
             bodytxt = "-" if not body_runs else tally([{
                 "passed": "no purged body",
-                "failed:body": "PURGED BODY SERVED",
+                "failed:body-assertion": "PURGED BODY ASSERTION FAILED",
                 "failed:reopen": "store will not reopen",
             }.get(b[3], b[3]) for b in body_runs])
             rows.append("%s\t%s\t%s\tnamed: %s\tbody: %s\tnamed: %s | body: %s" %

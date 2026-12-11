@@ -1,8 +1,9 @@
 vtest "hogan: resident tagged hits use the published view during purge sync"
 
 # A completed unused-tag purge forces both hits through fixed-record reads.
-# The FIFO proves the next purge holds its publication barrier before either
-# hit starts; neither hit can rely on the newer-than-history shortcut.
+# The FIFO proves the next purge has published before either hit starts. A
+# matching hit refetches while the purge waits for its sync, while an
+# unrelated hit continues without waiting for that sync.
 server s1 {
     rxreq
     expect req.url == "/target"
@@ -17,7 +18,7 @@ server s1 {
 
 vinyl v1 -jail "-jnone" \
     -arg "-E${libhogan}" \
-    -arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_tag_gen_gate=${tmpdir}/gate" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,walk=off,test_tag_gen_gate=${tmpdir}/gate" \
     -vcl+backend {
         import hogan from "${vmodhogan}";
         sub vcl_recv {
@@ -55,6 +56,7 @@ client cpurge {
     expect resp.status == 200
 } -start
 shell {cat ${tmpdir}/gate.held}
+shell {: HOGAN_VIEW_SYNC_GATE_HELD}
 
 # A private socket avoids VTest's PTY/stderr drain before process -wait.
 # The helper inherits only its listener, so an unrelated child cannot keep
@@ -103,11 +105,12 @@ PYTHON
 client chits {
     txreq -url "/target"
     rxresp
-    expect resp.body == "target-old"
+    expect resp.body == "target-new"
     txreq -url "/other"
     rxresp
     expect resp.body == "other"
 } -run
+shell {if test -e ${tmpdir}/hits-blocked; then echo HOGAN_SYNC_READER_BLOCKED; exit 1; fi}
 shell {python3 - <<'PYTHON'
 import socket
 with socket.socket(socket.AF_UNIX) as connection:
@@ -125,9 +128,9 @@ PYTHON
 }
 shell {rm -f ${tmpdir}/gate}
 client cpurge -wait
-shell {test ! -e ${tmpdir}/hits-blocked}
+shell {if test -e ${tmpdir}/hits-blocked; then echo HOGAN_SYNC_READER_BLOCKED; exit 1; fi}
 vinyl v1 -expect HOGAN.hogan.c_tag_stale_read_resident == 2
-vinyl v1 -expect MAIN.backend_req == 2
+vinyl v1 -expect MAIN.backend_req == 3
 
 client cafter {
     txreq -url "/target"

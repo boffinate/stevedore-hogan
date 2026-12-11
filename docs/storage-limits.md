@@ -97,7 +97,7 @@ At `memtable=16M,queue=16M`, the settings-only reserve is 264 MiB before compact
 
 ### Freeing space after deletes
 
-Tagged stores run [background cleanup](background-cleanup.md) by default (`walk=kill`), removing purged objects without waiting for requests or expiry. Outstanding readers can delay their final free and disk-record deletion. `walk=off` and `walk=count` do not remove objects.
+Tagged stores run [background cleanup](background-cleanup.md) by default (`walk=on`), removing purged objects without waiting for requests or expiry. Outstanding readers can delay their final free and disk-record deletion. `walk=off` and `walk=count` do not remove objects.
 
 Deletion removes logical records first. SST entries disappear at compaction; obsolete bodies disappear when blob garbage collection rewrites their files. A successful purge is not a disk-space acknowledgement.
 

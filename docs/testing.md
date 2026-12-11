@@ -9,7 +9,7 @@ Use these only in disposable test stores. Paths must be absolute paths inside th
 | Option | Default | Behaviour |
 |---|---|---|
 | `test_read_fail=<n>` | off | the *n*th RocksDB read of a reload, counted from 1, fails as if RocksDB had returned an error. |
-| `test_tag_gen_gate=<path>` | off | hold the generation writer before sync while the file exists, then have a second thread verify the publication mutex is still held. |
+| `test_tag_gen_gate=<path>` | off | hold the generation writer after it has published its conservative view but before sync while the file exists. |
 | `test_tag_gen_fail=<path>` | off | fail a generation batch before the RocksDB write, without publishing history. |
 | `test_tag_gen_ambiguous=<path>` | off | while `<path>` exists, report an ambiguous outcome after RocksDB accepts the batch; while `<path>.before` exists, report the same error without committing. Both fence cached service. |
 | `test_tag_save_fail=<path>` | off | while the file exists, fail tagged saves after their primary records and ID reservation enter the batch, exercising rollback. |
@@ -31,7 +31,7 @@ The parser in `src/hogan_storage.c` also exposes focused regression hooks: `test
 
 ## Walker tests
 
-The normal tagged-store default is `walk=kill`. Set `HOGAN_WALK_SUITE` to `off`, `count`, `kill` or `on` to override that default across the suite and exercise different cleanup modes:
+The normal tagged-store default is `walk=on`. Set `HOGAN_WALK_SUITE` to `off`, `count`, `kill` or `on` to override that default across the suite and exercise different cleanup modes:
 
 ```sh
 HOGAN_WALK_SUITE=kill scripts/docker-test.sh
@@ -49,13 +49,17 @@ scripts/docker-test-walker-mutants.sh
 scripts/docker-test-walker-model.sh
 ```
 
-The mutation script introduces deliberate retirement-rule faults and requires the named tests to reject them. It defaults to the `gate` set, three test processes, and an additional body-delivery check with counter assertions disabled. Mutant builds stay under `.work/walker-gate/build`; reports go to `.work/walker-gate/mutants`.
+The mutation script introduces deliberate retirement-rule faults and requires the named tests to reject them. It defaults to the `gate` set, three test processes, and an additional body check with counter assertions disabled. Its report calls a failure a body assertion only when the failure is a response-body check; a timeout or progress wait is reported separately. Mutant builds stay under `.work/walker-gate/build`; reports go to `.work/walker-gate/mutants`.
 
 The model script defaults to seeds `1-20`, three processes, `walk=on` and normal killing. It writes under `.work/walker-gate/model`. For a selected range or mode:
 
 ```sh
 HOGAN_MODEL_SEEDS=1-100 HOGAN_MODEL_WALK=kill scripts/docker-test-walker-model.sh
 ```
+
+Set `HOGAN_MODEL_TRIM=1` to run the same independent body and object-ID oracle with an eight-entry history. Each seed first caches an untagged witness, fills and trims its own history, and requires that witness to reload above the recorded floor. A second trim follows the clean restart. The oracle rejects any later response whose object ID is below an acknowledged floor, including through kill-9.
+
+The model triggers passes manually, so it does not establish automatic scheduling. Separate fixtures cover unresolved floor-stale objects (`hogan_walk_floor_unresolved.vtc`), held-entry overflow (`hogan_walk_held_overflow.vtc`), failed delayed retries (`hogan_walk_retry_failure.vtc`) and wait accounting (`hogan_walk_wait_gap.vtc`). Each requires progress without a new purge to trigger it.
 
 The model can also run mutant builds through `HOGAN_MODEL_BUILDS`. Both scripts rebuild missing outputs or those made from different source. Their headers list the full controls for repetitions, output paths and selected mutants.
 
@@ -67,6 +71,7 @@ All switches below require a debug build. The defaults describe ordinary builds;
 |---|---|---|
 | `test_tag_history_min=<slots>` | `1024` | Start the history table with 4–1,024 slots to exercise growth and shrinkage with fewer purges. |
 | `test_tag_trim=<count>` | Disabled | Trim to the history limit minus this many entries instead of the normal 4,096 or quarter-limit allowance. The allowance is capped at the limit minus one. |
+| `test_tag_trim_gate=<path>` | Disabled | Hold the purger after trim selection with only the history-change lock held; `<path>.held` signals the wait. The trim-lock regression checks walker contention through `c_test_change_wait`. |
 | `test_walk_now=<path>` | Disabled | Disable timed passes. When the file appears, remove it, run one pass and create `<path>.done` after publishing counters. Requires an active walker. |
 | `test_walk_gate=<dir>` | Disabled | Pause at named points while `<dir>/<point>` exists and create `<point>.held`. Shutdown releases waits. See the pause points below. |
 | `test_walk_set_max=<count>` | `65536` | Limit tags tracked as still carried in one pass; range 1–65,536. Exceeding it prevents history retirement. |
@@ -75,6 +80,7 @@ All switches below require a debug build. The defaults describe ordinary builds;
 | `test_walk_record_corrupt=<path>` | Disabled | While the file exists, make tag-record decoding fail so a pass cannot retire history. |
 | `test_walk_iter_fail=<count>` | Disabled | Fail a scan after this many records, simulating a RocksDB read error. |
 | `test_walk_queued_max=<count>` | `4096` | Maximum stale pending-save objects removed per pass; range 1–4,096. Excess work counts in `c_walk_queued_left`. |
+| `test_walk_held_max=<count>` | `65536` | Maximum purge-history entries held for running fetches; range 1–65,536. Excess entries require a later full pass. |
 | `test_walk_backlog=<count>` | `4096` | Pause removals above this writer-queue or expiry-inbox length; range 1–4,096. Requires `walk=kill` or `walk=on`. |
 | `test_walk_kill_id=<path>` | Disabled | Also try to kill up to sixteen decimal object IDs listed one per line. Requires `walk=kill` or `walk=on`. |
 | `test_walk_wait=<milliseconds>` | `30000` | Total pause and fence-wait allowance; range 1–30,000. Requires an active walker. |

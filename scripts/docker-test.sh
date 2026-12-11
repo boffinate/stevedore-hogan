@@ -19,7 +19,7 @@
 #                       and run selected fault fixtures sequentially
 #   HOGAN_WALK_SUITE    set to off, count, kill or on to build hogan with
 #                       that walk= value as the default for every store
-#                       with tags= (the shipped default is kill), and
+#                       with tags= (the shipped default is on), and
 #                       0.1 s in place of 60 s as the shortest gap between
 #                       passes, so that walker passes run during the
 #                       tests; off runs every such store without a

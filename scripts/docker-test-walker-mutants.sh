@@ -21,6 +21,7 @@
 #                      .work/walker-gate/build)
 #   HOGAN_MUTANT_OUT   results directory under .work (default
 #                      .work/walker-gate/mutants)
+#   HOGAN_MUTANT_SELFTEST  1 runs the result-classification checks only
 #
 # Every build goes to <HOGAN_MUTANT_BUILD>/<mutant>/out, never to the
 # libraries scripts/docker-test.sh writes. Exits non-zero unless every
@@ -37,6 +38,7 @@ exec docker run --rm --label ai.ephemeral=true -v "$HOGAN_DIR:/hogan" -w /hogan 
     -e HOGAN_MUTANT_REPEAT="${HOGAN_MUTANT_REPEAT:-1}" \
     -e HOGAN_MUTANT_BUILD="${HOGAN_MUTANT_BUILD:-.work/walker-gate/build}" \
     -e HOGAN_MUTANT_OUT="${HOGAN_MUTANT_OUT:-.work/walker-gate/mutants}" \
+    -e HOGAN_MUTANT_SELFTEST="${HOGAN_MUTANT_SELFTEST:-0}" \
     "$IMAGE" sh -ceu '
 W=/hogan/.work
 if [ ! -d "$W/vinyl-src" ] || [ ! -d "$W/vinyl-build" ] ||

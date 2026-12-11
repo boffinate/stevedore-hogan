@@ -1,6 +1,6 @@
 # Tag invalidation
 
-Tags let an origin group related cached responses. For example, a product page and its category listing can both carry `X-Cache-Tags: product-123`. Purging `product-123` makes older matching objects unusable, whether their bodies are in RAM or on disk. The next request fetches a fresh response from the origin. Tagged stores also remove invalidated objects in the background by default (`walk=kill`).
+Tags let an origin group related cached responses. For example, a product page and its category listing can both carry `X-Cache-Tags: product-123`. Purging `product-123` makes older matching objects unusable, whether their bodies are in RAM or on disk. The next request fetches a fresh response from the origin. Tagged stores also remove invalidated objects in the background by default (`walk=on`).
 
 This feature is experimental and disabled by default. It needs the matching Hogan VMOD, patched Vinyl and VCL calls below. For a service that must remain fresh across restarts or missed purges, also use the [deployment and recovery procedure](production-readiness.md). A tag purge does not immediately free disk space.
 
@@ -98,7 +98,7 @@ For an origin 304, Hogan checks both the old body’s original tags and the repl
 
 A hit newer than every purge needs no tag-record read. Otherwise, an unsaved object’s tags come from its pending save, and a committed object’s packed tags come from RocksDB’s `fixed` record. Missing, malformed or unreadable records are rejected. No decoded tag list stays permanently with a resident object or disk-only stub. A request can reuse its hit verdict at delivery only for the same live object ID and unchanged history counter and floor.
 
-The purge writer keeps fetch reservations and publication checks behind a lock until synchronisation finishes. Hit checks use a separate lock: they can read the previous complete history while a purge syncs, but the new history is installed before acknowledgement. Fixed-record disk reads run outside that history lock and are checked against the current view afterward.
+The purge writer installs the complete new history under a short lock before synchronisation. Matching objects therefore become unusable before the purge is acknowledged; reservations, publication checks and unrelated hits can proceed while the write synchronises. A write failure fences cached service rather than rolling history back. A separate change lock prevents another purge or history retirement from changing the in-flight transaction. Fixed-record disk reads run outside the history-view lock and are checked against the current view afterward.
 
 ## History limits
 
@@ -106,7 +106,7 @@ The history table holds the latest generation for each distinct purged tag. Re-p
 
 When a purge finds the table full, Hogan removes the oldest entries and raises a persisted *floor* to cover them. A trim makes room for 4,096 entries, or one quarter of the limit when the limit is below 16,384. Every object older than that floor becomes stale, including objects with unrelated tags or no tags. This keeps memory bounded without forgetting an invalidation, at the cost of extra origin refetches. A tag purged again in that batch keeps its new generation even if the old one was selected for trimming, unless the batch itself exceeds the history limit.
 
-With `walk=on`, [background cleanup](background-cleanup.md#retiring-purge-history) can instead remove entries proven unnecessary without raising the floor. The default `walk=kill` removes stale objects but retains their purge history. History is never discarded merely because time has passed.
+By default, `walk=on` [background cleanup](background-cleanup.md#retiring-purge-history) removes entries proven unnecessary without raising the floor. Explicit `walk=kill` removes stale objects but retains their purge history, so sustained distinct-tag purges eventually force a trim. History is never discarded merely because time has passed.
 
 The RAM table starts at 24 KiB and grows with its contents, up to about 32 bytes per configured entry at the limit. At the default limit, that is about 33.6 MB. `walk=on` can shrink an underused table; restart also sizes it to the retained history. See [history memory](memory.md#purge-history-memory) for temporary allocations and rebuild costs.
 
@@ -116,7 +116,7 @@ On open, Hogan validates history and advances its ID allocator beyond all saved 
 
 Format 5 stores generations in the `tag_gen` column family and each object’s sorted, distinct 128-bit tag digests in a versioned suffix of its `fixed` record. Untagged objects have an explicit untagged encoding. The `meta`, `fixed` and `body` records commit together. See [storage format](storage-format.md).
 
-The current implementation has no tag-to-object disk index. Its [background walker](background-cleanup.md) scans object tag records and pending saves after purges. The default `walk=kill` removes invalidated objects; `walk=on` also retires unneeded history. With `walk=off` or `walk=count`, objects wait for a stale lookup, expiry or capacity eviction. Objects keep their memory and capacity charge until outstanding readers release them, and physical bytes are reclaimed later by compaction and blob garbage collection. Purge completion and disk-space recovery remain separate events.
+The current implementation has no tag-to-object disk index. Its [background walker](background-cleanup.md) scans object tag records and pending saves after purges. The default `walk=on` removes invalidated objects and retires unneeded history; `walk=kill` performs only object removal. With `walk=off` or `walk=count`, objects wait for a stale lookup, expiry or capacity eviction. Objects keep their memory and capacity charge until outstanding readers release them, and physical bytes are reclaimed later by compaction and blob garbage collection. Purge completion and disk-space recovery remain separate events.
 
 Memory outside the configured RAM size includes the history table and pruning workspace, `tag_gen` buffers, pending decoded tags and a pointer-only object registry. The registry grows individual shards at 75% occupancy and releases an empty shard’s pointer array; partly populated shards retain capacity.
 

@@ -871,13 +871,19 @@
 	:type:	gauge
 	:level:	info
 	:format: integer
-	:oneliner:	Durable purge history floor
+	:oneliner:	Published purge history floor
+
+	The conservative RAM view can advance before the purge's synced write
+	finishes. A gauge observation is not a durable purge acknowledgement.
 
 .. vinyl_vsc:: g_tag_history_high
 	:type:	gauge
 	:level:	info
 	:format:	integer
-	:oneliner:	Highest durable purge generation published to this process
+	:oneliner:	Highest purge generation published to readers
+
+	Publication precedes the synced write. Only a successful invalidate()
+	return acknowledges durability.
 
 .. vinyl_vsc:: g_tag_history_peak_bytes
 	:type:	gauge
@@ -1067,6 +1073,35 @@
 	:format:	integer
 	:oneliner:	Milliseconds the last walker pass took, pauses included
 
+.. vinyl_vsc:: g_walk_work_us
+	:type:	gauge
+	:level:	info
+	:format:	integer
+	:oneliner:	Microseconds of active work in the last walker pass
+
+	The pass duration excluding writer/expiry backlog and fence waits,
+	waiting and yielding during history review, and deliberate scan sleeps.
+	The interval before the next pass is based on this value.
+
+.. vinyl_vsc:: g_walk_wait_us
+	:type:	gauge
+	:level:	info
+	:format:	integer
+	:oneliner:	Microseconds the last walker pass waited for the writer or expiry thread
+
+	This includes pauses while their backlogs are above the walker's limit and
+	the wait for the writer's fence.
+
+.. vinyl_vsc:: g_walk_paced_us
+	:type:	gauge
+	:level:	info
+	:format:	integer
+	:oneliner:	Microseconds the last walker pass deliberately slept between scan groups
+
+	The sleeps make sustained fixed-record scans take about a quarter of a core.
+	They are excluded from g_walk_work_us so they do not cause an additional
+	twentyfold delay before the next pass.
+
 .. vinyl_vsc:: g_walk_last_start_us
 	:type:	gauge
 	:level:	info
@@ -1175,6 +1210,11 @@
 	:type:	counter
 	:level:	diag
 	:oneliner:	DEBUG waits of a thread other than the walker for the tag order lock of 1 ms or more
+
+.. vinyl_vsc:: c_test_change_wait
+	:type:	counter
+	:level:	diag
+	:oneliner:	DEBUG attempts to acquire a busy history change lock
 
 .. vinyl_vsc:: g_test_purge_generation
 	:type:	gauge

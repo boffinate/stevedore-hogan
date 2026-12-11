@@ -1,0 +1,118 @@
+vtest "hogan: retirement waits for the purge writer's unlocked trim selection"
+
+# The purger has selected old entries but has not reserved its generation.
+# Fetch ordering remains available, so a walker can scan and reach its
+# retirement phase. Its failed acquisition of the history-change lock is
+# the witness that selection stays valid; removing that lock must fail
+# this test even with the debug ownership assertion disabled.
+
+server s1 {
+	rxreq
+	txresp -body "before-trim"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,walk=on,tag_history=4,test_tag_history_min=4,test_walk_now=${tmpdir}/now,test_tag_trim_gate=${tmpdir}/trim" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+		sub vcl_recv {
+			if (req.url ~ "^/purge/") {
+				if (hogan.invalidate("hogan", regsub(req.url, "^/purge/", ""))) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	} -start
+
+client c1 {
+	txreq -url "/object"
+	rxresp
+	expect resp.body == "before-trim"
+	txreq -url "/purge/a"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/purge/b"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/purge/c"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/purge/d"
+	rxresp
+	expect resp.status == 200
+} -run
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_history_entries == 4
+vinyl v1 -expect HOGAN.hogan.g_tag_history_floor == 0
+vinyl v1 -expect HOGAN.hogan.c_test_change_wait == 0
+
+shell {touch ${tmpdir}/trim}
+client cp {
+	txreq -url "/purge/e"
+	rxresp
+	expect resp.status == 200
+} -start
+shell {
+	for n in $(seq 1 250); do
+		test -f ${tmpdir}/trim.held && exit 0
+		sleep 0.02
+	done
+	rm -f ${tmpdir}/trim
+	exit 1
+}
+shell {touch ${tmpdir}/now}
+
+# Release the purger even on failure so a regression cannot hang shutdown.
+shell {
+	trap 'rm -f ${tmpdir}/trim' EXIT
+	for n in $(seq 1 250); do
+		waits=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.c_test_change_wait | awk '{print $2}')
+		if test "$waits" -ge 1; then
+			test ! -f ${tmpdir}/now.done
+			exit $?
+		fi
+		sleep 0.02
+	done
+	echo "walker did not wait for trim selection"
+	exit 1
+}
+client cp -wait
+shell {
+	for n in $(seq 1 250); do
+		test -f ${tmpdir}/now.done && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
+vinyl v1 -expect HOGAN.hogan.c_walk_stopped == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_history_entries == 1
+vinyl v1 -expect HOGAN.hogan.g_tag_history_floor > 0
+vinyl v1 -expect HOGAN.hogan.c_tag_purge_complete == 5
+
+server s1 {
+	rxreq
+	txresp -body "after-trim"
+} -start
+client c1 {
+	txreq -url "/object"
+	rxresp
+	expect resp.body == "after-trim"
+} -run
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -stop
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.g_loaded == 1
+vinyl v1 -expect HOGAN.hogan.g_tag_history_entries == 1
+client c1 {
+	txreq -url "/object"
+	rxresp
+	expect resp.body == "after-trim"
+} -run

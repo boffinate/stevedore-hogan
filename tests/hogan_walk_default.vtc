@@ -1,4 +1,4 @@
-vtest "hogan: a store with tags= and no walk= kills purged objects in the background"
+vtest "hogan: a store with tags= and no walk= kills purged objects and retires history"
 
 # Only the shipped default is checked: a walker suite build changes it.
 feature cmd {test "$HOGAN_DEBUG" = 1 && test -z "$HOGAN_WALK_SUITE"}
@@ -25,6 +25,10 @@ vinyl v1 -jail "-jnone" \
 				if (hogan.invalidate("hogan", "t")) { return (synth(200)); }
 				return (synth(503));
 			}
+			if (req.url == "/spare") {
+				if (hogan.invalidate("hogan", "spare")) { return (synth(200)); }
+				return (synth(503));
+			}
 		}
 		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
 		sub vcl_backend_response { set beresp.ttl = 1h; }
@@ -41,10 +45,15 @@ client c1 {
 	txreq -url "/invalidate"
 	rxresp
 	expect resp.status == 200
+	txreq -url "/spare"
+	rxresp
+	expect resp.status == 200
 } -run
 vinyl v1 -expect HOGAN.hogan.c_walk_killed == 1
 vinyl v1 -expect HOGAN.hogan.c_delete == 1
-vinyl v1 -expect HOGAN.hogan.c_walk_retired == 0
+vinyl v1 -expect HOGAN.hogan.c_walk_retired == 1
+vinyl v1 -expect HOGAN.hogan.g_tag_history_entries == 1
+vinyl v1 -expect HOGAN.hogan.g_tag_history_floor == 0
 
 client c1 {
 	txreq -url "/a"
