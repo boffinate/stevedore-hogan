@@ -366,6 +366,127 @@ hg_map_prune(struct hg_map *m, size_t keep, hg_map_visit_f *visit, void *priv)
 	return (0);
 }
 
+/* The order hg_map_oldest() keeps: its heap's top is the newest entry it
+ * holds, the first to give way to an older one. */
+static inline bool
+hg_older(uint64_t a, uint64_t b)
+{
+	return (a < b);
+}
+
+static void
+hg_heap_up(struct hg_entry *h, size_t i)
+{
+	struct hg_entry e = h[i];
+
+	while (i > 0 && hg_older(h[(i - 1) / 2].generation, e.generation)) {
+		h[i] = h[(i - 1) / 2];
+		i = (i - 1) / 2;
+	}
+	h[i] = e;
+}
+
+static void
+hg_heap_down(struct hg_entry *h, size_t n, size_t i)
+{
+	struct hg_entry e = h[i];
+	size_t c;
+
+	while ((c = 2 * i + 1) < n) {
+		if (c + 1 < n && hg_older(h[c].generation, h[c + 1].generation))
+			c++;
+		if (!hg_older(e.generation, h[c].generation))
+			break;
+		h[i] = h[c];
+		i = c;
+	}
+	h[i] = e;
+}
+
+static bool
+hg_skipped(const struct hg_digest *skip, size_t nskip,
+    const struct hg_digest *d)
+{
+	for (size_t i = 0; i < nskip; i++)
+		if (memcmp(&skip[i], d, sizeof *d) == 0)
+			return (true);
+	return (false);
+}
+
+size_t
+hg_map_oldest(const struct hg_map *m, size_t n, const struct hg_digest *skip,
+    size_t nskip, struct hg_entry *out)
+{
+	const struct hg_slot *s;
+	struct hg_entry e;
+	size_t k = 0, j;
+
+	if (n == 0)
+		return (0);
+	for (size_t i = 0; i < m->capacity; i++) {
+		s = &m->slots[i];
+		if (s->generation == 0)
+			continue;
+		/* Once the heap is full, most entries are newer than its top
+		 * and cost one comparison; skip is looked at only for those
+		 * that would come in. */
+		if (k == n && !hg_older(s->generation, out[0].generation))
+			continue;
+		if (hg_skipped(skip, nskip, &s->digest))
+			continue;
+		if (k < n) {
+			out[k].digest = s->digest;
+			out[k].generation = s->generation;
+			hg_heap_up(out, k++);
+		} else {
+			out[0].digest = s->digest;
+			out[0].generation = s->generation;
+			hg_heap_down(out, n, 0);
+		}
+	}
+	/* Heap sort, which leaves the oldest first. */
+	for (j = k; j > 1; j--) {
+		e = out[0];
+		out[0] = out[j - 1];
+		out[j - 1] = e;
+		hg_heap_down(out, j - 1, 0);
+	}
+	return (k);
+}
+
+void
+hg_trim_pick(const struct hg_entry *old, size_t nold,
+    const struct hg_entry *add, size_t nadd, size_t ndrop,
+    struct hg_entry *out)
+{
+	size_t i = 0, j = 0;
+
+	if (ndrop > nold + nadd)
+		abort();
+	for (size_t k = 0; k < ndrop; k++)
+		if (j == nadd ||
+		    (i < nold && old[i].generation < add[j].generation))
+			out[k] = old[i++];
+		else
+			out[k] = add[j++];
+}
+
+static int
+hg_entry_cmp(const void *a, const void *b)
+{
+	const struct hg_entry *ea = a, *eb = b;
+
+	return ((ea->generation > eb->generation) -
+	    (ea->generation < eb->generation));
+}
+
+void
+hg_entry_sort(struct hg_entry *e, size_t n)
+{
+
+	qsort(e, n, sizeof *e, hg_entry_cmp);
+}
+
 void
 hg_digest_tag(const void *v, size_t len, struct hg_digest *out)
 {

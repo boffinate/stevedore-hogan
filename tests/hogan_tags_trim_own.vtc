@@ -1,0 +1,100 @@
+vtest "hogan: a history smaller than a purge batch drops the batch's own older entries"
+
+# tag_history=1. The purge of u0 makes the one entry. The purge of h is
+# held inside its write, which drops u0, and u1 and u2 queue behind it to
+# be written together: with room for one entry, the trim drops h and u1,
+# u1 one of the batch's own, and the floor becomes u1's generation, one
+# below u2's. /u (tag u1) was fetched before every purge; only the floor
+# can make it stale.
+
+server s1 {
+	rxreq
+	expect req.url == "/u"
+	txresp -hdr "X-Cache-Tags: u1" -body "u-old"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,walk=off,tag_history=1,test_tag_gen_gate=${tmpdir}/gate" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.url ~ "^/purge/") {
+				if (hogan.invalidate("hogan",
+				    regsub(req.url, "^/purge/", ""))) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	} -start
+
+client c1 {
+	txreq -url "/u"
+	rxresp
+	expect resp.body == "u-old"
+	txreq -url "/purge/u0"
+	rxresp
+	expect resp.status == 200
+} -run
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.g_tag_history_entries == 1
+vinyl v1 -expect HOGAN.hogan.g_tag_history_floor == 0
+
+shell {touch ${tmpdir}/gate}
+client ch {
+	txreq -url "/purge/h"
+	rxresp
+	expect resp.status == 200
+} -start
+shell {
+	for n in $(seq 1 250); do
+		test -f ${tmpdir}/gate.held && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
+client cu1 {
+	txreq -url "/purge/u1"
+	rxresp
+	expect resp.status == 200
+} -start
+vinyl v1 -expect HOGAN.hogan.g_tag_purge_jobs == 2
+client cu2 {
+	txreq -url "/purge/u2"
+	rxresp
+	expect resp.status == 200
+} -start
+vinyl v1 -expect HOGAN.hogan.g_tag_purge_jobs == 3
+shell {rm ${tmpdir}/gate}
+client ch -wait
+client cu1 -wait
+client cu2 -wait
+vinyl v1 -expect HOGAN.hogan.c_tag_purge_complete == 4
+vinyl v1 -expect HOGAN.hogan.c_tag_purge_fail == 0
+
+server s1 {
+	rxreq
+	expect req.url == "/u"
+	txresp -hdr "X-Cache-Tags: u1" -body "u-new"
+} -start
+client c1 {
+	txreq -url "/u"
+	rxresp
+	expect resp.body == "u-new"
+} -run
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.g_tag_history_entries == 1
+shell {vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_test_purge_generation | awk '{print $2}' >${tmpdir}/high}
+shell {sh ${testdir}/hogan_stat.sh ${v1_name} g_tag_history_floor $(($(cat ${tmpdir}/high) - 1))}
+
+vinyl v1 -stop
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.g_tag_history_entries == 1
+shell {sh ${testdir}/hogan_stat.sh ${v1_name} g_tag_history_floor $(($(cat ${tmpdir}/high) - 1))}
+shell {sh ${testdir}/hogan_stat.sh ${v1_name} g_tag_history_high $(cat ${tmpdir}/high)}

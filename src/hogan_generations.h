@@ -71,6 +71,34 @@ int hg_map_reserve(struct hg_map *, size_t n);
 uint64_t hg_map_rebuilds(const struct hg_map *);
 bool hg_map_remove(struct hg_map *, const struct hg_digest *, uint64_t *);
 
+/* A history entry, copied out of the map. */
+struct hg_entry {
+	struct hg_digest digest;
+	uint64_t generation;
+};
+
+/* The trim's choice, made in two steps so that the first, which looks at
+ * the whole map, can run while the history's order lock is free.
+ *
+ * hg_map_oldest() puts the n entries of lowest generation, oldest first,
+ * in out, leaving out the nskip digests in skip, and returns how many it
+ * found: fewer than n only when the map holds fewer. It makes one pass
+ * over the map, keeping the n oldest so far in a heap, and copies no more
+ * of the map than that. Generations are unique, so the choice is exact.
+ *
+ * hg_trim_pick() puts in out, oldest first, the ndrop entries of lowest
+ * generation among old and add, both oldest first. When old is the
+ * min(ndrop, all) oldest entries of a set, these are the ndrop oldest of
+ * that set and add together, so the first step need not know add's
+ * generations. ndrop is at most nold + nadd. */
+size_t hg_map_oldest(const struct hg_map *, size_t n,
+    const struct hg_digest *skip, size_t nskip, struct hg_entry *out);
+void hg_trim_pick(const struct hg_entry *old, size_t nold,
+    const struct hg_entry *add, size_t nadd, size_t ndrop,
+    struct hg_entry *out);
+/* Sorts entries oldest first. */
+void hg_entry_sort(struct hg_entry *, size_t);
+
 typedef int hg_map_visit_f(const struct hg_digest *, uint64_t, void *);
 /* Removes oldest generations until count <= keep, raises floor to the
  * highest removed generation, and calls visit before each removal. Use this

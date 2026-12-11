@@ -164,6 +164,257 @@ collect(const struct hg_digest *d, uint64_t generation, void *priv)
 	return (0);
 }
 
+/* The store's chunk at limits of 16,384 and more. */
+#define HOGAN_TRIM_TEST_CHUNK	4096
+
+static uint64_t rnd_state;
+
+static uint64_t
+rnd(void)
+{
+	rnd_state ^= rnd_state << 13;
+	rnd_state ^= rnd_state >> 7;
+	rnd_state ^= rnd_state << 17;
+	return (rnd_state);
+}
+
+static int
+entry_cmp(const void *a, const void *b)
+{
+	const struct hg_entry *ea = a, *eb = b;
+
+	return ((ea->generation > eb->generation) -
+	    (ea->generation < eb->generation));
+}
+
+static bool
+in_skip(const struct hg_digest *skip, size_t nskip, const struct hg_digest *d)
+{
+	for (size_t i = 0; i < nskip; i++)
+		if (hg_digest_cmp(&skip[i], d) == 0)
+			return (true);
+	return (false);
+}
+
+struct copy_all {
+	struct hg_entry *e;
+	size_t n;
+	const struct hg_digest *skip;
+	size_t nskip;
+};
+
+static int
+copy_one(const struct hg_digest *d, uint64_t generation, void *priv)
+{
+	struct copy_all *c = priv;
+
+	if (in_skip(c->skip, c->nskip, d))
+		return (0);
+	c->e[c->n].digest = *d;
+	c->e[c->n++].generation = generation;
+	return (0);
+}
+
+/* The plain way to choose: every entry not skipped and every added one,
+ * copied and sorted. Returns how many. */
+static size_t
+sort_all(const struct hg_map *m, const struct hg_digest *skip, size_t nskip,
+    const struct hg_entry *add, size_t nadd, struct hg_entry *out)
+{
+	struct copy_all c = { out, 0, skip, nskip };
+
+	assert(hg_map_visit(m, copy_one, &c) == 0);
+	for (size_t i = 0; i < nadd; i++)
+		out[c.n++] = add[i];
+	qsort(out, c.n, sizeof *out, entry_cmp);
+	return (c.n);
+}
+
+static void
+same_entries(const struct hg_entry *a, const struct hg_entry *b, size_t n)
+{
+	for (size_t i = 0; i < n; i++) {
+		assert(a[i].generation == b[i].generation);
+		assert(hg_digest_cmp(&a[i].digest, &b[i].digest) == 0);
+	}
+}
+
+/* A map of count random entries with unique generations in random slots,
+ * up to its limit: generations are 1 + 3 * a shuffled index, so there is
+ * room between them for others. */
+static struct hg_map *
+random_map(size_t limit, size_t count)
+{
+	struct hg_map *m = hg_map_new(limit);
+	uint64_t *g;
+
+	assert(m != NULL && count <= limit);
+	g = malloc((count + 1) * sizeof *g);
+	assert(g != NULL);
+	for (size_t i = 0; i < count; i++)
+		g[i] = 1 + 3 * (uint64_t)i;
+	for (size_t i = count; i > 1; i--) {
+		size_t j = rnd() % i;
+		uint64_t t = g[i - 1];
+
+		g[i - 1] = g[j];
+		g[j] = t;
+	}
+	for (size_t i = 0; i < count; i++) {
+		struct hg_digest d;
+
+		digest_n((unsigned)i, &d);
+		assert(hg_map_reserve(m, hg_map_count(m) + 1) == 0);
+		assert(hg_map_set(m, &d, g[i]));
+	}
+	free(g);
+	return (m);
+}
+
+/* hg_map_oldest() against a copy and a full sort: random maps, skipped
+ * digests in the map and not in it, n from 0 to more than the map. */
+static void
+oldest_vs_sort(unsigned rounds)
+{
+	struct hg_entry *got, *want;
+	struct hg_digest skip[16];
+
+	for (unsigned r = 0; r < rounds; r++) {
+		size_t limit = 1 + rnd() % 3000;
+		size_t count = rnd() % (limit + 1);
+		struct hg_map *m = random_map(limit, count);
+		size_t nskip = rnd() % 17, all, ns[5];
+
+		for (size_t i = 0; i < nskip; i++)
+			/* About half of them in the map. */
+			digest_n((unsigned)(rnd() % (2 * count + 1)), &skip[i]);
+		got = malloc((count + 8) * sizeof *got);
+		want = malloc((count + 1) * sizeof *want);
+		assert(got != NULL && want != NULL);
+		all = sort_all(m, skip, nskip, NULL, 0, want);
+		ns[0] = 0;
+		ns[1] = 1;
+		ns[2] = count == 0 ? 0 : rnd() % count;
+		ns[3] = all;
+		ns[4] = count + 7;
+		for (unsigned k = 0; k < 5; k++) {
+			size_t n = ns[k], expect = n < all ? n : all;
+
+			assert(hg_map_oldest(m, n, skip, nskip, got) == expect);
+			same_entries(got, want, expect);
+		}
+		free(got);
+		free(want);
+		hg_map_destroy(m);
+	}
+}
+
+/* The whole trim, against a copy and a full sort: a full map, or one
+ * short of full, and a batch of up to sixteen jobs that purge new tags
+ * and tags in the map, some twice, with generations above every entry as
+ * a store draws them, or anywhere among them. The ndrop oldest of the
+ * entries not purged again and the batch's own must be the same. */
+static void
+trim_vs_sort(unsigned rounds)
+{
+	for (unsigned r = 0; r < rounds; r++) {
+		size_t limit = 1 + rnd() % (r % 4 == 0 ? 8 : 2000);
+		size_t count = limit - rnd() % (limit < 3 ? 1 : 3);
+		struct hg_map *m = random_map(limit, count);
+		struct hg_entry upd[16], sorted[16], *old, *got, *want;
+		struct hg_digest skip[16];
+		unsigned njobs = 1 + rnd() % 16, nupd = 0, nskip = 0;
+		size_t added = 0, chunk, ndrop, nold, all;
+		uint64_t next = 1 + 3 * (uint64_t)count;
+		int anywhere = rnd() % 2;
+
+		for (unsigned i = 0; i < njobs; i++) {
+			struct hg_digest d;
+			unsigned j;
+
+			/* Some in the map, some new, some twice. */
+			digest_n((unsigned)(rnd() % (count + 20)), &d);
+			for (j = 0; j < nupd; j++)
+				if (hg_digest_cmp(&upd[j].digest, &d) == 0)
+					break;
+			if (j == nupd) {
+				upd[nupd++].digest = d;
+				if (hg_map_get(m, &d, NULL))
+					skip[nskip++] = d;
+				else
+					added++;
+			}
+			/* 3k + 2 are not map generations. */
+			upd[j].generation = anywhere ?
+			    3 * (rnd() % (count + 1)) + 2 : (next += 3);
+		}
+		/* Generations must be unique: draw again on a clash. */
+		for (unsigned i = 0; i < nupd; i++)
+			for (unsigned j = 0; j < i; j++)
+				if (upd[j].generation == upd[i].generation) {
+					upd[i].generation = (next += 3);
+					j = i;
+				}
+		if (added <= limit - count) {
+			hg_map_destroy(m);
+			continue;
+		}
+		chunk = limit < 16384 ? limit / 4 : 4096;
+		if (r % 3 == 1)
+			chunk = rnd() % limit;
+		ndrop = count + added - (limit - chunk);
+		nold = count - nskip < ndrop ? count - nskip : ndrop;
+		old = malloc((nold + 1) * sizeof *old);
+		got = malloc(ndrop * sizeof *got);
+		want = malloc((count + nupd) * sizeof *want);
+		assert(old != NULL && got != NULL && want != NULL);
+		assert(hg_map_oldest(m, nold, skip, nskip, old) == nold);
+		memcpy(sorted, upd, nupd * sizeof *sorted);
+		hg_entry_sort(sorted, nupd);
+		hg_trim_pick(old, nold, sorted, nupd, ndrop, got);
+		all = sort_all(m, skip, nskip, upd, nupd, want);
+		assert(all == count + added && ndrop <= all);
+		same_entries(got, want, ndrop);
+		free(old);
+		free(got);
+		free(want);
+		hg_map_destroy(m);
+	}
+}
+
+/* The trim's choice in a full map of this limit, timed, with a copy of
+ * every entry and a sort for comparison. */
+static void
+trim_timing(const struct hg_map *m, uint64_t limit)
+{
+	struct hg_entry *old, *all;
+	struct hg_digest skip[16];
+	double t0, t1, t2, t3;
+	size_t n;
+
+	old = malloc(HOGAN_TRIM_TEST_CHUNK * sizeof *old);
+	all = malloc(hg_map_count(m) * sizeof *all);
+	assert(old != NULL && all != NULL);
+	for (unsigned i = 0; i < 16; i++)
+		digest_n(i + 1, &skip[i]);
+	t0 = now();
+	n = hg_map_oldest(m, HOGAN_TRIM_TEST_CHUNK, NULL, 0, old);
+	t1 = now();
+	assert(n == HOGAN_TRIM_TEST_CHUNK);
+	n = hg_map_oldest(m, HOGAN_TRIM_TEST_CHUNK, skip, 16, old);
+	t2 = now();
+	assert(n == HOGAN_TRIM_TEST_CHUNK);
+	assert(sort_all(m, NULL, 0, NULL, 0, all) == hg_map_count(m));
+	t3 = now();
+	printf("limit %ju: oldest %d of %zu entries in %zu slots: %.1f ms, "
+	    "%.1f ms with 16 skipped; copy and sort of all: %.1f ms\n",
+	    (uintmax_t)limit, HOGAN_TRIM_TEST_CHUNK, hg_map_count(m),
+	    hg_map_slots(m), (t1 - t0) * 1e3, (t2 - t1) * 1e3,
+	    (t3 - t2) * 1e3);
+	free(old);
+	free(all);
+}
+
 /* The longest rebuilds a store can make with this limit, timed. */
 static void
 timing(uint64_t limit)
@@ -212,6 +463,8 @@ timing(uint64_t limit)
 	    (uintmax_t)limit, hg_map_count(m), hg_map_slots(m),
 	    (t1 - t0) * 1e3, (t2 - t1) * 1e6, (t3 - t2) * 1e3,
 	    hg_map_bytes(m));
+	/* A full history is where a store trims. */
+	trim_timing(m, limit);
 	/* The largest shrink: from the largest size, an eighth full less
 	 * one. */
 	while (hg_map_count(m) >= m->top / 8) {
@@ -517,6 +770,11 @@ main(void)
 	/* The default limit, filled: the ladder ends at the largest size, the
 	 * longest rebuilds are timed, and lookups of absent digests end at
 	 * every size. */
+	/* The trim's choice against a full sort. */
+	rnd_state = 0x9e3779b97f4a7c15;
+	oldest_vs_sort(400);
+	trim_vs_sort(4000);
+
 	timing(HG_DEFAULT_CAP_OBJECTS);
 	if (getenv("HOGAN_GEN_TIMING") != NULL)
 		timing(3600000);

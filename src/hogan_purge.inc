@@ -19,42 +19,44 @@ hogan_gen_lock_probe(void *priv)
 }
 #endif
 
-struct hogan_gen_entry {
-	struct hg_digest digest;
-	uint64_t generation;
-};
 
-struct hogan_gen_collect {
-	struct hogan_gen_entry *entries;
-	size_t count;
-	const struct hogan_gen_entry *updates;
-	unsigned nupdates;
-};
+/* A trim takes the history down to its limit less this many entries. Its
+ * deletes go in the purge's own synced write, made under tag_order_mtx,
+ * which every fetch start waits for, so a trim is kept small rather than a
+ * share of a large limit. A limit under four times as many trims a quarter
+ * of itself, so that a small history is not trimmed at nearly every
+ * purge. */
+#define HOGAN_TRIM_CHUNK	4096
 
-static int
-hogan_gen_collect(const struct hg_digest *digest, uint64_t generation,
-    void *priv)
+static size_t
+hogan_tag_trim_chunk(const struct hogan_sc *sc, size_t capacity)
 {
-	struct hogan_gen_collect *c = priv;
+	size_t chunk;
 
-	for (unsigned i = 0; i < c->nupdates; i++)
-		if (hg_digest_cmp(digest, &c->updates[i].digest) == 0)
-			return (0);
-	c->entries[c->count].digest = *digest;
-	c->entries[c->count++].generation = generation;
-	return (0);
+	chunk = capacity < 4 * HOGAN_TRIM_CHUNK ? capacity / 4 :
+	    HOGAN_TRIM_CHUNK;
+#ifdef HOGAN_DEBUG
+	/* Never the whole history: start-up needs the newest entry. */
+	if (sc->test_tag_trim > 0)
+		chunk = sc->test_tag_trim < capacity ? sc->test_tag_trim :
+		    capacity - 1;
+#else
+	(void)sc;
+#endif
+	return (chunk);
 }
 
 /* Rebuilds the history in RAM with that many probe slots; the caller holds
- * tag_order_mtx. Every change to the history is made holding it, so the
- * copy can be made while hit checks go on reading the old array under
- * tag_view_mtx, which is taken only to swap the two. Returns -1, the map
- * unchanged, if the allocation fails. */
+ * tag_change_mtx and tag_order_mtx. Every change to the history is made
+ * holding tag_order_mtx, so the copy can be made while hit checks go on
+ * reading the old array under tag_view_mtx, which is taken only to swap
+ * the two. Returns -1, the map unchanged, if the allocation fails. */
 static int
 hogan_tag_gen_rebuild(struct hogan_sc *sc, size_t slots)
 {
 	void *old;
 
+	HOGAN_CHANGE_HELD(sc);
 	if (hg_map_rebuild_prepare(sc->tag_gen, slots) != 0)
 		return (-1);
 	if (sc->stats->g_tag_history_peak_bytes <
@@ -75,33 +77,34 @@ hogan_tag_gen_rebuild(struct hogan_sc *sc, size_t slots)
 	return (0);
 }
 
-static int
-hogan_gen_cmp(const void *a, const void *b)
-{
-	const struct hogan_gen_entry *ea = a, *eb = b;
-
-	return ((ea->generation > eb->generation) -
-	    (ea->generation < eb->generation));
-}
-
 /* The ordering barrier keeps reservations and publication behind the sync.
  * Hit decisions use the RAM view, published before the barrier is released.
  * Only a full history allocates a temporary list, and only a purge that
  * fills the history's present size rebuilds it larger; other purges cost at
  * most sixteen table updates, independent of object fan-out and history
- * size. */
+ * size.
+ *
+ * A trim drops the oldest entries, those of the batch included, and raises
+ * the floor over them in the same write. The batch's tags are known before
+ * tag_order_mtx is taken, and so are the entries it adds and how many go;
+ * since nothing but this thread changes the history while it holds
+ * tag_change_mtx, the oldest entries it does not purge again are chosen
+ * then, in one pass over the map, and fetches go on meanwhile. Only the
+ * new generations are drawn under tag_order_mtx, where the batch's own
+ * entries join the choice: with a limit smaller than the batch they can
+ * be among the oldest. */
 static int
 hogan_tag_generation_write(struct hogan_sc *sc,
     struct hogan_purge_job **jobs, unsigned njobs, int *uncertain)
 {
-	struct hogan_gen_entry updates[16], *trim = NULL;
-	struct hogan_gen_collect collect;
-	struct hg_digest digest;
+	struct hg_entry updates[16], sorted[16], *old = NULL, *trim = NULL;
+	struct hg_digest digest, skip[16];
 	rocksdb_writebatch_t *wb;
 	rocksdb_writeoptions_t *wopt;
 	uint64_t generation = 0, floor;
-	size_t count, capacity, slots, added = 0, ndrop = 0;
-	unsigned nupdates = 0, i, j;
+	size_t count, capacity, slots, added = 0, ndrop = 0, nold = 0;
+	size_t found, bytes;
+	unsigned job_update[16], nupdates = 0, nskip = 0, i, j;
 	char value[8], *err = NULL;
 	int result = -1, injected = 0, ambiguous = 0;
 
@@ -109,27 +112,52 @@ hogan_tag_generation_write(struct hogan_sc *sc,
 	wb = rocksdb_writebatch_create();
 	wopt = rocksdb_writeoptions_create();
 	rocksdb_writeoptions_set_sync(wopt, 1);
-	hogan_order_lock(sc);
-	/* UINT64_MAX remains an exhausted sentinel, never an allocated ID. */
-	if (sc->next_id > UINT64_MAX - njobs || sc->tag_epoch == UINT64_MAX)
-		goto done;
+	hogan_change_lock(sc);
 	for (i = 0; i < njobs; i++) {
 		hg_digest_tag(jobs[i]->tag, strlen(jobs[i]->tag), &digest);
-		generation = sc->next_id++;
 		for (j = 0; j < nupdates; j++)
 			if (hg_digest_cmp(&updates[j].digest, &digest) == 0)
 				break;
 		if (j == nupdates) {
 			updates[j].digest = digest;
 			nupdates++;
-			if (!hg_map_get(sc->tag_gen, &digest, NULL))
+			if (hg_map_get(sc->tag_gen, &digest, NULL))
+				skip[nskip++] = digest;
+			else
 				added++;
 		}
-		updates[j].generation = generation;
+		job_update[i] = j;
 	}
 	floor = hg_map_floor(sc->tag_gen);
 	capacity = hg_map_capacity(sc->tag_gen);
 	count = hg_map_count(sc->tag_gen);
+	if (added > capacity - count) {
+		/* Never forget a generation without durably making every
+		 * object below it stale. The oldest nold of the entries this
+		 * batch does not purge again are enough: no entry newer than
+		 * those can be among the ndrop oldest. */
+		ndrop = count + added -
+		    (capacity - hogan_tag_trim_chunk(sc, capacity));
+		nold = count - nskip < ndrop ? count - nskip : ndrop;
+		old = malloc((nold + ndrop) * sizeof *old);
+		if (old == NULL)
+			goto out;
+		trim = old + nold;
+		bytes = hg_map_bytes(sc->tag_gen) + (nold + ndrop) * sizeof *old;
+		if (sc->stats->g_tag_history_peak_bytes < bytes)
+			sc->stats->g_tag_history_peak_bytes = bytes;
+		found = hg_map_oldest(sc->tag_gen, nold, skip, nskip, old);
+		assert(found == nold);
+	}
+	hogan_order_lock(sc);
+	/* UINT64_MAX remains an exhausted sentinel, never an allocated ID. */
+	if (sc->next_id > UINT64_MAX - njobs || sc->tag_epoch == UINT64_MAX)
+		goto done;
+	/* A tag purged twice in the batch keeps the later generation. */
+	for (i = 0; i < njobs; i++) {
+		generation = sc->next_id++;
+		updates[job_update[i]].generation = generation;
+	}
 	/* Room is made before the write: once a purge is durable it has to be
 	 * published, and publication cannot fail. A failed allocation refuses
 	 * the purge as a failed trim allocation does; nothing is written and
@@ -143,28 +171,10 @@ hogan_tag_generation_write(struct hogan_sc *sc,
 	}
 	if (sc->stats->g_tag_history_peak_bytes < hg_map_bytes(sc->tag_gen))
 		sc->stats->g_tag_history_peak_bytes = hg_map_bytes(sc->tag_gen);
-	if (added > capacity - count) {
-		/* Trim in chunks to amortize the scan, and never forget a generation
-		 * without durably making every object below it stale. */
-		if (count > SIZE_MAX / sizeof *trim - nupdates)
-			goto done;
-		trim = malloc((count + nupdates) * sizeof *trim);
-		if (trim == NULL)
-			goto done;
-		if (sc->stats->g_tag_history_peak_bytes < hg_map_bytes(sc->tag_gen) +
-		    (count + nupdates) * sizeof *trim)
-			sc->stats->g_tag_history_peak_bytes = hg_map_bytes(sc->tag_gen) +
-			    (count + nupdates) * sizeof *trim;
-		memset(&collect, 0, sizeof collect);
-		collect.entries = trim;
-		collect.updates = updates;
-		collect.nupdates = nupdates;
-		AZ(hg_map_visit(sc->tag_gen, hogan_gen_collect, &collect));
-		for (i = 0; i < nupdates; i++)
-			trim[collect.count++] = updates[i];
-		qsort(trim, collect.count, sizeof *trim, hogan_gen_cmp);
-		ndrop = collect.count - (capacity - capacity / 4);
-		assert(ndrop > 0);
+	if (ndrop > 0) {
+		memcpy(sorted, updates, nupdates * sizeof *sorted);
+		hg_entry_sort(sorted, nupdates);
+		hg_trim_pick(old, nold, sorted, nupdates, ndrop, trim);
 		if (trim[ndrop - 1].generation > floor)
 			floor = trim[ndrop - 1].generation;
 		for (size_t k = 0; k < ndrop; k++)
@@ -245,7 +255,11 @@ hogan_tag_generation_write(struct hogan_sc *sc,
 	}
 	/* Readers may use the previous view during sync, but acknowledgment
 	 * must follow publication of the complete durable generation. */
+	HOGAN_CHANGE_HELD(sc);
 	PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
+	/* Removed first, so that the limit leaves room for the sets. A
+	 * dropped entry of the batch's own that was not there before is not
+	 * found. */
 	for (size_t k = 0; k < ndrop; k++)
 		(void)hg_map_remove(sc->tag_gen, &trim[k].digest, NULL);
 	for (i = 0; i < nupdates; i++)
@@ -265,7 +279,9 @@ hogan_tag_generation_write(struct hogan_sc *sc,
 	result = 0;
 done:
 	PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
-	free(trim);
+out:
+	hogan_change_unlock(sc);
+	free(old);
 	rocksdb_writeoptions_destroy(wopt);
 	rocksdb_writebatch_destroy(wb);
 	return (result);

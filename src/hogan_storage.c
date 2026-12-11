@@ -636,6 +636,7 @@ struct hogan_sc {
 	char			*test_stale_gate;
 	char			*test_free_gate;
 	char			*test_write_step;
+	size_t			test_tag_trim;
 #endif
 
 	const struct stevedore	*stv;
@@ -653,10 +654,22 @@ struct hogan_sc {
 	size_t			tag_history_min;
 	unsigned		tag_fetch_count;
 	unsigned		tag_fetch_limit;
-	/* Order serializes reservations and durable publication; view protects
+	/* The lock order is tag_change_mtx, tag_order_mtx, tag_view_mtx.
+	 *
+	 * Whoever changes the purge history in RAM holds tag_change_mtx
+	 * throughout: the purge writer for the whole of a purge, and the
+	 * walker for each hold in which it may retire entries or shrink the
+	 * table, never across a pause between holds. Every change is also
+	 * made under tag_order_mtx and tag_view_mtx, so readers under either
+	 * see none half made. tag_change_mtx lets the purge writer read the history
+	 * with tag_order_mtx free, to choose a trim's entries while fetches
+	 * go on. Start-up loads the history before any of these threads runs.
+	 *
+	 * Order serializes reservations and durable publication; view protects
 	 * RAM readers without holding them behind the durable write. */
+	pthread_mutex_t		tag_change_mtx;
 	pthread_mutex_t		tag_order_mtx;
-	/* Threads waiting in hogan_order_lock(). */
+	/* Threads waiting in hogan_order_lock() or hogan_change_lock(). */
 	unsigned		order_waiting;
 	pthread_mutex_t		tag_view_mtx;
 	uint64_t		tag_epoch;
@@ -912,6 +925,48 @@ hogan_order_lock(struct hogan_sc *sc)
 		(void)__atomic_add_fetch(&sc->stats->c_test_order_wait_1ms, 1,
 		    __ATOMIC_RELAXED);
 #endif
+}
+
+#ifdef HOGAN_DEBUG
+/* The store whose tag_change_mtx this thread holds, so that test builds
+ * check the rule at every change: a change made without it could race the
+ * purge writer's choice of a trim, and no test could time that. */
+static __thread const struct hogan_sc *hogan_change_holder;
+#define HOGAN_CHANGE_HELD(sc)	assert(hogan_change_holder == (sc))
+#else
+#define HOGAN_CHANGE_HELD(sc)	((void)0)
+#endif
+
+/* Counted in order_waiting like hogan_order_lock(): a purge waiting here
+ * while the walker looks at the history is what the walker gives way
+ * to. */
+static void
+hogan_change_lock(struct hogan_sc *sc)
+{
+	int r;
+
+	r = pthread_mutex_trylock(&sc->tag_change_mtx);
+	if (r != 0) {
+		assert(r == EBUSY);
+		(void)__atomic_add_fetch(&sc->order_waiting, 1,
+		    __ATOMIC_RELAXED);
+		PTOK(pthread_mutex_lock(&sc->tag_change_mtx));
+		(void)__atomic_sub_fetch(&sc->order_waiting, 1,
+		    __ATOMIC_RELAXED);
+	}
+#ifdef HOGAN_DEBUG
+	hogan_change_holder = sc;
+#endif
+}
+
+static void
+hogan_change_unlock(struct hogan_sc *sc)
+{
+
+#ifdef HOGAN_DEBUG
+	hogan_change_holder = NULL;
+#endif
+	PTOK(pthread_mutex_unlock(&sc->tag_change_mtx));
 }
 
 _Static_assert(sizeof(struct hogan_st) == 80, "hogan_st grew");
@@ -7428,6 +7483,14 @@ hogan_init(struct stevedore *parent, int ac, char * const *av)
 				e = "test_tag_history_min must be 4 to 1024 (slots)";
 			else
 				sc->tag_history_min = (size_t)u;
+		} else if (!strncmp(arg, "test_tag_trim=", 14)) {
+			errno = 0;
+			u = strtoumax(arg + 14, &p, 10);
+			if (errno != 0 || !hogan_isdigit(arg[14]) || *p != '\0' ||
+			    u < 1 || u > UINT32_MAX)
+				e = "test_tag_trim must be 1 to 4294967295 (entries)";
+			else
+				sc->test_tag_trim = (size_t)u;
 		} else if (!strncmp(arg, "test_walk_set_max=", 18)) {
 			errno = 0;
 			u = strtoumax(arg + 18, &p, 10);
@@ -7781,6 +7844,7 @@ hogan_open(struct stevedore *st)
 		PTOK(pthread_mutex_init(&sc->reg[i].mtx, NULL));
 	}
 	VTAILQ_INIT(&sc->res_list);
+	PTOK(pthread_mutex_init(&sc->tag_change_mtx, NULL));
 	PTOK(pthread_mutex_init(&sc->tag_order_mtx, NULL));
 	PTOK(pthread_mutex_init(&sc->tag_view_mtx, NULL));
 	VTAILQ_INIT(&sc->tag_fetches);

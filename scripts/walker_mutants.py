@@ -146,7 +146,7 @@ MUTANTS = {
          "hogan_walk_fetch_retry.vtc"]),
     "walk_written_unlocked": ("gate", "tag_order_mtx held from the decision to the removal in RAM",
         [(WALK, "\tHOGAN_WALK_GATE(sc, \"written\");\n",
-          "\tPTOK(pthread_mutex_unlock(&sc->tag_order_mtx)); HOGAN_WALK_GATE(sc, \"written\"); PTOK(pthread_mutex_lock(&sc->tag_order_mtx));\n")],
+          "\tPTOK(pthread_mutex_unlock(&sc->tag_order_mtx)); hogan_change_unlock(sc); HOGAN_WALK_GATE(sc, \"written\"); hogan_change_lock(sc); PTOK(pthread_mutex_lock(&sc->tag_order_mtx));\n")],
         ["hogan_walk_kill9_written.vtc", "hogan_walk_written_repurge.vtc"]),
     "walk_registry_early": ("gate", "objects enter the registry only at OEV_INSERT",
         [(STORAGE, "\tho = hogan_ho(oc);\n\t/* Pending insertion rechecks both the replacement reservation and any\n",
@@ -181,6 +181,24 @@ MUTANTS = {
         [(WALK, "\twhile (hogan_walk_run(w, &pos, 0) && !hogan_walk_give_way(w))\n\t\tcontinue;\n",
           "\twhile (hogan_walk_run(w, &pos, 0) && !hogan_walk_give_way(w))\n\t\thogan_walk_fit(w);\n")],
         ["hogan_walk_map_stop.vtc"]),
+
+    # A purge's trim. Dropping an entry without the floor over it forgets
+    # a purge.
+    "trim_floor": ("gate", "a trim raises the floor over what it drops",
+        [(PURGE, "\t\tif (trim[ndrop - 1].generation > floor)\n\t\t\tfloor = trim[ndrop - 1].generation;\n",
+          "")],
+        ["hogan_tags_trim_chunk.vtc"]),
+    "trim_boundary": ("gate", "the floor is the newest entry dropped, not the one before",
+        [(PURGE, "\t\tif (trim[ndrop - 1].generation > floor)\n\t\t\tfloor = trim[ndrop - 1].generation;\n",
+          "\t\tif (trim[ndrop > 1 ? ndrop - 2 : 0].generation > floor)\n\t\t\tfloor = trim[ndrop > 1 ? ndrop - 2 : 0].generation;\n")],
+        ["hogan_tags_trim_chunk.vtc"]),
+    "trim_newest": ("gate", "a trim drops the oldest entries",
+        [(GEN, "\treturn (a < b);\n", "\treturn (a > b);\n")],
+        ["hogan_tags_trim_chunk.vtc"]),
+    "trim_repurged": ("gate", "an entry the batch purges again is not among those dropped",
+        [(PURGE, "found = hg_map_oldest(sc->tag_gen, nold, skip, nskip, old);",
+          "found = hg_map_oldest(sc->tag_gen, nold, skip, 0, old);")],
+        ["hogan_tags_trim_chunk.vtc"]),
 
     # The short gap while the history is more than half full. Timing only:
     # no purge can be forgotten, so the body runs cannot fail.

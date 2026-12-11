@@ -852,6 +852,10 @@
 	:format: integer
 	:oneliner:	Retained digest generation entries
 
+	At most tag_history=. A purge that finds it full trims it to the
+	limit less 4,096, or less a quarter of a limit under 16,384, and
+	raises g_tag_history_floor over the entries it drops.
+
 .. vinyl_vsc:: g_tag_history_bytes
 	:type:	gauge
 	:level:	info
@@ -879,9 +883,10 @@
 	:type:	gauge
 	:level:	info
 	:format: bytes
-	:oneliner:	Peak history table and pruning scratch bytes
+	:oneliner:	Peak history table and trim scratch bytes
 
-	Includes both tables while one is copied into the other.
+	Includes both tables while one is copied into the other, and a
+	trim's lists of the oldest entries.
 
 .. vinyl_vsc:: c_tag_history_rebuild
 	:type:	counter

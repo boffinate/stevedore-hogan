@@ -36,6 +36,9 @@
  * Locks. The walker holds one of tag_order_mtx, tag_view_mtx, q_mtx and a
  * registry shard's mutex at a time, but for q_mtx and tag_view_mtx inside
  * tag_order_mtx, and oh->mtx inside the shard's mutex in hogan_reg_ref().
+ * Each hold of tag_order_mtx in which it may change the history, in
+ * hogan_walk_run() and hogan_walk_fit(), is inside one of tag_change_mtx
+ * (see struct hogan_sc).
  * It writes the removal of entries to RocksDB holding tag_order_mtx, as a
  * purge does, so that no purge, reservation or tag registration comes
  * between the decision and the removal. It calls HSH_Kill() and
@@ -1094,8 +1097,9 @@ hogan_walk_late(struct hogan_walk *w, const struct hogan_walk_judge *j)
 }
 
 /* Removes the w->nret entries chosen in this hold of tag_order_mtx, which
- * the caller holds: from tag_gen, then from the history in RAM. Holding
- * tag_order_mtx throughout, nothing else changes the history meanwhile.
+ * the caller holds with tag_change_mtx: from tag_gen, then from the
+ * history in RAM. Holding both throughout, nothing else changes the
+ * history meanwhile.
  *
  * A failed write leaves the entries in RAM and stops the pass. Whether or
  * not RocksDB kept the deletes, both are safe: every record of an object
@@ -1132,6 +1136,7 @@ hogan_walk_retire(struct hogan_walk *w, int late)
 		return (0);
 	}
 	HOGAN_WALK_GATE(sc, "written");
+	HOGAN_CHANGE_HELD(sc);
 	PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
 	for (i = 0; i < w->nret; i++)
 		AN(hg_map_remove(sc->tag_gen, &w->ret[i].d, NULL));
@@ -1197,6 +1202,7 @@ hogan_walk_run(struct hogan_walk *w, size_t *pos, int late)
 	uint64_t us;
 	int error, more = 0, retired = 0;
 
+	hogan_change_lock(sc);
 	PTOK(pthread_mutex_lock(&sc->tag_order_mtx));
 	t0 = VTIM_mono();
 	w->nret = 0;
@@ -1229,6 +1235,7 @@ hogan_walk_run(struct hogan_walk *w, size_t *pos, int late)
  done:
 	w->hold = VTIM_mono() - t0;
 	PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
+	hogan_change_unlock(sc);
 	if (!late) {
 		us = (uint64_t)(w->hold * 1e6);
 		if (us > w->order_max_us)
@@ -1240,7 +1247,8 @@ hogan_walk_run(struct hogan_walk *w, size_t *pos, int late)
 	return (more);
 }
 
-/* Between two holds of tag_order_mtx, while another thread waits for it:
+/* Between two holds of tag_order_mtx, while another thread waits for it or
+ * for tag_change_mtx:
  * a pause HOGAN_WALK_PACE times as long as the last hold, as the scan
  * pauses between its groups. Letting the mutex go wakes a thread waiting
  * for it, but does not hand it over: taken again at once, the walker
@@ -1279,6 +1287,7 @@ hogan_walk_fit(struct hogan_walk *w)
 	uint64_t us;
 	size_t slots;
 
+	hogan_change_lock(sc);
 	PTOK(pthread_mutex_lock(&sc->tag_order_mtx));
 	t0 = VTIM_mono();
 	slots = hg_map_shrink_slots(sc->tag_gen);
@@ -1286,6 +1295,7 @@ hogan_walk_fit(struct hogan_walk *w)
 		(void)hogan_tag_gen_rebuild(sc, slots);
 	us = (uint64_t)((VTIM_mono() - t0) * 1e6);
 	PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
+	hogan_change_unlock(sc);
 	if (us > w->order_max_us)
 		w->order_max_us = us;
 	w->history_held_us += us;
