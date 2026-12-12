@@ -104,3 +104,11 @@ HOGAN_DEBUG=1 HOGAN_ASAN=1 HOGAN_WAL_FAULTS=1 scripts/docker-test.sh
 ```
 
 The helper returns one `EIO` from `fsync` or `fdatasync` only for a WAL descriptor in the fixture’s database directory. Each fixture requires evidence that the fault fired. Production tests cover purge failure, a request held for delivery, restart quarantine and replay. The suite also exercises a real WAL-sync error at the walker’s pre-retirement fence. Debug and ASan tests also fail the loader’s final deletion batch and check that it does not report successful deletion. Ordinary suites explicitly skip these fixtures. These tests exercise write errors; they do not prove hardware power-loss durability.
+
+## Campaign disk guard
+
+For a detached Docker campaign on a Linux benchmark server, run `bash scripts/guard-campaign-disk.sh EVIDENCE_DIR LAUNCHER_PID CONTAINER_NAME` alongside its launcher. The server must permit noninteractive `sudo` for `du` and Docker. The evidence directory must already exist. The guard samples that directory and its filesystem every 20 seconds, stopping the supplied launcher and container if evidence exceeds 10 GiB or free space falls below 50 GiB. Override these defaults with `DIRECT_REPRO_EVIDENCE_MAX_BYTES`, `DIRECT_REPRO_MIN_FREE_KIB` and `DIRECT_REPRO_GUARD_INTERVAL_SECONDS`.
+
+Passing tests can delete files while `du` visits them. The guard accepts the remaining numeric total even when that scan returns nonzero, and records its exit status. If either measurement is unavailable, it records `DISK_GUARD_ERROR` and stops the campaign. It writes samples to `disk-guard.log`, scan diagnostics to `guard-scan.stderr`, and stop reasons to `status`. This monitor supplements the launcher's hard timeout; it does not replace it.
+
+Run `python3 -I tests/campaign_disk_guard_test.py` inside the prepared Docker build environment to check partial scans, missing measurements and both disk limits. The tests substitute disk and Docker commands and signal only their own dummy launcher processes.
