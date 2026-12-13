@@ -76,7 +76,7 @@ Current per-store limits are:
 - 4,096 captured backend tasks.
 - Sixteen waiting or running purge jobs.
 
-A tagged response without a successful `begin_fetch()` reservation cannot be reused. Neither can a tagged response allocated in Transient, including short-lived responses and allocation fallbacks. Private responses are excluded from tagging.
+A tagged response without a successful `begin_fetch()` reservation cannot be reused. Neither can a tagged response allocated in Transient, including short-lived responses and allocation fallbacks: the requests that waited for its fetch receive it and no later request finds it. If one of its tags was purged while it was being fetched, `hogan.stale()` is true for it and those requests restart. Private responses are excluded from tagging.
 
 ## What a successful purge means
 

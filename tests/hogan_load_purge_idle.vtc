@@ -1,0 +1,72 @@
+vtest "hogan: purged() does nothing when no load is running"
+
+# With the load over, purged() is true on its first call: no restart, and
+# nothing remembered. A store name that is not a Hogan store fails the VCL
+# operation.
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Gen: 1" -body "a-1"
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Gen: 2" -body "a-2"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M" \
+	-vcl+backend {
+	import hogan from "${vmodhogan}";
+
+	sub vcl_recv {
+		if (req.method == "PURGE") {
+			return (purge);
+		}
+	}
+	sub vcl_purge {
+		if (req.http.X-Store) {
+			if (hogan.purged(req.http.X-Store, req.hash)) {
+				return (synth(200, "Other store"));
+			}
+			return (synth(500));
+		}
+		if (!hogan.purged("hogan", req.hash)) {
+			if (req.restarts == 0) {
+				return (restart);
+			}
+			return (synth(503, "Purge again later"));
+		}
+	}
+	sub vcl_synth {
+		set resp.http.X-Restarts = req.restarts;
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+} -start
+vinyl v1 -expect HOGAN.hogan.g_loaded == 1
+# Requests that began before the load ended take the second purge.
+delay 0.1
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.http.X-Gen == "1"
+	txreq -req PURGE -url "/a"
+	rxresp
+	expect resp.status == 200
+	expect resp.reason == "Purged"
+	expect resp.http.X-Restarts == "0"
+	txreq -url "/a"
+	rxresp
+	expect resp.http.X-Gen == "2"
+	txreq -req PURGE -url "/a" -hdr "X-Store: nosuch"
+	rxresp
+	expect resp.status == 503
+} -run
+server s1 -wait
+
+vinyl v1 -expect HOGAN.hogan.c_load_purge == 0
+vinyl v1 -expect HOGAN.hogan.c_load_purge_full == 0
+vinyl v1 -expect HOGAN.hogan.g_load_purges == 0

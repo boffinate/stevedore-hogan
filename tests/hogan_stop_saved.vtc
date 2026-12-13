@@ -1,0 +1,115 @@
+vtest "hogan: new objects after the warning of a stop delete no saved object"
+
+# RAM 4M. 30 objects of 200000 bytes are saved, so most of them are stubs
+# with their bodies on disk. A request held at the origin then keeps the
+# stop waiting after its warning, and a client that was connected before
+# the stop asks for 40 new objects, 8 MB. Nothing is saved after the
+# warning. Admitted the usual way, those objects would fill the RAM size
+# where eviction cannot reach them, and Vinyl would nuke from the old end
+# of its LRU: the saved stubs, whose deletes the clean stop would then
+# write. Instead they are admitted like objects created while saves are
+# stopped. While the stop is still held: nothing nuked, nothing deleted,
+# RAM within its size. After the restart all 30 are restored and hit.
+
+shell {
+	python3 -I ${testdir}/hogan_stop_origin.py ${tmpdir}/origin.port \
+	    ${tmpdir}/origin 200000 </dev/null >/dev/null 2>&1 &
+	echo $! > ${tmpdir}/origin.pid
+	for i in $(seq 50); do
+		test -f ${tmpdir}/origin.port && break
+		sleep 0.1
+	done
+	cat > ${tmpdir}/fill.vcl <<-EOV
+	vcl 4.1;
+	import hogan from "${vmodhogan}";
+	backend origin {
+		.host = "127.0.0.1";
+		.port = "$(cat ${tmpdir}/origin.port)";
+	}
+	sub vcl_recv {
+		if (req.url == "/__stopping") {
+			return (synth(200));
+		}
+	}
+	sub vcl_synth {
+		set resp.http.X-Stopping = hogan.stopping("hogan");
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+		set beresp.http.X-Obj = bereq.url;
+	}
+	EOV
+}
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,4M,memtable=512K,queue=512K" \
+	-vcl {
+	backend none none;
+} -start
+vinyl v1 -cliok "vcl.load fill ${tmpdir}/fill.vcl"
+vinyl v1 -cliok "vcl.use fill"
+vinyl v1 -cliok "param.set vsl_mask none"
+
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} s 0 29 200000 miss
+}
+vinyl v1 -expect HOGAN.hogan.c_persist == 30
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.c_stop_unsaved == 0
+
+shell {
+	urls=$(for i in $(seq 0 39); do printf '/u%d ' $i; done)
+	python3 -I ${testdir}/hogan_stop_client.py ${v1_addr} ${v1_port} \
+	    after ${tmpdir}/ready ${tmpdir}/origin \
+	    "vinylstat -n ${v1_name} -1 > ${tmpdir}/stats && sh ${testdir}/hogan_unsaved_check.sh ${v1_name}" \
+	    GET $urls </dev/null >${tmpdir}/client.out 2>&1 &
+	echo $! > ${tmpdir}/client.pid
+	for i in $(seq 300); do
+		test -f ${tmpdir}/ready && exit 0
+		sleep 0.1
+	done
+	cat ${tmpdir}/client.out
+	exit 1
+}
+
+vinyl v1 -stop
+
+shell -exit 0 -expect "40 requests after the warning, statuses 200, 0 errors" {
+	for i in $(seq 300); do
+		kill -0 $(cat ${tmpdir}/client.pid) 2>/dev/null || break
+		sleep 0.1
+	done
+	cat ${tmpdir}/client.out
+}
+shell {
+	stat() { awk -v n="$1" '$1 == n { print $2 }' ${tmpdir}/stats; }
+	set -x
+	test "$(stat HOGAN.hogan.c_stop_unsaved)" -eq 40
+	test "$(stat MAIN.n_lru_nuked)" -eq 0
+	test "$(stat HOGAN.hogan.c_delete)" -eq 0
+	test "$(stat HOGAN.hogan.g_objects)" -eq 30
+	test "$(stat HOGAN.hogan.c_persist)" -eq 30
+	test "$(stat MAIN.fetch_failed)" -eq 0
+	test "$(stat HOGAN.hogan.c_unsaved_fail)" -eq 0
+	test "$(stat HOGAN.hogan.c_stop_fetch_fail)" -eq 0
+	test "$(stat HOGAN.hogan.g_bytes)" -le 4194304
+	# An eighth of the RAM size is kept and a quarter is the limit;
+	# real bytes are added at the end of a fetch and then compared, so
+	# the peak can pass the limit by one object.
+	test "$(stat HOGAN.hogan.g_unsaved_peak)" -le 1300000
+	test ! -e ${tmpdir}/hogan.db/hogan.open
+}
+
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.g_loaded == 1
+vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 0
+vinyl v1 -expect HOGAN.hogan.c_restored == 30
+vinyl v1 -expect HOGAN.hogan.c_restore_skip == 0
+
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} s 0 29 200000 hit
+}
+vinyl v1 -expect MAIN.backend_req == 0
+
+shell {kill $(cat ${tmpdir}/origin.pid)}

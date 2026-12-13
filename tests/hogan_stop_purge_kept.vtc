@@ -1,0 +1,82 @@
+vtest "hogan: a purge during a stop still restarts a request holding the purged object"
+
+# After the warning of a stop a small tagged response is kept unsaved in
+# hogan's RAM. A second request hits it and is held in vcl_hit's call of
+# stale(), the URL is purged on another connection, and the request goes
+# on: in vcl_deliver the object is dying, and stale() must say so, so that
+# the VCL restarts and the request fetches again. During a stop stale()
+# passes one kind of dying object only, the one hogan itself expired
+# because the unsaved budget had no room for it, and this one was kept.
+
+shell {
+	python3 -I ${testdir}/hogan_stop_origin.py ${tmpdir}/origin.port \
+	    ${tmpdir}/origin </dev/null >/dev/null 2>&1 &
+	echo $! > ${tmpdir}/origin.pid
+	for i in $(seq 50); do
+		test -f ${tmpdir}/origin.port && break
+		sleep 0.1
+	done
+	cat > ${tmpdir}/cross.vcl <<-EOV
+	vcl 4.1;
+	import hogan from "${vmodhogan}";
+	backend origin {
+		.host = "127.0.0.1";
+		.port = "$(cat ${tmpdir}/origin.port)";
+	}
+	sub vcl_recv {
+		if (req.url == "/__stopping") {
+			return (synth(200));
+		}
+		if (req.method == "PURGE") {
+			return (purge);
+		}
+	}
+	sub vcl_synth {
+		set resp.http.X-Stopping = hogan.stopping("hogan");
+	}
+	sub vcl_hit { if (hogan.stale()) { return (restart); } }
+	sub vcl_deliver {
+		if (hogan.stale()) { return (restart); }
+		set resp.http.X-Restarts = req.restarts;
+	}
+	sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+	EOV
+}
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_stale_gate=${tmpdir}/gate" \
+	-vcl {
+	backend none none;
+} -start
+vinyl v1 -cliok "vcl.load cross ${tmpdir}/cross.vcl"
+vinyl v1 -cliok "vcl.use cross"
+
+shell {
+	python3 -I ${testdir}/hogan_stop_client.py ${v1_addr} ${v1_port} \
+	    cross ${tmpdir}/ready ${tmpdir}/origin ${tmpdir}/gate /t/k \
+	    </dev/null >${tmpdir}/client.out 2>&1 &
+	echo $! > ${tmpdir}/client.pid
+	for i in $(seq 300); do
+		test -f ${tmpdir}/ready && exit 0
+		sleep 0.1
+	done
+	cat ${tmpdir}/client.out
+	exit 1
+}
+
+vinyl v1 -stop
+
+shell -exit 0 -expect "crossing request: 200 gen 2 restarts 1, 0 errors" {
+	for i in $(seq 300); do
+		kill -0 $(cat ${tmpdir}/client.pid) 2>/dev/null || break
+		sleep 0.1
+	done
+	cat ${tmpdir}/client.out
+}
+shell {test ! -e ${tmpdir}/hogan.db/hogan.open}
+
+shell {kill $(cat ${tmpdir}/origin.pid)}

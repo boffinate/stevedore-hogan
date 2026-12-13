@@ -11,8 +11,8 @@
  *		written once, with BlobDB enabled
  *
  * The layouts are struct hogan_meta, struct hogan_fixed and struct
- * hogan_attr below. The default column family holds the bans and the id
- * mark.
+ * hogan_attr below. The default column family holds the bans, the id mark
+ * and the purges remembered for an unfinished load (hogan_loadpurge.inc).
  *
  * When RAM is full, an idle saved object is dropped whole: its body, struct
  * object with its headers, and its ESI data. Only struct hogan_obj (the stub)
@@ -110,6 +110,14 @@
  *			HOGAN_DEBUG builds only: while the file exists, the
  *			flushes of a clean stop with wal=0 fail as if RocksDB
  *			had returned an error, without flushing
+ *   test_load_purge_gate=<path>
+ *			HOGAN_DEBUG builds only: while the file exists, the
+ *			loader waits between its check of an object against
+ *			the remembered purges and the insert of that object;
+ *			<path>.held is created when it starts waiting
+ *   test_load_purge_max=<n>
+ *			HOGAN_DEBUG builds only: how many purges purged()
+ *			remembers while a load is unfinished (default 65536)
  *   test_late_free=<path>
  *			HOGAN_DEBUG builds only: while the file exists, up to
  *			16 frees of saved objects hold their deletes back
@@ -179,12 +187,13 @@
  * storage for shortlived seconds.
  *
  * Objects not saved for any other reason stay in hogan's RAM, within a
- * budget: created while saves are stopped (c_disk_full), or found unsaved
+ * budget: created while saves are stopped (c_disk_full) or after the
+ * warning that the child is stopping (c_stop_unsaved), or found unsaved
  * when the fetch ends. Hogan's eviction cannot drop them, because they are
  * not on disk, so they are counted in real bytes. While the fetch runs,
- * objects created during a stop hold a reservation that grows with the
- * body, and together with finished unsaved objects stay under the hard
- * limit, a quarter of the RAM size: a new object over it goes to
+ * objects created during a stop of saves hold a reservation that grows
+ * with the body, and together with finished unsaved objects stay under the
+ * hard limit, a quarter of the RAM size: a new object over it goes to
  * Transient, and a body that would grow past it fails its fetch. Their
  * allocations never make Vinyl nuke: what an LRU nuke finds is mostly
  * stubs, so it would delete saved objects for no RAM. When the fetch ends,
@@ -343,6 +352,9 @@
 #define HOGAN_WALK_BACKLOG	4096
 /* The most history entries retained for a running fetch. */
 #define HOGAN_WALK_HELD_MAX	65536
+/* Purges remembered while a load is unfinished, at 40 bytes a slot in a
+ * table kept at most half full: 5 MiB at this many. */
+#define HOGAN_LOAD_PURGE_MAX	65536
 
 static const char hogan_bans_key[] = "bans";
 static const char hogan_ban_prefix[] = "ban+";
@@ -429,6 +441,11 @@ struct hogan_rec {
 	/* The walker's: id is its number, and the writer reports it written
 	 * once everything queued before it is (walk_fenced). */
 #define HR_FENCE		5
+	/* A purge remembered for the loader: bans is the digest and bound the
+	 * id its records are below. HR_LPCLEAR removes every such key once a
+	 * load has run to its end (hogan_loadpurge.inc). */
+#define HR_LPURGE		6
+#define HR_LPCLEAR		7
 	uint64_t		id;
 	struct objcore		*oc;		/* HR_SAVE */
 	int			copied;		/* HR_SAVE, writer only */
@@ -521,8 +538,15 @@ struct hogan_obj {
 	 * writer has built the first record, and events before that are left
 	 * to the writer, which reads the objcore when it copies. 64 bits
 	 * because a collision skips a real change: if that change is a soft
-	 * purge, the object comes back fresh after a restart. */
+	 * purge, the object comes back fresh after a restart.
+	 *
+	 * An object with UNSAVED is never saved and has no such record, so
+	 * for it the field says instead whether hogan itself expired it for
+	 * the unsaved budget (HOGAN_UNSAVED_EXPIRED) or not (0): the struct
+	 * has no bit or byte left for that. Read and written atomically,
+	 * under no lock. */
 	uint64_t		saved_hash;
+#define HOGAN_UNSAVED_EXPIRED	1
 	/* What this object adds to g_live_bytes: an estimate from
 	 * hogan_allocobj() until its save is queued, then the size of its
 	 * records, and 0 once it will not be saved or no longer counts. The
@@ -659,6 +683,7 @@ struct hogan_sc {
 	char			*test_tag_record_corrupt;
 	char			*test_tag_record_missing;
 	char			*test_load_gate;
+	char			*test_load_purge_gate;
 	unsigned		test_restore_unclean;
 	char			*test_walk_now;
 	char			*test_walk_gate;
@@ -821,6 +846,27 @@ struct hogan_sc {
 	struct ban		*load_ban;
 	vtim_real		load_ban_t;
 	vtim_real		load_pending_t;
+	/* Purges remembered for the loader, under lp_mtx; see
+	 * hogan_loadpurge.inc. lp_tab is an open-addressed table of lp_cap
+	 * slots, a power of two, and is allocated only while a load is
+	 * unfinished and a purge has been remembered. lp_done is also read
+	 * without the mutex, as the test for "no load to protect". */
+	pthread_mutex_t		lp_mtx;
+	pthread_cond_t		lp_cond;
+	struct hogan_lp		*lp_tab;
+	size_t			lp_cap;
+	size_t			lp_n;
+	size_t			lp_max;
+	int			lp_done;
+	/* When the load ended; written before lp_done is set. */
+	vtim_real		lp_done_t;
+	/* A key may be in the default column family. */
+	int			lp_stored;
+	/* The loader is between its check of lp_cur and the end of that
+	 * object's HSH_Insert(). */
+	int			lp_busy;
+	unsigned		lp_waiters;
+	uint8_t			lp_cur[DIGEST_LEN];
 
 	/* Write-behind queue. A leaf lock: nothing else is taken while it is
 	 * held. */
@@ -1144,6 +1190,9 @@ static inline uint64_t hogan_mix(uint64_t);
 static struct obj_methods hogan_methods;
 static struct VSC_lck *lck_hogan;
 static struct hogan_sc *hogan_tag_store(const char *);
+static void hogan_lp_wb_put(const struct hogan_sc *, rocksdb_writebatch_t *,
+    const uint8_t *, uint64_t);
+static void hogan_lp_wb_clear(const struct hogan_sc *, rocksdb_writebatch_t *);
 static int hogan_tag_begin_fetch_inner(const struct vrt_ctx *, const char *);
 static int hogan_tag_invalidate_inner(const struct vrt_ctx *, const char *,
     const char *);
@@ -1299,6 +1348,15 @@ static inline void
 hogan_flag_clear(struct hogan_obj *ho, unsigned f)
 {
 	(void)__atomic_fetch_and(&ho->flags, (uint16_t)~f, __ATOMIC_ACQ_REL);
+}
+
+/* Whether hogan_bocdone() expired the object because the unsaved budget
+ * had no room to keep it. */
+static inline int
+hogan_unsaved_expired(const struct hogan_obj *ho)
+{
+	return ((hogan_flags(ho) & HO_F_UNSAVED) && __atomic_load_n(
+	    &ho->saved_hash, __ATOMIC_ACQUIRE) == HOGAN_UNSAVED_EXPIRED);
 }
 
 static uint64_t
@@ -2389,13 +2447,11 @@ hogan_test_gate(const char *path)
  * must therefore yield to an orderly stop, rather than turning one into a
  * deadlock. */
 static void
-hogan_test_load_gate(struct hogan_sc *sc)
+hogan_test_load_gate(struct hogan_sc *sc, const char *path)
 {
-	const char *path;
 	char held[PATH_MAX];
 	int closing, fd, l;
 
-	path = sc->test_load_gate;
 	if (path == NULL || access(path, F_OK) != 0)
 		return;
 	l = snprintf(held, sizeof held, "%s.held", path);
@@ -3473,6 +3529,12 @@ hogan_writer(void *priv)
 					fence = r->id;
 				nfence++;
 				break;
+			case HR_LPURGE:
+				hogan_lp_wb_put(sc, wb, r->bans, r->bound);
+				break;
+			case HR_LPCLEAR:
+				hogan_lp_wb_clear(sc, wb);
+				break;
 			default:
 				WRONG("hogan: queue record kind");
 			}
@@ -4200,6 +4262,28 @@ hogan_allocobj(struct worker *wrk, const struct stevedore *stv,
 		HSTAT_ADD(sc, c_too_big, 1);
 		return (0);
 	}
+	/* After the stop's warning nothing new is saved (hogan_bocdone()),
+	 * so a new object is admitted like one created while saves are
+	 * stopped: into reserved, bounded RAM for which nothing is nuked, or
+	 * into Transient storage. Admitted the usual way it would stay where
+	 * eviction cannot reach it, the RAM size would fill with such
+	 * objects within seconds of a stop under misses, and every later
+	 * allocation would make Vinyl nuke saved objects, whose deletes the
+	 * clean stop then writes. Ahead of the disk= check, whose last
+	 * resort nukes.
+	 *
+	 * Without a Content-Length it goes to Transient at once: admitted on
+	 * an estimate, its body could outgrow the limit and fail the fetch
+	 * (hogan_getspace()), and while saves are stopped for disk= that is
+	 * the price of a full disk, but a stop is routine. */
+	if (hogan_closing(sc)) {
+		HSTAT_ADD(sc, c_stop_unsaved, 1);
+		if (cl < 0) {
+			HSTAT_ADD(sc, c_unsaved_transient, 1);
+			return (0);
+		}
+		return (hogan_allocobj_unsaved(wrk, stv, sc, oc, wsl, bytes));
+	}
 	if (hogan_disk_full(sc, bytes)) {
 		HSTAT_ADD(sc, c_disk_full, 1);
 		__atomic_store_n(&sc->refused, 1, __ATOMIC_RELAXED);
@@ -4411,9 +4495,23 @@ hogan_getspace(struct worker *wrk, struct objcore *oc, ssize_t *sz,
 	if (oc->stobj->priv2 == 0)
 		return (SML_methods.objgetspace(wrk, oc, sz, ptr));
 	ho = hogan_ho(oc);
-	if (!(hogan_flags(ho) & HO_F_REFUSED))
-		return (SML_methods.objgetspace(wrk, oc, sz, ptr));
 	sc = hogan_sc_of(oc);
+	if (!(hogan_flags(ho) & HO_F_REFUSED)) {
+		if (!hogan_closing(sc))
+			return (SML_methods.objgetspace(wrk, oc, sz, ptr));
+		/* Created before the stop's warning and still fetched after
+		 * it: it will not be saved either, so its body may evict
+		 * saved bodies but nukes nothing. It holds no reservation,
+		 * and there are no more of these than fetches were running
+		 * when the warning came. */
+		sl = wrk->strangelove;
+		wrk->strangelove = 0;
+		r = SML_methods.objgetspace(wrk, oc, sz, ptr);
+		wrk->strangelove = sl;
+		if (!r)
+			HSTAT_ADD(sc, c_stop_fetch_fail, 1);
+		return (r);
+	}
 	CAST_OBJ_NOTNULL(o, oc->stobj->priv, OBJECT_MAGIC);
 	st = VTAILQ_FIRST(&o->list);
 	if (st != NULL && st->len < st->space)
@@ -4524,12 +4622,25 @@ hogan_setattr(struct worker *wrk, struct objcore *oc, enum obj_attr attr,
     ssize_t len, const void *ptr)
 {
 	void *r;
+	int sl;
 
 	if (attr == OA_ESIDATA && oc->stobj->priv2 != 0 &&
 	    (hogan_flags(hogan_ho(oc)) & HO_F_REFUSED))
 		r = hogan_setattr_esi_unsaved(wrk, hogan_sc_of(oc), oc, len,
 		    ptr);
-	else
+	else if (attr == OA_ESIDATA && oc->stobj->priv2 != 0 &&
+	    hogan_closing(hogan_sc_of(oc))) {
+		/* Created before the stop's warning: tried without nukes
+		 * first and then with them, for the reasons given at
+		 * hogan_setattr_esi_unsaved(). It holds no reservation to
+		 * charge. */
+		sl = wrk->strangelove;
+		wrk->strangelove = 0;
+		r = SML_methods.objsetattr(wrk, oc, attr, len, ptr);
+		wrk->strangelove = sl;
+		if (r == NULL)
+			r = SML_methods.objsetattr(wrk, oc, attr, len, ptr);
+	} else
 		r = SML_methods.objsetattr(wrk, oc, attr, len, ptr);
 	if (oc->stobj->priv2 != 0) {
 		/* The stub's copies would go stale. */
@@ -4811,9 +4922,15 @@ hogan_bocdone(struct worker *wrk, struct objcore *oc, struct boc *boc)
 		goto nosave;
 	if (oc->objhead == NULL)
 		goto nosave;
-	if (hogan_closing(sc))
-		goto nosave;
 	CAST_OBJ_NOTNULL(o, oc->stobj->priv, OBJECT_MAGIC);
+	/* After the stop's warning: not saved, and so charged, cut to
+	 * shortlived or expired like any object not saved. Left as it is, it
+	 * would stay in RAM for its whole TTL where eviction cannot reach
+	 * it. */
+	if (hogan_closing(sc)) {
+		unsaved = 1;
+		goto nosave;
+	}
 	VTAILQ_FOREACH(st, &o->list, list)
 		len += st->len;
 	bytes = hogan_rec_bytes(len, hogan_vary_len(sc, ho), (uint64_t)o->va_headers_len +
@@ -4971,6 +5088,12 @@ hogan_bocdone(struct worker *wrk, struct objcore *oc, struct boc *boc)
 	if (keep && hogan_unsaved_cut(oc)) {
 		HSTAT_ADD(sc, c_unsaved_kept, 1);
 	} else {
+		/* Before the kill, so that whoever sees the object dying for
+		 * this sees the mark too (hogan_tag_stale()). Not when
+		 * something else has killed it already. */
+		if (!(oc->flags & OC_F_DYING))
+			__atomic_store_n(&ho->saved_hash,
+			    HOGAN_UNSAVED_EXPIRED, __ATOMIC_RELEASE);
 		HSH_Kill(oc);
 		HSTAT_ADD(sc, c_unsaved_expired, 1);
 	}
@@ -5377,16 +5500,27 @@ hogan_oc_insert(struct worker *wrk, void *priv, struct objcore *oc,
 /* OEV_PUBLISH is emitted by the pinned Vinyl patch before HSH_Unbusy for
  * every reusable response. Hogan's storage method cannot see a response
  * routed directly to Transient, so reject tagged Transient/stubless objects
- * here. The normal Hogan method performs the full parse and registration. */
+ * here. The normal Hogan method performs the full parse and registration.
+ *
+ * Such an object is only marked dying: no later request finds it, but the
+ * requests waiting for its fetch deliver it, and stale() has nothing of
+ * hogan's to judge it by. If one of its tags was purged after its fetch
+ * reserved an id, those requests would get what the purge was for, so it
+ * is marked rejected as well, which stale() does report: they restart and
+ * fetch again, under a new reservation. Only for a purge known to have
+ * crossed: a header that does not parse or a view that is not ready would
+ * reject the refetch too, and the requests would run out of restarts. */
 static void v_matchproto_(obj_event_f)
 hogan_oc_publish(struct worker *wrk, void *priv, struct objcore *oc,
     unsigned ev)
 {
 	struct hogan_sc *sc;
 	struct hogan_fetch_state *fs;
+	struct hogan_tagset *set = NULL;
 	struct busyobj *bo;
 	const char *tag;
-	int multiple;
+	char *err = NULL;
+	int multiple, elsewhere, crossed = 0;
 
 	assert(ev == OEV_PUBLISH);
 	CAST_OBJ_NOTNULL(sc, priv, HOGAN_SC_MAGIC);
@@ -5416,14 +5550,30 @@ hogan_oc_publish(struct worker *wrk, void *priv, struct objcore *oc,
 		return;
 	bo = THR_GetBusyobj();
 	tag = hogan_tag_header(wrk, oc, sc, &multiple);
+	elsewhere = oc->stobj->stevedore != sc->stv || oc->stobj->priv2 == 0;
+	/* Parsed before the lock: it allocates. */
+	if (tag != NULL && !multiple && elsewhere) {
+		set = hogan_tags_parse(tag, strlen(tag), sc->tag_max_count,
+		    sc->tag_max_bytes, &err);
+		free(err);
+	}
 	hogan_order_lock(sc);
 	fs = bo == NULL ? NULL : hogan_tag_fetch_locked(sc, bo);
 	if (((sc->tag_uncertain || sc->tag_startup_unready) &&
 	    oc->stobj->stevedore == sc->stv) ||
 	    (tag != NULL && (fs == NULL || fs->sc != sc || multiple ||
-	    oc->stobj->stevedore != sc->stv || oc->stobj->priv2 == 0)))
+	    elsewhere)))
 		__atomic_fetch_or(&oc->flags, OC_F_DYING, __ATOMIC_RELEASE);
+	if (set != NULL && fs != NULL && fs->sc == sc &&
+	    fs->reservation != 0 && !sc->tag_uncertain &&
+	    !sc->tag_startup_unready)
+		crossed = hogan_tag_set_stale_locked(sc, fs->reservation, set);
 	PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
+	hogan_tagset_free(set);
+	if (crossed) {
+		ObjSetFlag(wrk, oc, OF_PUBLISH_REJECTED, 1);
+		HSTAT_ADD(sc, c_tag_reject, 1);
+	}
 }
 
 /* The callback's const objcore is a Vinyl ABI choice. This writes only
@@ -5758,6 +5908,8 @@ hogan_load_bans_read(struct hogan_sc *sc)
 	Lck_Unlock(&ban_mtx);
 }
 
+#include "hogan_loadpurge.inc"
+
 /*--------------------------------------------------------------------
  * Startup: recreate an objcore for every saved object. CF meta and CF fixed
  * are read in one pass, in step, since both are keyed by id, and each object
@@ -6015,6 +6167,7 @@ hogan_restore_one(struct worker *wrk, struct hogan_sc *sc, uint64_t id,
 	vtim_real ban_t;
 	uint16_t vary_id = 0;
 	unsigned ntags = 0;
+	int entered = 0;
 
 	*moved = 0;
 	memset(&f, 0, sizeof f);
@@ -6030,13 +6183,26 @@ hogan_restore_one(struct worker *wrk, struct hogan_sc *sc, uint64_t id,
 			vary = NULL;
 		PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
 	}
-	if (m != NULL && vary != NULL && EXP_WHEN(m) >= t_now)
+	/* Last of the checks, so that only a record otherwise fit to restore
+	 * counts as dropped for a purge. */
+	if (m != NULL && vary != NULL && EXP_WHEN(m) >= t_now) {
+		if (hogan_lp_enter(sc, f.digest, id)) {
+			HSTAT_ADD(sc, c_restore_purged, 1);
+			return (0);
+		}
+		entered = 1;
+#ifdef HOGAN_DEBUG
+		hogan_test_load_gate(sc, sc->test_load_purge_gate);
+#endif
 		ban = BAN_FindBan(m->ban_t);
+	}
 	/* A body record that cannot be read shows at the first use, as a
 	 * placeholder, rather than here. A saved ban that is missing is never
 	 * replaced by another: it may have been retired, which would be safe,
 	 * or lost with its tests, which would not. */
 	if (ban == NULL) {
+		if (entered)
+			hogan_lp_leave(sc);
 		return (0);
 	}
 	ban_t = m->ban_t;
@@ -6114,6 +6280,7 @@ hogan_restore_one(struct worker *wrk, struct hogan_sc *sc, uint64_t id,
 	oc->refcnt++;
 	HSH_Insert(wrk, f.digest, oc, ban);
 	AN(oc->ban);
+	hogan_lp_leave(sc);
 	HSH_DerefBoc(wrk, oc);
 	(void)HSH_DerefObjCore(wrk, &oc);
 	wrk->stats->n_object++;
@@ -6202,7 +6369,7 @@ hogan_loader(struct worker *wrk, void *priv)
 			break;
 #ifdef HOGAN_DEBUG
 		if (restored + skipped > 0)
-			hogan_test_load_gate(sc);
+			hogan_test_load_gate(sc, sc->test_load_gate);
 #endif
 		if (hogan_closing(sc)) {
 			stopped = 1;
@@ -6314,6 +6481,7 @@ loader_done:
 	 * to trip over again. */
 	if (sc->tag_load_failed)
 		hogan_unclean(sc, "the loader could not read or clean the store");
+	hogan_lp_finish(sc, stopped && !sc->tag_load_failed);
 	/* load_ban may be retired once the hold is let go. */
 	sc->load_ban = NULL;
 	BAN_Release();
@@ -6944,7 +7112,7 @@ hogan_db_open(struct hogan_sc *sc)
 	size_t kl, vl;
 	char *err = NULL, mkey[8];
 	char **xe;
-	uint64_t mark = 0, history_floor = 0, history_max = 0;
+	uint64_t mark = 0, history_floor = 0, history_max = 0, lp_high;
 	int have_floor = 0, have_high = 0;
 	size_t logsz, small;
 	unsigned u;
@@ -7232,6 +7400,14 @@ hogan_db_open(struct hogan_sc *sc)
 		if (err != NULL)
 			WRONG("hogan: cannot recover highest object id");
 	}
+	/* A remembered purge drops every record of its URL below the id it
+	 * names, and that id can be ahead of the mark and of every record:
+	 * the mark moves only with a save, and the run that remembered the
+	 * purge may have given ids to objects it never saved. Issued again,
+	 * such an id would put a copy fetched after the purge under it. */
+	lp_high = hogan_lp_load(sc);
+	if (lp_high > sc->next_id)
+		sc->next_id = lp_high;
 	if (sc->next_id == 0)
 		sc->next_id = 1;
 	if (sc->wiped && sc->wipe_next_id > sc->next_id)
@@ -8041,6 +8217,7 @@ hogan_init(struct stevedore *parent, int ac, char * const *av)
 	ALLOC_OBJ(sc, HOGAN_SC_MAGIC);
 	AN(sc);
 	sc->blockcache = 16 << 20;
+	sc->lp_max = HOGAN_LOAD_PURGE_MAX;
 	sc->linger = 1000;
 	sc->blob_gc = 1;
 	sc->direct_reads = 1;
@@ -8319,6 +8496,13 @@ hogan_init(struct stevedore *parent, int ac, char * const *av)
 				AN(sc->test_save_gate);
 				e = NULL;
 			}
+		} else if (!strncmp(arg, "test_load_purge_gate=", 21)) {
+			if (arg[21] != '/')
+				e = "test_load_purge_gate must be an absolute path";
+			else {
+				sc->test_load_purge_gate = strdup(arg + 21);
+				AN(sc->test_load_purge_gate);
+			}
 		} else if (!strncmp(arg, "test_load_gate=", 15)) {
 			if (arg[15] != '/')
 				e = "test_load_gate must be an absolute path";
@@ -8327,6 +8511,14 @@ hogan_init(struct stevedore *parent, int ac, char * const *av)
 				AN(sc->test_load_gate);
 				e = NULL;
 			}
+		} else if (!strncmp(arg, "test_load_purge_max=", 20)) {
+			errno = 0;
+			lu = strtoul(arg + 20, &p, 10);
+			if (errno != 0 || !hogan_isdigit(arg[20]) ||
+			    *p != '\0' || lu > HOGAN_LOAD_PURGE_MAX)
+				e = "test_load_purge_max must be 0 to 65536";
+			else
+				sc->lp_max = lu;
 		} else if (!strncmp(arg, "test_walk_now=", 14)) {
 			if (arg[14] != '/')
 				e = "test_walk_now must be an absolute path";
@@ -8756,6 +8948,8 @@ hogan_open(struct stevedore *st)
 		AN(sc->tag_pending);
 	}
 	PTOK(pthread_mutex_init(&sc->q_mtx, NULL));
+	PTOK(pthread_mutex_init(&sc->lp_mtx, NULL));
+	PTOK(pthread_cond_init(&sc->lp_cond, NULL));
 	PTOK(pthread_mutex_init(&sc->ring_mtx, NULL));
 	PTOK(pthread_mutex_init(&sc->bans_mtx, NULL));
 	/* The linger and gauge deadlines are monotonic: a wall-clock step

@@ -46,6 +46,8 @@ sub vcl_backend_refresh {
 
 Call `hogan.stale()` after any changes to `resp.status`, `ETag` or `Last-Modified` in `vcl_deliver`. It reads a body still on disk before headers are sent, so a failed read can trigger a refetch. See [read failures](docs/memory.md#read-failures) for details. Tag invalidation needs [additional VCL](docs/disk-tags.md#configure-tags).
 
+Two more calls protect the store around a restart. `hogan.stopping()` lets the VCL close client connections once a stop has begun, without which a stop under traffic is killed after 60 seconds and the store is emptied. `hogan.purged()` makes a URL purge hold when it arrives while the store is still loading. See [stopping a cache that is in use](docs/persistence.md#stopping-a-cache-that-is-in-use) and [URL purges during restoration](docs/persistence.md#url-purges-during-restoration).
+
 ## Options
 
 Append comma-separated options after the RAM size, for example:

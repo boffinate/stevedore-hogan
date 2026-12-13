@@ -1,0 +1,80 @@
+vtest "hogan: a purge rejects a tagged fetch that crossed it and went to Transient"
+
+# With disk=128M and queue=256K an object of 1.8 MB with a Content-Length is
+# too big to save, so hogan refuses it and Vinyl stores it in Transient
+# storage. It carries a tag, and the tag is purged while the origin holds
+# the response. No later request can find such an object, but the request
+# that waits for the fetch has it in hand: stale() must report it, so that
+# the VCL restarts and the client gets what the origin sends after the
+# purge. The second fetch crosses no purge and is delivered.
+
+barrier b_ready cond 2
+barrier b_release cond 2
+
+server s1 {
+	rxreq
+	expect req.url == "/big"
+	barrier b_ready sync
+	barrier b_release sync
+	# The refetch can ask for a connection before the first fetch has
+	# handed this one back, and then opens another; closing it makes the
+	# refetch always open a new one.
+	txresp -hdr "Connection: close" -hdr "X-Cache-Tags: foo" \
+	    -hdr "X-Gen: 1" -bodylen 1800000
+	accept
+	rxreq
+	expect req.url == "/big"
+	txresp -hdr "X-Cache-Tags: foo" -hdr "X-Gen: 2" -bodylen 1800000
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=128M,memtable=256K,queue=256K,tags=X-Cache-Tags" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver {
+			if (hogan.stale()) { return (restart); }
+			set resp.http.X-Restarts = req.restarts;
+		}
+
+		sub vcl_recv {
+			if (req.url == "/invalidate") {
+				if (hogan.invalidate("hogan", "foo")) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch {
+			hogan.begin_fetch("hogan");
+		}
+		sub vcl_backend_response {
+			set beresp.ttl = 1h;
+		}
+	} -start
+
+client coriginator {
+	txreq -url "/big"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Gen == "2"
+	expect resp.http.X-Restarts == "1"
+	expect resp.bodylen == 1800000
+} -start
+
+barrier b_ready sync
+
+client cpurge {
+	txreq -url "/invalidate"
+	rxresp
+	expect resp.status == 200
+} -run
+
+barrier b_release sync
+client coriginator -wait
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 2
+vinyl v1 -expect HOGAN.hogan.c_too_big == 2
+vinyl v1 -expect HOGAN.hogan.c_tag_reject == 1

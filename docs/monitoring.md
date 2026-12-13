@@ -59,4 +59,6 @@ Tagged stores now default to `walk=on`. Use `c_walk_pass`, `g_walk_running` and 
 
 `g_unclean_wipe=1` means this child found the marker of a stop that was not clean and started with an empty store; expect origin refills. `g_wipe_files` counts the old store's files still to delete in the background. `g_unclean=1` means something this child wrote may not be on disk, and the next start will empty the store. See [the marker](persistence.md#the-marker).
 
+While a load is unfinished, `g_load_purges` is the number of purged URLs `hogan.purged()` is remembering, `c_load_purge` counts those it has taken and `c_restore_purged` the records the loader dropped for them. A rise in `c_load_purge_full` means purges were refused and must be sent again. After a stop has begun, `c_stop_unsaved` counts the new objects that will not be saved and `c_stop_fetch_fail` the fetches that failed for want of room; neither should move at any other time.
+
 Wait for `g_loaded=1` before treating restore counts as final. It means the loader ended, not that it succeeded. Reconcile `c_restored`, `c_restore_skip`, `c_restore_newest` and `c_restore_capped` with logs, persistence errors and expected contents. A skipped record is not proof its deletion committed. Sampled counters cannot replace a [consistent stopped-store audit](cleanup-verifier.md).

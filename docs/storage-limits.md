@@ -71,7 +71,7 @@ During a save stop, Hogan does not let ordinary allocations for newly admitted u
 If saving resumes before the fetch finishes, Hogan saves the object (`c_unsaved_resumed`). A failed or abandoned fetch admitted during a stop counts in `c_unsaved_dropped`. The accounting identity is:
 
 ```text
-c_disk_full + c_unsaved_at_end
+c_disk_full + c_stop_unsaved + c_unsaved_at_end
 = c_unsaved_kept + c_unsaved_expired + c_unsaved_resumed
   + c_unsaved_transient + c_unsaved_dropped
 ```
@@ -79,6 +79,24 @@ c_disk_full + c_unsaved_at_end
 `c_unsaved_at_end` counts objects admitted for saving but found unsavable at completion. Both unsaved gauges return to zero after those objects are freed. Unsaved objects count in neither `g_objects` nor `g_live_bytes` and cannot be restored.
 
 With the default queue size, any object small enough to save fits the keep budget. If `queue=` exceeds one eighth of RAM, the largest unsaved objects always expire immediately. Refreshes also create new objects, replacing and deleting the old saved copy; a prolonged save stop can therefore shrink the persistent cache.
+
+### New objects while the child stops
+
+Vinyl tells Hogan early in a stop that the child is stopping, then waits for running requests to finish. Nothing is saved after that warning, so the responses fetched in that time are lost at the stop. They still reach their clients, and they take the same limited room as objects created while saves are stopped: the keep budget and the in-flight limit above, with nothing removed from Vinyl's LRU for them. `c_stop_unsaved` counts them.
+
+Two cases differ from a disk-full stop of saves. A response without a Content-Length goes to Transient storage straight away: admitted on an estimate, its body could outgrow the limit and fail the fetch, which is an acceptable price for a full disk but not for a routine stop. And in a tagged store, `hogan.stale()` does not treat an object that Hogan itself expired for the budget as stale during a stop, because its own request would be restarted, fetch again and end in a 503 once it ran out of restarts. An unsaved object that is dying for any other reason, a purge among them, is stale as always. A URL purge that arrives after Hogan has expired the object leaves no mark on it, so the requests still holding it deliver it; no later request can find it.
+
+An object whose fetch began before the warning and is still running after it is not saved either, and counts in `c_unsaved_at_end`. Its remaining body allocations may evict saved bodies from RAM but remove nothing from the LRU; one that finds no room fails its fetch (`c_stop_fetch_fail`). ESI data is the exception, as above.
+
+Admitted the normal way, these objects would stay in RAM where eviction cannot reach them. A stop that waits under a stream of misses would fill the RAM size within seconds, and Vinyl would then remove saved objects from its LRU to make room, whose deletions the clean stop writes to disk.
+
+Three things can still take a saved object away during a stop:
+
+- A refresh. When an expired object is revalidated or fetched again after the warning, Vinyl replaces it with the new object, which is not saved, and the old record is deleted when the old object is freed, as during a disk-full stop of saves. After the restart that URL is fetched in full. Hogan cannot tell a replaced object from a purged one when it is freed, so it cannot keep the record.
+- An allocation that was already under way at the instant of the warning. It may remove up to `nuke_limit` objects from the LRU.
+- ESI data for an object whose fetch began before the warning, when it finds no room without removing something.
+
+A tagged response that goes to Transient storage cannot be shared: it is marked dying before it becomes visible, and only the requests waiting for its fetch have it. If one of its tags was purged while it was being fetched, Hogan also marks it rejected, `hogan.stale()` is true for it, and a VCL that restarts on `hogan.stale()` fetches again, as for a rejected object in Hogan's own storage. Each purge crossed costs the request one restart; a request that uses up `max_restarts` this way gets Vinyl's 503, as it does for objects in Hogan's storage. The check needs the fetch to have called `hogan.begin_fetch()` and a tag header Hogan can read: a response with the header repeated, with a header that does not parse or exceeds the tag limits, or fetched while the purge history is not usable, is delivered to its waiting requests unchecked, as before. It applies whenever a tagged object reaches Transient storage, not only during a stop; a stop sends more of them there. A purge answered after the object was published, in the moment before its requests reach `vcl_deliver`, is not seen.
 
 ### Disk reserve
 

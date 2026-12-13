@@ -410,7 +410,8 @@
 	:level:	info
 	:oneliner:	Saved objects not restored at startup
 
-	Expired, unreadable, tied to a ban that no longer exists, or written
+	Expired, unreadable, tied to a ban that no longer exists, purged by
+	URL before the loader reached them (c_restore_purged), or written
 	in another on-disk format. A database in another format is cleared
 	whole, and every record in it counts here.
 
@@ -427,6 +428,43 @@
 	the loader attached them to the newest ban and queued a metadata
 	update naming it. They are part of c_restored, and their updates
 	are counted in c_meta_update once written.
+
+.. vinyl_vsc:: c_restore_purged
+	:type:	counter
+	:level:	info
+	:oneliner:	Saved objects not restored because their URL was purged during a load
+
+	The loader found the record after purged() had remembered its hash,
+	in this run or in one whose load a stop cut short. Counted when the
+	record is found, during the load, and also in c_restore_skip once the
+	loader has ended.
+
+.. vinyl_vsc:: c_load_purge
+	:type:	counter
+	:level:	info
+	:oneliner:	URL purges remembered for the loader
+
+	Hashes purged() added, or raised to cover this run's records, while
+	the load was unfinished. A purge of a hash already remembered does
+	not count again.
+
+.. vinyl_vsc:: c_load_purge_full
+	:type:	counter
+	:level:	info
+	:oneliner:	URL purges the store could not remember
+
+	purged() returned false because as many hashes as it may hold were
+	remembered already, or the entry could not be allocated or written.
+	The purger has to send the purge again.
+
+.. vinyl_vsc:: g_load_purges
+	:type:	gauge
+	:level:	info
+	:oneliner:	URL purges remembered for the loader now
+
+	0 once a load has run to its end: the table is freed then. After a
+	stop that cut the load short it keeps its value until the child
+	exits.
 
 .. vinyl_vsc:: g_loaded
 	:type:	gauge
@@ -681,10 +719,31 @@
 	:oneliner:	Objects created while saves ran and found unsaved at the end of the fetch
 
 	Saves had stopped (c_late_disk_full), the body was too big
-	(c_late_too_big), or the queue was full while writes failed. With
-	c_disk_full, these are the objects c_unsaved_kept,
+	(c_late_too_big), the queue was full while writes failed, or the
+	warning of a stop came during the fetch. With c_disk_full and
+	c_stop_unsaved, these are the objects c_unsaved_kept,
 	c_unsaved_expired, c_unsaved_resumed, c_unsaved_transient and
 	c_unsaved_dropped account for.
+
+.. vinyl_vsc:: c_stop_unsaved
+	:type:	counter
+	:level:	info
+	:oneliner:	Objects created after the warning of a stop
+
+	Nothing is saved once Vinyl has told the store that the child is
+	stopping, so an object created after that is admitted like one
+	created while saves are stopped: within the unsaved limits and with
+	nothing nuked for it, or in Transient storage, where one without a
+	Content-Length always goes. It is lost at the stop.
+
+.. vinyl_vsc:: c_stop_fetch_fail
+	:type:	counter
+	:level:	info
+	:oneliner:	Body allocations refused after the warning of a stop
+
+	For an object created before the warning and still fetched after it:
+	no RAM could be found without nuking, and nothing is nuked for an
+	object that will not be saved. Each fails its fetch.
 
 .. vinyl_vsc:: c_late_disk_full
 	:type:	counter

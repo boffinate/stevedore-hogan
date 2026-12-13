@@ -1,0 +1,131 @@
+vtest "hogan: a tag purged while the store loads holds, with and without a stop"
+
+# Three objects carry the tag t1. After a restart the loader is held behind
+# the first and the tag is purged. A tag purge does not depend on what is
+# in Vinyl's hash: the loader compares each record's tags with the purge
+# when it reaches it, and the one already restored is found stale at its
+# next hit. So all three are fetched again. The second half purges the tag
+# the same way and then stops the child with the load unfinished; after the
+# next start nothing from before the purge is served either.
+
+shell {
+	python3 -I ${testdir}/hogan_stop_origin.py ${tmpdir}/origin.port \
+	    ${tmpdir}/origin </dev/null >/dev/null 2>&1 &
+	echo $! > ${tmpdir}/origin.pid
+	for i in $(seq 50); do
+		test -f ${tmpdir}/origin.port && break
+		sleep 0.1
+	done
+	cat > ${tmpdir}/tags.vcl <<-EOV
+	vcl 4.1;
+	import hogan from "${vmodhogan}";
+	backend origin {
+		.host = "127.0.0.1";
+		.port = "$(cat ${tmpdir}/origin.port)";
+	}
+	sub vcl_recv {
+		if (req.url == "/invalidate") {
+			if (hogan.invalidate("hogan", "t1")) {
+				return (synth(200));
+			}
+			return (synth(503));
+		}
+	}
+	sub vcl_hit { if (hogan.stale()) { return (restart); } }
+	sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+	EOV
+}
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_load_gate=${tmpdir}/gate" \
+	-vcl {
+	backend none none;
+} -start
+vinyl v1 -cliok "vcl.load tags ${tmpdir}/tags.vcl"
+vinyl v1 -cliok "vcl.use tags"
+
+client c1 {
+	txreq -url "/t/a" -hdr "Host: purge.test"
+	rxresp
+	txreq -url "/t/b" -hdr "Host: purge.test"
+	rxresp
+	txreq -url "/t/c" -hdr "Host: purge.test"
+	rxresp
+	expect resp.http.X-Gen == "1"
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 3
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -stop
+
+shell {touch ${tmpdir}/gate}
+vinyl v1 -start
+shell {
+	for n in $(seq 1 250); do
+		test -f ${tmpdir}/gate.held && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
+client c1 {
+	txreq -url "/invalidate"
+	rxresp
+	expect resp.status == 200
+} -run
+shell {rm ${tmpdir}/gate ${tmpdir}/gate.held}
+vinyl v1 -expect HOGAN.hogan.g_loaded == 1
+
+client c1 {
+	txreq -url "/t/a" -hdr "Host: purge.test"
+	rxresp
+	expect resp.http.X-Gen == "2"
+	txreq -url "/t/b" -hdr "Host: purge.test"
+	rxresp
+	expect resp.http.X-Gen == "2"
+	txreq -url "/t/c" -hdr "Host: purge.test"
+	rxresp
+	expect resp.http.X-Gen == "2"
+} -run
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -stop
+
+shell {touch ${tmpdir}/gate}
+vinyl v1 -start
+shell {
+	for n in $(seq 1 250); do
+		test -f ${tmpdir}/gate.held && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
+client c1 {
+	txreq -url "/invalidate"
+	rxresp
+	expect resp.status == 200
+} -run
+vinyl v1 -expect HOGAN.hogan.g_loaded == 0
+vinyl v1 -stop
+shell {test ! -e ${tmpdir}/hogan.db/hogan.open}
+
+shell {rm ${tmpdir}/gate ${tmpdir}/gate.held}
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.g_loaded == 1
+vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 0
+
+client c1 {
+	txreq -url "/t/a" -hdr "Host: purge.test"
+	rxresp
+	expect resp.http.X-Gen == "3"
+	txreq -url "/t/b" -hdr "Host: purge.test"
+	rxresp
+	expect resp.http.X-Gen == "3"
+	txreq -url "/t/c" -hdr "Host: purge.test"
+	rxresp
+	expect resp.http.X-Gen == "3"
+} -run
+
+shell {kill $(cat ${tmpdir}/origin.pid)}

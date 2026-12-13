@@ -19,10 +19,36 @@ The store is restored only after a clean stop. Anything else empties it at the n
 | Clean stop with healthy storage | The writer drains the queue, the WAL is synced (with `wal=0`, every memtable is flushed instead), and the next start restores everything. |
 | Stop during a write failure | Batches still failing at the stop are given up. The stop is not clean, and the next start empties the store. |
 | Process crash, `kill -9`, or a panic and the manager's restart | The next start empties the store. Every object is fetched again. |
-| A stop that outlasts the manager's wait | Vinyl waits for running requests and fetches before Hogan can finish its stop. If the child has not exited after `cli_timeout` × 10 × 0.1 s (60 s by default), the manager kills it, and the next start empties the store. A slow download, a pipe or a long streamed fetch at the stop is enough. Drain traffic before a planned stop, or raise `cli_timeout`. A service manager that kills sooner (`docker stop` waits 10 s) has the same effect. |
+| A stop that outlasts the manager's wait | Vinyl waits for running requests and fetches before Hogan can finish its stop. If the child has not exited after `cli_timeout` × 10 × 0.1 s (60 s by default), the manager kills it, and the next start empties the store. Clients that keep sending on connections they already have, a slow download, a pipe or a long streamed fetch at the stop is enough. Follow [stopping a cache that is in use](#stopping-a-cache-that-is-in-use). A service manager that kills sooner (`docker stop` waits 10 s) has the same effect. |
 | Machine or storage power loss | The next start empties the store, whatever `sync=` says. |
 
 The reason is the deletes and metadata updates a crash can lose: a lost delete would restore a purged, banned or evicted object, and a lost metadata update would restore an older TTL or ban time. Starting empty costs origin traffic, but nothing removed before the crash is served again.
+
+### Stopping a cache that is in use
+
+A stop closes the listening sockets first, so no new connection arrives. Vinyl then tells Hogan that the child is stopping and waits until no request is running. Connections that are already open stay open: a client that sends its next request straight after each response keeps the child busy, the wait never ends, and after 60 seconds the manager kills the child. The store is then emptied at the next start.
+
+To stop without losing the store:
+
+1. Take the cache out of rotation. Stop sending it traffic at the load balancer or in DNS, and wait until requests have fallen away. This is the step that matters most; the rest covers the clients that remain.
+2. Have the VCL close connections once the stop has begun. `hogan.stopping()` is true from the moment Vinyl warns the store:
+
+   ```vcl
+   sub vcl_deliver {
+       if (hogan.stopping("hogan")) { set resp.http.Connection = "close"; }
+   }
+   sub vcl_synth {
+       if (hogan.stopping("hogan")) { set resp.http.Connection = "close"; }
+   }
+   ```
+
+   Each connection then gets one more response, marked `Connection: close`, and is closed. With clients reading and missing back to back, this ended the wait within one to four seconds in tests.
+3. Stop the child (`vinyladm stop`, or stop the service). Give the service manager more time than the stop can take: at least the manager's 60 seconds.
+4. Check the log for `hogan: stopped cleanly; the next start restores the store`. After the next start, `g_unclean_wipe` must be 0.
+
+The header acts only when a response is sent, so it does not end a request that is already waiting. A fetch from an origin that has stopped answering holds its request until `first_byte_timeout` or `between_bytes_timeout` runs out, 60 seconds each by default, and the manager waits 60 seconds too. In tests with the default timeouts such a stop ended cleanly, but in the closest case only about half a second ahead of the kill; with `first_byte_timeout=70` the child was killed, and with `cli_timeout=90` as well it stopped cleanly after 69 seconds. A client downloading slowly holds its request until it has the whole body. If a stop must survive either, raise `cli_timeout` so that the manager waits longer than the slowest request can take, or lower the backend timeouts.
+
+New responses fetched after the warning are delivered but not saved: see [new objects while the child stops](storage-limits.md#new-objects-while-the-child-stops). What was saved before the warning is restored, with the exceptions listed there: chiefly an expired object that is refreshed during the stop.
 
 ### The marker
 
@@ -80,6 +106,29 @@ After a clean stop, Hogan restores saved metadata as stubs and loads bodies on d
 `g_loaded=1` means the loader ended, including an empty store. It does not mean restoration succeeded. Inspect the restore log, final counts and persistence errors. Loader metadata updates can still be queued after restoration ends; `g_queue_items=0` shows they have drained.
 
 An orderly stop partway through restoration is clean, but can lose some cache contents at the next start: unvisited records may name a completed ban that shutdown retires. The next loader rejects those records and requests refetch from the origin. This does not revive an acknowledged tag invalidation, but it can increase origin load. A crash during restoration empties the store like any other.
+
+### URL purges during restoration
+
+Requests are served while the loader runs. Vinyl's own purge (`return (purge)`) removes what is in its hash at that moment, and an object the loader has not reached yet is not there: without help the purge is answered, and the loader then restores the old copy. A tag purge does not have this gap, because the loader checks each record's tags against the purge history when it reaches it.
+
+To close it, pass each purged URL to Hogan from `vcl_purge`:
+
+```vcl
+sub vcl_purge {
+    if (!hogan.purged("hogan", req.hash)) {
+        if (req.restarts == 0) { return (restart); }
+        return (synth(503, "Purge again later"));
+    }
+}
+```
+
+While a load is unfinished, `purged()` remembers the hash, and the loader drops every record it finds for it, all variants included. Vinyl has already purged by the time `vcl_purge` runs, and the loader may have restored the object in between, so the first call for a request returns false and the VCL restarts: the purge then runs a second time, after the hash was remembered, and the second call returns true. The request must take the same path to `return (purge)` after the restart. A VCL that already restarts for other reasons needs its own way to tell the first call from the second, and a higher `max_restarts` if it comes close to the limit.
+
+At most 65,536 purged URLs are remembered, 40 bytes each in a table of at most 5 MiB, and the table exists only until the load ends. Past that number `purged()` returns false on every call, and the VCL above answers the purger 503: that purge is not known to hold, and the purger must send it again, at the latest once `g_loaded` is 1. Requests that read are not affected. `c_load_purge_full` counts these refusals, `c_load_purge` the URLs remembered and `c_restore_purged` the records the loader dropped for them.
+
+Each remembered URL is also written to the store, so that it holds if the child is stopped before the load ends: the next start reads them back before its loader runs. A load that runs to its end removes them. A copy fetched after the purge is not affected by it, in the same run or a later one.
+
+Once the load has ended, `purged()` returns true on the first call and does nothing more. Only a request that was already under way when the load ended is restarted once.
 
 Hogan does not support two persistent Hogan stores in one child: their restoration can interfere through Vinyl’s shared ban list. See [storage format and compatibility](storage-format.md) before upgrades or rollback.
 

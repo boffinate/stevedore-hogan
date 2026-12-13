@@ -1,0 +1,118 @@
+vtest "hogan: every new response after the warning of a stop reaches its client"
+
+# After the warning of a stop a new object is not saved. One that fits the
+# unsaved limit is kept in hogan's RAM; one that does not, or whose length
+# is not known, goes to Transient storage. A tagged response cannot be
+# shared from Transient storage and is marked dying before it becomes
+# visible (hogan_tags_transient_race.vtc has one whose fetch crosses a
+# purge of its tag). In every case the client that asked gets the whole response:
+# small, larger than the limit (2 MB against 1 MB at 4M), without a
+# Content-Length, and each of those tagged. Nothing saved is deleted for
+# them, and each has one outcome in the counters.
+#
+# Ten more small tagged responses then pass the keep budget (512K), so
+# most are expired as their fetch ends, often before their request reaches
+# vcl_deliver. stale() does not call such an object stale: the request
+# would be restarted into the same end until it ran out of restarts.
+
+shell {
+	python3 -I ${testdir}/hogan_stop_origin.py ${tmpdir}/origin.port \
+	    ${tmpdir}/origin 100000 </dev/null >/dev/null 2>&1 &
+	echo $! > ${tmpdir}/origin.pid
+	for i in $(seq 50); do
+		test -f ${tmpdir}/origin.port && break
+		sleep 0.1
+	done
+	cat > ${tmpdir}/fill.vcl <<-EOV
+	vcl 4.1;
+	import hogan from "${vmodhogan}";
+	backend origin {
+		.host = "127.0.0.1";
+		.port = "$(cat ${tmpdir}/origin.port)";
+	}
+	sub vcl_recv {
+		if (req.url == "/__stopping") {
+			return (synth(200));
+		}
+	}
+	sub vcl_synth {
+		set resp.http.X-Stopping = hogan.stopping("hogan");
+	}
+	sub vcl_hit { if (hogan.stale()) { return (restart); } }
+	sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+		set beresp.http.X-Obj = bereq.url;
+	}
+	EOV
+}
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,4M,memtable=512K,queue=512K,tags=X-Cache-Tags" \
+	-vcl {
+	backend none none;
+} -start
+vinyl v1 -cliok "vcl.load fill ${tmpdir}/fill.vcl"
+vinyl v1 -cliok "vcl.use fill"
+vinyl v1 -cliok "param.set vsl_mask none"
+
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} s 0 39 100000 miss
+}
+vinyl v1 -expect HOGAN.hogan.c_persist == 40
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+shell {
+	python3 -I ${testdir}/hogan_stop_client.py ${v1_addr} ${v1_port} \
+	    after ${tmpdir}/ready ${tmpdir}/origin \
+	    "vinylstat -n ${v1_name} -1 > ${tmpdir}/stats && sh ${testdir}/hogan_unsaved_check.sh ${v1_name}" \
+	    GET /small/1 /big/1 /chunked/1 /t/small/1 /t/big/1 /t/chunked/1 \
+	    /small/2 /big/2 /chunked/2 /t/small/2 /t/big/2 /t/chunked/2 \
+	    /t/small/3 /t/small/4 /t/small/5 /t/small/6 /t/small/7 \
+	    /t/small/8 /t/small/9 /t/small/10 /t/small/11 /t/small/12 \
+	    </dev/null >${tmpdir}/client.out 2>&1 &
+	echo $! > ${tmpdir}/client.pid
+	for i in $(seq 300); do
+		test -f ${tmpdir}/ready && exit 0
+		sleep 0.1
+	done
+	cat ${tmpdir}/client.out
+	exit 1
+}
+
+vinyl v1 -stop
+
+shell -exit 0 -expect "22 requests after the warning, statuses 200, 0 errors" {
+	for i in $(seq 300); do
+		kill -0 $(cat ${tmpdir}/client.pid) 2>/dev/null || break
+		sleep 0.1
+	done
+	cat ${tmpdir}/client.out
+}
+shell {
+	stat() { awk -v n="$1" '$1 == n { print $2 }' ${tmpdir}/stats; }
+	set -x
+	test "$(stat HOGAN.hogan.c_stop_unsaved)" -eq 22
+	test "$(stat HOGAN.hogan.c_unsaved_expired)" -ge 1
+	# 40 before the stop, 22 after its warning and /hold: none twice.
+	test "$(stat MAIN.backend_req)" -eq 63
+	# Larger than the limit, or of unknown length: eight. A small one
+	# goes there too if frees are slow and the limit is reached.
+	test "$(stat HOGAN.hogan.c_unsaved_transient)" -ge 8
+	test "$(stat MAIN.n_lru_nuked)" -eq 0
+	test "$(stat HOGAN.hogan.c_delete)" -eq 0
+	test "$(stat HOGAN.hogan.g_objects)" -eq 40
+	test "$(stat MAIN.fetch_failed)" -eq 0
+	test "$(stat HOGAN.hogan.c_unsaved_fail)" -eq 0
+	test "$(stat HOGAN.hogan.g_bytes)" -le 4194304
+	test ! -e ${tmpdir}/hogan.db/hogan.open
+}
+
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.g_loaded == 1
+vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 0
+vinyl v1 -expect HOGAN.hogan.c_restored == 40
+
+shell {kill $(cat ${tmpdir}/origin.pid)}

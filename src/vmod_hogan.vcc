@@ -80,3 +80,52 @@ decimal string, or null for a non-Hogan object. Use it in a response header or
 log as an external witness for a checkpoint audit. The ID is reserved before
 origin access and does not prove that the object save committed; it is not a
 durable receipt.
+
+$Function BOOL stopping(STRING store)
+
+Return true once the named store has been told that the cache child is
+stopping, and false before that and for a name that is no Hogan store. Vinyl
+tells the store early in a stop, before it waits for requests to finish, and
+that wait has no end while clients keep sending on connections they already
+have. Use it to send those clients away::
+
+	sub vcl_deliver {
+		if (hogan.stopping("hogan")) { set resp.http.Connection = "close"; }
+	}
+	sub vcl_synth {
+		if (hogan.stopping("hogan")) { set resp.http.Connection = "close"; }
+	}
+
+It only reads a flag. It does not end a request that is already waiting for
+its origin, so a stop still takes as long as the slowest request in flight.
+
+$Function BOOL purged(STRING store, BLOB hash)
+
+Tell the named store that the URL with this hash has just been purged, and
+return whether that purge holds. Call it in vcl_purge with req.hash.
+
+After a restart the store loads its saved objects in the background. Until
+that load has run to its end, Vinyl's purge cannot reach an object the load
+has not got to, so the store remembers the hash and drops what it later
+finds for it, every variant included. The first call for a request returns
+false: Vinyl purged before the hash was remembered, so the purge has to be
+made once more. Restart, and the call that follows the second purge returns
+true::
+
+	sub vcl_purge {
+		if (!hogan.purged("hogan", req.hash)) {
+			if (req.restarts == 0) { return (restart); }
+			return (synth(503, "Purge again later"));
+		}
+	}
+
+It returns false on that second call as well when the store cannot remember
+another purge until the load has ended: 65,536 are remembered at most, about
+5 MiB. The purge is then not known to hold and the purger must send it
+again; requests that read are not affected. A restart that the VCL made for
+another reason before the purge has the same effect, once.
+
+When no load is unfinished it returns true at once and does nothing, and the
+purge is Vinyl's alone; only a request that was under way when the load
+ended is restarted once. An unknown store or a hash that is not 32 bytes
+fails the VCL operation.

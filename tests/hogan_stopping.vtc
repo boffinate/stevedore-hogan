@@ -1,0 +1,113 @@
+vtest "hogan: stopping() lets VCL close connections so that a busy stop ends"
+
+# Vinyl warns the store early in a stop and then waits for every request
+# to finish, which never happens while clients send back to back on
+# connections they already have. stopping() is false until that warning
+# and true after it, for hits and for synthetic responses, and with
+# "Connection: close" set from it the 16 connections here are closed and
+# the stop ends cleanly: the marker is gone and the next start restores
+# what was saved. Without the header this stop would not end.
+
+shell {
+	python3 -I ${testdir}/hogan_stop_origin.py ${tmpdir}/origin.port \
+	    ${tmpdir}/origin </dev/null >/dev/null 2>&1 &
+	echo $! > ${tmpdir}/origin.pid
+	for i in $(seq 50); do
+		test -f ${tmpdir}/origin.port && break
+		sleep 0.1
+	done
+	cat > ${tmpdir}/stop.vcl <<-EOV
+	vcl 4.1;
+	import hogan from "${vmodhogan}";
+	backend origin {
+		.host = "127.0.0.1";
+		.port = "$(cat ${tmpdir}/origin.port)";
+	}
+	sub vcl_recv {
+		if (req.url == "/synth") {
+			return (synth(200));
+		}
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+	sub vcl_deliver {
+		set resp.http.X-Stopping = hogan.stopping("hogan");
+		set resp.http.X-Other = hogan.stopping("nosuch");
+		if (hogan.stopping("hogan")) {
+			set resp.http.Connection = "close";
+		}
+	}
+	sub vcl_synth {
+		set resp.http.X-Stopping = hogan.stopping("hogan");
+		if (hogan.stopping("hogan")) {
+			set resp.http.Connection = "close";
+		}
+	}
+	EOV
+}
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M" \
+	-vcl {
+	backend none none;
+} -start
+vinyl v1 -cliok "vcl.load stop ${tmpdir}/stop.vcl"
+vinyl v1 -cliok "vcl.use stop"
+
+client c1 {
+	txreq -url "/a" -hdr "Host: stop.test"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Stopping == "false"
+	expect resp.http.X-Other == "false"
+	expect resp.http.Connection != "close"
+	txreq -url "/a" -hdr "Host: stop.test"
+	rxresp
+	expect resp.http.X-Stopping == "false"
+	expect resp.http.Connection != "close"
+	txreq -url "/synth"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Stopping == "false"
+	expect resp.http.Connection != "close"
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -cliok "param.set vsl_mask none"
+
+shell {
+	python3 -I ${testdir}/hogan_stop_client.py ${v1_addr} ${v1_port} \
+	    busy ${tmpdir}/ready.a 8 /a </dev/null >${tmpdir}/a.out 2>&1 &
+	echo $! > ${tmpdir}/a.pid
+	python3 -I ${testdir}/hogan_stop_client.py ${v1_addr} ${v1_port} \
+	    busy ${tmpdir}/ready.s 8 /synth </dev/null >${tmpdir}/s.out 2>&1 &
+	echo $! > ${tmpdir}/s.pid
+	for i in $(seq 300); do
+		test -f ${tmpdir}/ready.a -a -f ${tmpdir}/ready.s && exit 0
+		sleep 0.1
+	done
+	cat ${tmpdir}/a.out ${tmpdir}/s.out
+	exit 1
+}
+delay 0.5
+
+vinyl v1 -stop
+
+shell -exit 0 -match "8 connections, 8 closed by header, 8 of them stopping, 0 failed.*8 connections, 8 closed by header, 8 of them stopping, 0 failed" {
+	for i in $(seq 300); do
+		kill -0 $(cat ${tmpdir}/a.pid) 2>/dev/null ||
+		    kill -0 $(cat ${tmpdir}/s.pid) 2>/dev/null || break
+		sleep 0.1
+	done
+	cat ${tmpdir}/a.out ${tmpdir}/s.out | tr '\n' ' '
+}
+shell {test ! -e ${tmpdir}/hogan.db/hogan.open}
+
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.g_loaded == 1
+vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 0
+vinyl v1 -expect HOGAN.hogan.c_restored == 1
+
+shell {kill $(cat ${tmpdir}/origin.pid)}

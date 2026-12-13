@@ -1,9 +1,9 @@
 #!/bin/sh
 # Usage: hogan_unsaved_check.sh <vinyl instance name> [wait]
 #
-# Every object created while saves were stopped (c_disk_full), or found
-# unsaved at the end of its fetch (c_unsaved_at_end), must have exactly one
-# outcome. With "wait", the unsaved gauges must also be back to 0 within
+# Every object created while saves were stopped (c_disk_full) or after the
+# warning of a stop (c_stop_unsaved), or found unsaved at the end of its
+# fetch (c_unsaved_at_end), must have exactly one outcome. With "wait", the unsaved gauges must also be back to 0 within
 # 30 s, which needs every such object freed by then: a leak in the
 # accounting shows as a gauge that never gets there.
 
@@ -15,6 +15,7 @@ while :; do
 	    -f HOGAN.hogan.c_disk_full | awk '{ v[$1] = $2 } END {
 		p = "HOGAN.hogan."
 		n = v[p "c_disk_full"] + v[p "c_unsaved_at_end"]
+		n += v[p "c_stop_unsaved"]
 		o = v[p "c_unsaved_kept"] + v[p "c_unsaved_expired"]
 		o += v[p "c_unsaved_resumed"] + v[p "c_unsaved_transient"]
 		o += v[p "c_unsaved_dropped"]

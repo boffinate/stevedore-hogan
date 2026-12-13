@@ -49,6 +49,12 @@ Use `hogan.ready(store)` in `vcl_recv` to choose explicit failure or tested auth
 
 The tested diagnostic VCL restarts when its final check sees unreadiness; its receive guard then returns 503. The regression fixtures are not an authenticated production purge API. Your deployment still needs its own authentication, durable delivery, mutation barrier and bypass tests.
 
+## Planned stops and restarts
+
+A stop keeps the store only if it ends cleanly, and it cannot end while clients keep sending on open connections. Take the child out of rotation first, let the VCL close the remaining connections with `hogan.stopping()`, then stop it, and check for the clean-stop line in the log: the steps are in [stopping a cache that is in use](persistence.md#stopping-a-cache-that-is-in-use).
+
+After the start, the child serves while it loads. If URLs can be purged in that time, the VCL must pass them to `hogan.purged()`, or the loader restores the purged copies: see [URL purges during restoration](persistence.md#url-purges-during-restoration). A purger that receives a 503 from that VCL must send the purge again.
+
 ## Recovering from an uncertain write
 
 A purge write error may mean the batch committed despite the reported failure. Hogan sets `g_tag_uncertain` and blocks cached service, including held delivery decisions and new reusable publication. `reconcile()` cannot clear this state in the running child.

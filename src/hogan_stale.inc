@@ -165,8 +165,10 @@ hogan_tag_stale(const struct vrt_ctx *ctx)
 	if (ctx->req == NULL || (oc = ctx->req->objcore) == NULL)
 		return (0);
 	CHECK_OBJ_NOTNULL(oc, OBJCORE_MAGIC);
-	/* Only this explicit copied-304 rejection overrides the generic
-	 * stubless/non-Hogan false result. Ordinary dying responses retain it. */
+	/* Only an explicit rejection at publication overrides the generic
+	 * stubless/non-Hogan false result: of a copied 304, or of a tagged
+	 * object stored elsewhere whose fetch crossed a purge of one of its
+	 * tags (hogan_oc_publish()). Ordinary dying responses retain it. */
 	if ((oc->flags & OC_F_DYING) && ObjHasAttr(ctx->req->wrk, oc, OA_FLAGS) &&
 	    ObjCheckFlag(ctx->req->wrk, oc, OF_PUBLISH_REJECTED))
 		return (1);
@@ -192,7 +194,18 @@ hogan_tag_stale(const struct vrt_ctx *ctx)
 	if (sc->tags_header == NULL || sc->tag_gen == NULL)
 		return (0);
 	HSTAT_ADD(sc, c_tag_stale, 1);
-	if (oc->flags & OC_F_DYING)
+	/* A dying object is stale, except one that hogan_bocdone() expired
+	 * after the stop's warning because nothing is saved any more: its
+	 * content is as good as any, and the request that fetched it is
+	 * often still on its way here. Sent back, that request would fetch
+	 * again, have that object expired too, and end in a 503 after
+	 * max_restarts. Such an object goes on to the checks below, which
+	 * decide from its tags. One kept unsaved and dying for any other
+	 * reason, a purge among them, is stale like any other. A URL purge
+	 * that comes after hogan's own kill finds the object dying and
+	 * leaves no trace, so it is not seen here. */
+	if ((oc->flags & OC_F_DYING) &&
+	    !(hogan_closing(sc) && hogan_unsaved_expired(ho)))
 		return (1);
 	/* Take the extra lifetime reference before tag_view_mtx: publication can
 	 * reach that mutex while holding an object lock. */

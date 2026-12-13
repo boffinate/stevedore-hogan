@@ -11,6 +11,8 @@
  */
 {
 global:
+	hogan_load_purged;
+	hogan_stopping;
 	hogan_tag_begin_fetch;
 	hogan_tag_incarnation;
 	hogan_tag_invalidate;
