@@ -39,6 +39,8 @@ Never retain a VCL that calls `reconcile(store, incarnation(store))`: Vinyl reru
 
 A healthy local history table cannot prove the controller delivered every invalidation. Replaying only recent missed messages cannot recover an older generation lost through corruption. Full authoritative replay or an empty rebuild must cover the content you intend to retain.
 
+After anything but a clean stop, Hogan does the empty rebuild itself: the child starts with an empty store and `g_unclean_wipe=1` (see [the marker](persistence.md#the-marker)). It holds nothing to replay against, so step 2 has no content to protect, though invalidations sent while it was down still belong in the controller's retained history. Keep steps 1, 3 and 4: readiness is still per child, and a controller should not admit traffic on the strength of a gauge it read from a different child.
+
 ## Serving VCL and access control
 
 Handle the authenticated purge/replay route before the receive-time readiness guard, so it remains reachable during quarantine. Restrict CLI and VCL-load access separately from HTTP purge access. An ordinary client must never be able to assert readiness or bypass freshness checks through a request header.
@@ -53,7 +55,7 @@ A purge write error may mean the batch committed despite the reported failure. H
 
 1. Remove the affected child from cached service and preserve all pending invalidation intent. Protect in-flight and directly addressed requests through the serving VCL checks as well as routing changes.
 2. Use authoritative bypass or explicit failure while the cache is unavailable.
-3. Restart against healthy storage behind `readiness=required`, then complete full authoritative replay or an empty rebuild and the incarnation-specific handoff above.
+3. Restart against healthy storage behind `readiness=required`, then complete full authoritative replay or an empty rebuild and the incarnation-specific handoff above. A failed purge write makes the stop unclean, so the restarted child starts empty; check `g_unclean_wipe=1`.
 4. Record the child identity, replay or rebuild evidence and readiness result before returning it to service.
 
 Reopening alone does not reconcile the caller’s intent. Recovery needs a bounded, tested completion path; leaving the store blocked indefinitely preserves freshness but does not establish availability.
@@ -63,6 +65,7 @@ Reopening alone does not reconcile the caller’s intent. Recovery needs a bound
 - `g_tag_uncertain > 0`, or `ready()` false on a serving target: remove cached service, retain invalidations and use bypass or explicit failure.
 - An increase in `c_tag_purge_fail` or `c_tag_purge_refused`: that target has not acknowledged the purge. Retain and replay it; distinguish known refusal from an ambiguous write.
 - An increase in `c_persist_fail`, `c_write_fail`, or sustained `g_write_failing`: investigate storage and persistence. Record the fault; a lost write is not a normal capacity refusal.
+- `g_unclean=1`: the next start empties the store. Plan for the origin refill. `g_unclean_wipe=1` after a start means it has happened.
 - A rise in `g_tag_history_floor`: expect older unrelated objects to refetch. Compare externally recorded history with the store; floor and high-water gauges cannot detect every missing generation.
 - Directory bytes plus `g_disk_reserve` approaching `disk=`, low filesystem space or save refusals: reduce pressure before history and recovery run out of room. Distinguish invalidated objects from reclaimed physical bytes.
 - Loader completion or failure: wait for `g_loaded=1` before reading final restore counts, then check logs, persistence failures and expected inventory. The flag means the loader ended, not that it succeeded. `c_restore_skip` does not prove deletion committed.

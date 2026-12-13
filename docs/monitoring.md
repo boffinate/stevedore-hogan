@@ -57,4 +57,6 @@ Tagged stores now default to `walk=on`. Use `c_walk_pass`, `g_walk_running` and 
 
 `g_tag_history_floor` records conservative invalidation of all older objects; `g_tag_history_high` records the highest generation. Neither gauge alone can detect a missing older generation. Watch `g_tag_history_bytes`, `g_tag_history_peak_bytes` and `c_tag_history_rebuild` for current allocation, copying/trim peaks and resizing. Also watch `g_tag_registry_bytes`, `g_tag_pending_bytes`, `g_tag_purge_jobs` and tag save/purge counters for resource use.
 
+`g_unclean_wipe=1` means this child found the marker of a stop that was not clean and started with an empty store; expect origin refills. `g_wipe_files` counts the old store's files still to delete in the background. `g_unclean=1` means something this child wrote may not be on disk, and the next start will empty the store. See [the marker](persistence.md#the-marker).
+
 Wait for `g_loaded=1` before treating restore counts as final. It means the loader ended, not that it succeeded. Reconcile `c_restored`, `c_restore_skip`, `c_restore_newest` and `c_restore_capped` with logs, persistence errors and expected contents. A skipped record is not proof its deletion committed. Sampled counters cannot replace a [consistent stopped-store audit](cleanup-verifier.md).

@@ -144,6 +144,7 @@ hogan_tag_generation_write(struct hogan_sc *sc,
 	 * cached service, so reserve room for both transitions. */
 	if (sc->next_id > UINT64_MAX - njobs || sc->tag_epoch > UINT64_MAX - 2)
 		goto done;
+	hogan_id_promise_locked(sc, njobs);
 	/* A tag purged twice in the batch keeps the later generation. */
 	for (i = 0; i < njobs; i++) {
 		generation = sc->next_id++;
@@ -260,6 +261,7 @@ hogan_tag_generation_write(struct hogan_sc *sc,
 		PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
 		PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
 		order_locked = 0;
+		hogan_unclean(sc, "a purge's history write failed");
 		if (err != NULL) {
 			fprintf(stderr, "hogan: tag history write failed; store fenced "
 			    "until reopen: %s\n", err);

@@ -1,11 +1,12 @@
-vtest "hogan: a panic on a stub prints the stub, and the object survives the restart"
+vtest "hogan: a panic on a stub prints the stub"
 
 # /a is pushed out whole. Its vcl_hit panics before anything has read its
 # headers, so the object is still a stub: the panic shows hogan's line
 # with state=stub, the VXID and length from the stub, and SML's
-# "Simple = (nil)". After a restart of the child the loader restores all
-# three objects as stubs, with nothing charged to the RAM size, and /a is
-# a hit with no backend request.
+# "Simple = (nil)". The child's restart empties the store, as after any
+# panic. After a clean stop the loader restores all three objects as
+# stubs, with nothing charged to the RAM size, and /a is a hit with no
+# backend request.
 
 server s1 {
 	rxreq
@@ -13,7 +14,7 @@ server s1 {
 	txresp -hdr "Vary: X-Variant" -body "a"
 } -start
 
-server s2 -repeat 2 {
+server s2 -repeat 4 {
 	rxreq
 	txresp -bodylen 614400
 } -start
@@ -75,8 +76,37 @@ vinyl v1 -cliexpect "Hogan = 0x[0-9a-f]+ .id=1, flags=0x803b, qstate=3, vxid=100
 vinyl v1 -cliexpect "Simple = \\(nil\\)" "panic.show"
 vinyl v1 -cliok "panic.clear"
 
-# vtest turns auto_restart off. The loader brings /a back.
+# vtest turns auto_restart off.
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "Vary: X-Variant" -body "a"
+} -start
 vinyl v1 -cliok "start"
+vinyl v1 -expect HOGAN.hogan.g_loaded == 1
+vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 1
+vinyl v1 -expect HOGAN.hogan.c_restored == 0
+
+client c1 {
+	txreq -url "/a" -hdr "X-Variant: x"
+	rxresp
+	expect resp.body == "a"
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+client cp1 -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 2
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+client cp2 -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 3
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.g_stub == 2
+vinyl v1 -expect MAIN.backend_req == 3
+
+# The loader brings /a back.
+vinyl v1 -stop
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 0
 vinyl v1 -expect HOGAN.hogan.c_restored == 3
 vinyl v1 -expect HOGAN.hogan.g_stub == 3
 vinyl v1 -expect HOGAN.hogan.g_bytes == 0
@@ -85,7 +115,7 @@ client c2 {
 	txreq -url "/a" -hdr "X-Variant: x"
 	rxresp
 	expect resp.status == 200
-	expect resp.http.X-Vinyl ~ " 1002$"
+	expect resp.http.X-Vinyl ~ "^[0-9]+ [0-9]+$"
 	expect resp.body == "a"
 } -run
 

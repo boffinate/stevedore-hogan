@@ -16,7 +16,7 @@ server s1 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,test_write_fail=${tmpdir}/wfail,test_ban_fail=${tmpdir}/banfail" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,test_write_fail=${tmpdir}/wfail,test_ban_fail=${tmpdir}/banfail,test_restore_unclean=1" \
 	-vcl+backend {
 	sub vcl_backend_response {
 		set beresp.ttl = 1h;
@@ -50,6 +50,9 @@ vinyl v1 -expect HOGAN.hogan.c_ban_export_skip == 1
 # v1_pid is the manager; its only child is the cache process.
 shell {kill -9 $(pgrep -P ${v1_pid})}
 vinyl v1 -wait-stopped
+# The marker stays; test_restore_unclean restores the store anyway, to show
+# what reached disk.
+shell {test -f ${tmpdir}/hogan.db/hogan.open}
 vinyl v1 -start
 vinyl v1 -expect HOGAN.hogan.c_restored == 1
 vinyl v1 -cliexpect "req.url == /x1" "ban.list"

@@ -441,6 +441,36 @@
 	the loader's metadata updates; wait for g_queue_items to reach 0 as
 	well before relying on them being on disk.
 
+.. vinyl_vsc:: g_unclean_wipe
+	:type:	gauge
+	:level:	info
+	:oneliner:	1 if this child started with an emptied store
+
+	The run before did not stop cleanly: it crashed, was killed, panicked,
+	lost power, or stopped with writes it could not make. Rather than
+	restore a store that may lack some of that run's deletes, metadata
+	updates or bans, this child started with an empty one, and every
+	object is fetched again. 0 when the store was restored.
+
+.. vinyl_vsc:: g_unclean
+	:type:	gauge
+	:level:	info
+	:oneliner:	1 once the next start will empty the store
+
+	Something this child wrote may not be on disk: a write batch given
+	up while stopping, a failed write or sync that is not retried, a
+	purge whose history write failed, or a loader that could not read or
+	clean the store. The stop will not count as clean whatever else
+	happens. A crash empties the store at the next start in any case.
+
+.. vinyl_vsc:: g_wipe_files
+	:type:	gauge
+	:level:	info
+	:oneliner:	Files of an emptied store still to delete
+
+	An emptied store's files are moved aside at start and deleted in the
+	background. They take disk space until then, which disk= counts.
+
 .. vinyl_vsc:: g_objects
 	:type:	gauge
 	:level:	info

@@ -64,7 +64,7 @@ shell {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,256M,queue=64M,tags=X-Cache-Tags,walk=on,test_walk_now=${tmpdir}/now" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,256M,queue=64M,tags=X-Cache-Tags,walk=on,test_walk_now=${tmpdir}/now,test_restore_unclean=1" \
 	-vcl { backend none none; } -start
 vinyl v1 -cliok "vcl.load walk ${tmpdir}/walk.vcl"
 vinyl v1 -cliok "vcl.use walk"
@@ -134,6 +134,9 @@ shell {test ! -f ${tmpdir}/reader.out}
 
 shell {kill -9 $(pgrep -P ${v1_pid})}
 vinyl v1 -wait-stopped
+# The marker stays; test_restore_unclean restores the store anyway, to show
+# what reached disk.
+shell {test -f ${tmpdir}/hogan.db/hogan.open}
 shell {kill $(cat ${tmpdir}/reader.pid) 2>/dev/null || true; rm -f ${tmpdir}/now.done}
 vinyl v1 -start
 vinyl v1 -expect HOGAN.hogan.g_loaded == 1

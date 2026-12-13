@@ -29,10 +29,11 @@
  * their memtable is flushed; a delete that finds its save still queued
  * cancels it and nothing is written at all.
  *
- * A save is durable once the writer's batch is written: kill -9 loses what
- * is still queued (g_queue_items counts it), and with sync=0 power loss can
- * also lose what the kernel has not yet written. New bans are written at
- * once; the ban list Vinyl exports goes through the queue.
+ * A store is restored only after a clean stop, one that wrote everything
+ * the run queued and synced it. After a crash, kill -9, a panic or power
+ * loss, a delete or update that was queued or in the kernel may be missing,
+ * so the next start empties the store instead (see "The marker"). New bans
+ * are written at once; the ban list Vinyl exports goes through the queue.
  * A batch RocksDB refuses is written again, with a growing pause, until it
  * is taken; meanwhile its objects stay in RAM.
  *
@@ -98,6 +99,10 @@
  *			HOGAN_DEBUG builds only: while the file exists, the
  *			loader waits before each saved object after the first;
  *			<path>.held is created when it starts waiting
+ *   test_restore_unclean=1
+ *			HOGAN_DEBUG builds only: a start after a stop that
+ *			was not clean restores the store instead of emptying
+ *			it, so that tests can still check what reached disk
  *   test_tag_pending_buckets=1
  *			HOGAN_DEBUG builds only: force pending memberships
  *			into one collision chain to exercise unlinking
@@ -194,6 +199,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -622,6 +628,7 @@ struct hogan_sc {
 	char			*test_tag_record_corrupt;
 	char			*test_tag_record_missing;
 	char			*test_load_gate;
+	unsigned		test_restore_unclean;
 	char			*test_walk_now;
 	char			*test_walk_gate;
 	size_t			test_walk_set_max;
@@ -877,7 +884,34 @@ struct hogan_sc {
 #define HOGAN_OBJ_CFS		3
 	rocksdb_column_family_handle_t *obj_cfs[HOGAN_OBJ_CFS];
 	rocksdb_writeoptions_t	*wopt;
+	/* For writes made after the writer has gone; see hogan_unclean(). */
+	rocksdb_writeoptions_t	*wopt_sync;
 	rocksdb_readoptions_t	*ropt;
+
+	/* The marker; see hogan_store_open(). dir_fd is the database
+	 * directory, held open and flock()ed for the life of the child. */
+	int			dir_fd;
+	/* A leaf. unclean: something this run wrote may not be on disk, so
+	 * the marker stays. marker_gone: a clean stop has removed it. */
+	pthread_mutex_t		marker_mtx;
+	int			unclean;
+	int			marker_gone;
+	/* Every id issued is below this, as the marker says. Under
+	 * tag_order_mtx once fetches can start. */
+	uint64_t		id_promised;
+	/* This start emptied the store, and the old marker's promise, where
+	 * its ids start. */
+	int			wiped;
+	uint64_t		wipe_next_id;
+	/* Files moved aside by a wipe and not yet deleted; only the
+	 * wiper changes it once it runs. */
+	uint64_t		wipe_files;
+	int			wiper_started;
+	int			wiper_stop;	/* atomic */
+	pthread_t		wiper;
+	/* One past the highest ban key that failed to write and that no
+	 * written export holds yet, 0 for none. Under q_mtx. */
+	uint64_t		ban_unsaved;
 };
 
 struct hogan_st {
@@ -890,6 +924,9 @@ struct hogan_st {
 	 * Chunks never publish one, so cold stubs retain no extra pointer. */
 	struct hogan_res	*res;
 };
+
+static void hogan_unclean(struct hogan_sc *, const char *);
+static void hogan_id_promise_locked(struct hogan_sc *, uint64_t);
 
 static inline int
 hogan_closing(const struct hogan_sc *sc)
@@ -1532,6 +1569,7 @@ hogan_tag_begin_fetch_inner(const struct vrt_ctx *ctx, const char *store)
 		free(fs);
 		return (1);
 	}
+	hogan_id_promise_locked(sc, 1);
 	fs->reservation = sc->next_id++;
 	VTAILQ_INSERT_TAIL(&sc->tag_fetches, fs, list);
 	sc->tag_fetch_count++;
@@ -2624,6 +2662,7 @@ hogan_wb_delete(const struct hogan_sc *sc, rocksdb_writebatch_t *wb,
 		    sizeof key);
 }
 
+/* After the final close, when the writer has gone. */
 static void
 hogan_db_delete(struct hogan_sc *sc, uint64_t id)
 {
@@ -2632,7 +2671,7 @@ hogan_db_delete(struct hogan_sc *sc, uint64_t id)
 
 	wb = rocksdb_writebatch_create();
 	hogan_wb_delete(sc, wb, id);
-	rocksdb_write(sc->db, sc->wopt, wb, &err);
+	rocksdb_write(sc->db, sc->wopt_sync, wb, &err);
 	rocksdb_writebatch_destroy(wb);
 	/* For the compaction request in a quiet cache, like the writer's
 	 * deletes: the loader's deletes have no saves behind them. */
@@ -2641,6 +2680,7 @@ hogan_db_delete(struct hogan_sc *sc, uint64_t id)
 	if (err != NULL) {
 		HSTAT_ADD(sc, c_persist_fail, 1);
 		rocksdb_free(err);
+		hogan_unclean(sc, "a delete failed after the writer stopped");
 		return;
 	}
 	HSTAT_ADD(sc, c_delete, 1);
@@ -3236,7 +3276,7 @@ hogan_writer(void *priv)
 	unsigned nrec, nother, nsave, nmeta, ndel, nfail, nbans, nbskip, nfence;
 	unsigned ncancel;
 	int onlymeta;
-	uint64_t seq, saved_bytes, queued_bytes, prior_mark, fence;
+	uint64_t seq, saved_bytes, queued_bytes, prior_mark, fence, bans_bound;
 	uint64_t tag_saved[HOGAN_BATCH];
 	unsigned ntag_saved;
 #ifdef HOGAN_DEBUG
@@ -3317,6 +3357,7 @@ hogan_writer(void *priv)
 		wb = rocksdb_writebatch_create();
 		nsave = nmeta = ndel = nfail = nbans = nbskip = nfence = 0;
 		ncancel = 0;
+		bans_bound = 0;
 		ntag_saved = 0;
 		saved_bytes = queued_bytes = fence = 0;
 		VTAILQ_FOREACH(r, &batch, list) {
@@ -3367,6 +3408,7 @@ hogan_writer(void *priv)
 			case HR_BANS:
 				if (hogan_bans_take(sc, r)) {
 					hogan_wb_bans(sc, wb, r);
+					bans_bound = r->bound;
 					nbans++;
 				} else
 					nbskip++;
@@ -3439,6 +3481,11 @@ hogan_writer(void *priv)
 		 * before this fence, so no later fence counts as written. */
 		if (err == NULL && !sc->q_lost && fence > sc->walk_fenced)
 			sc->walk_fenced = fence;
+		/* The export holds every ban numbered below its bound that is
+		 * still in Vinyl's list. */
+		if (err == NULL && sc->ban_unsaved != 0 &&
+		    sc->ban_unsaved <= bans_bound)
+			sc->ban_unsaved = 0;
 		PTOK(pthread_cond_broadcast(&sc->q_done));
 		PTOK(pthread_mutex_unlock(&sc->q_mtx));
 		HSTAT_ADD(sc, c_batch, 1);
@@ -3455,6 +3502,8 @@ hogan_writer(void *priv)
 			HSTAT_ADD(sc, c_ban_export_skip, nbans + nbskip);
 			sc->id_mark = sc->id_mark_written;
 			sc->q_lost = 1;
+			hogan_unclean(sc, "a write batch was given up while "
+			    "stopping");
 			continue;
 		}
 		if (ntag_saved > 0) {
@@ -4232,13 +4281,17 @@ hogan_stub_new(struct objcore *oc)
 			fs = hogan_tag_fetch_locked(sc, bo);
 		if (fs != NULL && fs->sc == sc && fs->bo->fetch_objcore == oc)
 			ho->id = fs->reservation;
-		else if (sc->next_id != UINT64_MAX)
+		else if (sc->next_id != UINT64_MAX) {
+			hogan_id_promise_locked(sc, 1);
 			ho->id = sc->next_id++;
+		}
 		PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
 	} else {
 		hogan_order_lock(sc);
-		if (sc->next_id != UINT64_MAX)
+		if (sc->next_id != UINT64_MAX) {
+			hogan_id_promise_locked(sc, 1);
 			ho->id = sc->next_id++;
+		}
 		PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
 	}
 	if (ho->id == 0) {
@@ -5132,6 +5185,7 @@ hogan_oc_event(struct worker *wrk, void *priv, struct objcore *oc,
 	ALLOC_OBJ(r, HOGAN_REC_MAGIC);
 	if (r == NULL) {
 		HSTAT_ADD(sc, c_persist_fail, 1);
+		hogan_unclean(sc, "a metadata update could not be queued");
 		return;
 	}
 #ifdef HOGAN_DEBUG
@@ -5167,13 +5221,15 @@ hogan_oc_event(struct worker *wrk, void *priv, struct objcore *oc,
 	}
 	/* After the final close: write it here. */
 	hogan_key(ho->id, key);
-	rocksdb_put_cf(sc->db, sc->wopt, sc->cf_meta, key, sizeof key,
+	rocksdb_put_cf(sc->db, sc->wopt_sync, sc->cf_meta, key, sizeof key,
 	    (const char *)&r->meta, sizeof r->meta, &err);
 	PTOK(pthread_mutex_unlock(&ms->mtx));
 	FREE_OBJ(r);
 	if (err != NULL) {
 		HSTAT_ADD(sc, c_persist_fail, 1);
 		rocksdb_free(err);
+		hogan_unclean(sc, "a metadata update failed after the writer "
+		    "stopped");
 		return;
 	}
 	HSTAT_ADD(sc, c_meta_update, 1);
@@ -5370,18 +5426,26 @@ hogan_baninfo(const struct stevedore *stv, enum baninfo event,
 	PTOK(pthread_mutex_unlock(&sc->ring_mtx));
 #ifdef HOGAN_DEBUG
 	if (sc->test_ban_fail != NULL && access(sc->test_ban_fail, F_OK) == 0) {
-		HSTAT_ADD(sc, c_ban_fail, 1);
-		return (1);
-	}
+		err = strdup("test_ban_fail");
+		AN(err);
+	} else
 #endif
-	l = snprintf(key, sizeof key, "%s%016jx", hogan_ban_prefix,
-	    (uintmax_t)seq);
-	assert(l > 0 && (size_t)l < sizeof key);
-	rocksdb_put_cf(sc->db, sc->wopt, sc->cf_default, key, (size_t)l,
-	    (const char *)ban, len, &err);
+	{
+		l = snprintf(key, sizeof key, "%s%016jx", hogan_ban_prefix,
+		    (uintmax_t)seq);
+		assert(l > 0 && (size_t)l < sizeof key);
+		rocksdb_put_cf(sc->db, sc->wopt, sc->cf_default, key,
+		    (size_t)l, (const char *)ban, len, &err);
+	}
 	if (err != NULL) {
 		rocksdb_free(err);
 		HSTAT_ADD(sc, c_ban_fail, 1);
+		/* The export Vinyl now makes must reach disk before a clean
+		 * stop; see hogan_close(). */
+		PTOK(pthread_mutex_lock(&sc->q_mtx));
+		if (sc->ban_unsaved < seq + 1)
+			sc->ban_unsaved = seq + 1;
+		PTOK(pthread_mutex_unlock(&sc->q_mtx));
 		return (1);
 	}
 	/* BAN_Compile() reports the newest ban at start here. */
@@ -5531,16 +5595,25 @@ hogan_banexport(const struct stevedore *stv, const uint8_t *bans,
 	if (take) {
 		wb = rocksdb_writebatch_create();
 		hogan_wb_bans(sc, wb, r);
-		rocksdb_write(sc->db, sc->wopt, wb, &err);
+		rocksdb_write(sc->db, sc->wopt_sync, wb, &err);
 		rocksdb_writebatch_destroy(wb);
+		if (err == NULL) {
+			PTOK(pthread_mutex_lock(&sc->q_mtx));
+			if (sc->ban_unsaved != 0 && sc->ban_unsaved <= r->bound)
+				sc->ban_unsaved = 0;
+			PTOK(pthread_mutex_unlock(&sc->q_mtx));
+		}
 	}
 	PTOK(pthread_mutex_unlock(&sc->bans_mtx));
 	if (!take || err != NULL)
 		HSTAT_ADD(sc, c_ban_export_skip, 1);
 	else
 		HSTAT_ADD(sc, c_ban_export, 1);
-	if (err != NULL)
+	if (err != NULL) {
 		rocksdb_free(err);
+		hogan_unclean(sc, "a ban list export failed after the writer "
+		    "stopped");
+	}
 	free(r->bans);
 	FREE_OBJ(r);
 }
@@ -6169,6 +6242,10 @@ hogan_loader(struct worker *wrk, void *priv)
 	rocksdb_writebatch_destroy(delete_wb);
 
 loader_done:
+	/* What it could not read or delete stays on disk for the next start
+	 * to trip over again. */
+	if (sc->tag_load_failed)
+		hogan_unclean(sc, "the loader could not read or clean the store");
 	/* load_ban may be retired once the hold is let go. */
 	sc->load_ban = NULL;
 	BAN_Release();
@@ -6195,6 +6272,420 @@ loader_done:
 	    (uintmax_t)moved, (uintmax_t)skipped, t_end - t_start,
 	    t_scanned - t_start, t_waited - t_scanned, t_end - t_waited);
 	return (NULL);
+}
+
+/*--------------------------------------------------------------------
+ * The marker. HOGAN_MARKER is in the database directory from before
+ * hogan's first write of a run until a clean stop removes it, and a stop
+ * is clean only once everything the run wrote is on stable storage (see
+ * hogan_close()). A start that finds it knows the run before ended some
+ * other way: a crash, kill -9, a panic, power loss, or a stop that lost
+ * writes. That run's queued deletes, metadata updates and bans may be
+ * missing from disk, and restoring the store could bring back an object a
+ * purge, a ban or an eviction had removed. The start empties the store
+ * instead.
+ *
+ * Emptying renames every file except the info LOGs into a new directory,
+ * and a thread deletes such directories while the cache runs. Start-up
+ * then costs one rename per file, whatever the bytes: unlinking tens of GB
+ * first could keep the child from answering the manager within
+ * cli_timeout. RocksDB skips every name it cannot parse as one of its own
+ * files, so it never sees the marker or those directories. The LOGs hold
+ * no cache data and say what RocksDB saw before the stop.
+ *
+ * The marker also says that every object id the run issued is below a
+ * bound, so that an emptied store carries on above it: object ids and
+ * purge generations share one sequence, and a number that clients or
+ * audits have seen is not given to a new object.
+ */
+#define HOGAN_MARKER		"hogan.open"
+#define HOGAN_MARKER_NEW	"hogan.open.new"
+#define HOGAN_WIPED		"hogan-wiped."
+/* How far past next_id the marker's bound is put: each emptied store skips
+ * this many ids, and a run rewrites the marker once per this many. */
+#define HOGAN_ID_PROMISE	((uint64_t)1 << 32)
+
+static uint64_t
+hogan_id_bound(uint64_t id, uint64_t n)
+{
+
+	return (id > UINT64_MAX - n ? UINT64_MAX : id + n);
+}
+
+/* A new file renamed over the old one, so that a crash leaves one or the
+ * other whole. Returns 0 or an errno. */
+static int
+hogan_marker_write(const struct hogan_sc *sc, uint64_t below)
+{
+	char buf[64];
+	ssize_t w;
+	int fd, l, e = 0;
+
+	l = snprintf(buf, sizeof buf, "hogan store open; ids below %ju\n",
+	    (uintmax_t)below);
+	assert(l > 0 && (size_t)l < sizeof buf);
+	fd = openat(sc->dir_fd, HOGAN_MARKER_NEW,
+	    O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+	if (fd < 0)
+		return (errno);
+	errno = 0;
+	w = write(fd, buf, (size_t)l);
+	if (w != l)
+		e = errno != 0 ? errno : EIO;
+	else if (fsync(fd) != 0)
+		e = errno;
+	if (close(fd) != 0 && e == 0)
+		e = errno;
+	if (e == 0 && renameat(sc->dir_fd, HOGAN_MARKER_NEW, sc->dir_fd,
+	    HOGAN_MARKER) != 0)
+		e = errno;
+	if (e == 0 && fsync(sc->dir_fd) != 0)
+		e = errno;
+	return (e);
+}
+
+/* Whether the marker is there, and its bound in *below, 0 if it cannot be
+ * read. A marker that cannot be read still counts. */
+static int
+hogan_marker_read(const struct hogan_sc *sc, uint64_t *below)
+{
+	char buf[64], *p, *end;
+	ssize_t n;
+	uintmax_t u;
+	int fd;
+
+	*below = 0;
+	fd = openat(sc->dir_fd, HOGAN_MARKER, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return (errno != ENOENT);
+	n = read(fd, buf, sizeof buf - 1);
+	AZ(close(fd));
+	if (n <= 0)
+		return (1);
+	buf[n] = '\0';
+	p = strstr(buf, "ids below ");
+	if (p == NULL)
+		return (1);
+	p += strlen("ids below ");
+	errno = 0;
+	u = strtoumax(p, &end, 10);
+	if (errno == 0 && end != p && *end == '\n')
+		*below = u;
+	return (1);
+}
+
+/* With tag_order_mtx held, before n more ids are issued. */
+static void
+hogan_id_promise_locked(struct hogan_sc *sc, uint64_t n)
+{
+	uint64_t want;
+	int e = 0;
+
+	if (sc->id_promised - sc->next_id >= n)
+		return;
+	want = hogan_id_bound(hogan_id_bound(sc->next_id, n),
+	    HOGAN_ID_PROMISE);
+	PTOK(pthread_mutex_lock(&sc->marker_mtx));
+	if (!sc->marker_gone)
+		e = hogan_marker_write(sc, want);
+	PTOK(pthread_mutex_unlock(&sc->marker_mtx));
+	sc->id_promised = want;
+	if (e != 0)
+		fprintf(stderr, "hogan: cannot raise the id bound in %s/%s: "
+		    "%s; if the store is emptied after a crash, object ids "
+		    "may repeat\n", sc->path, HOGAN_MARKER, strerror(e));
+}
+
+/* Something this run wrote may not be on disk: the marker must stay, and
+ * the next start empties the store. After a clean stop has removed the
+ * marker, the writes left are each synchronous (wopt_sync), so only a
+ * failed one gets here; it puts the marker back. */
+static void
+hogan_unclean(struct hogan_sc *sc, const char *why)
+{
+	int first, gone, e = 0;
+
+	PTOK(pthread_mutex_lock(&sc->marker_mtx));
+	first = !sc->unclean;
+	sc->unclean = 1;
+	gone = sc->marker_gone;
+	if (gone) {
+		e = hogan_marker_write(sc, sc->id_promised);
+		if (e == 0)
+			sc->marker_gone = 0;
+	}
+	PTOK(pthread_mutex_unlock(&sc->marker_mtx));
+	sc->stats->g_unclean = 1;
+	if (first)
+		fprintf(stderr, "hogan: %s; the next start empties the store\n",
+		    why);
+	if (e != 0)
+		fprintf(stderr, "hogan: cannot put back %s/%s: %s; the next "
+		    "start may restore a store that lacks this write\n",
+		    sc->path, HOGAN_MARKER, strerror(e));
+}
+
+/* hogan_close(), once nothing is left to write but what Vinyl frees
+ * later. */
+static void
+hogan_marker_remove(struct hogan_sc *sc)
+{
+	int e = 0, unclean;
+
+	PTOK(pthread_mutex_lock(&sc->marker_mtx));
+	unclean = sc->unclean;
+	if (!unclean) {
+		if (unlinkat(sc->dir_fd, HOGAN_MARKER, 0) != 0)
+			e = errno;
+		/* If this is lost the next start empties a good store, which
+		 * is safe. */
+		else if (fsync(sc->dir_fd) != 0)
+			e = errno;
+		sc->marker_gone = 1;
+	}
+	PTOK(pthread_mutex_unlock(&sc->marker_mtx));
+	if (unclean)
+		fprintf(stderr, "hogan: stopped, but not cleanly; the next "
+		    "start empties the store\n");
+	else if (e != 0)
+		fprintf(stderr, "hogan: stopped cleanly, but removing %s/%s: "
+		    "%s\n", sc->path, HOGAN_MARKER, strerror(e));
+	else
+		fprintf(stderr, "hogan: stopped cleanly; the next start "
+		    "restores the store\n");
+}
+
+static int
+hogan_wipe_moves(const char *name)
+{
+
+	if (!strcmp(name, ".") || !strcmp(name, "..") ||
+	    !strcmp(name, HOGAN_MARKER) || !strcmp(name, HOGAN_MARKER_NEW))
+		return (0);
+	return (strcmp(name, "LOG") != 0 && strncmp(name, "LOG.old.", 8) != 0);
+}
+
+/* Moves every file of the old store into a new directory for
+ * hogan_wiper(), and returns how many it moved. Directories stay: RocksDB
+ * makes none here, and a mount point's lost+found is not ours to move. */
+static unsigned
+hogan_wipe_move(struct hogan_sc *sc)
+{
+	struct dirent *de;
+	struct stat st;
+	DIR *dir;
+	char *sub;
+	size_t l;
+	unsigned n = 0, moved;
+	int sfd;
+
+	l = strlen(sc->path) + sizeof "/" HOGAN_WIPED "XXXXXX";
+	sub = malloc(l);
+	AN(sub);
+	AN(snprintf(sub, l, "%s/%sXXXXXX", sc->path, HOGAN_WIPED) > 0);
+	if (mkdtemp(sub) == NULL) {
+		fprintf(stderr, "hogan: mkdtemp(%s): %s\n", sub, strerror(errno));
+		WRONG("hogan: cannot empty the store");
+	}
+	sfd = open(sub, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (sfd < 0) {
+		fprintf(stderr, "hogan: open(%s): %s\n", sub, strerror(errno));
+		WRONG("hogan: cannot empty the store");
+	}
+	/* A rename while the directory is being read can make readdir()
+	 * skip an entry, so it is read again until nothing is moved. */
+	do {
+		moved = 0;
+		dir = opendir(sc->path);
+		if (dir == NULL) {
+			fprintf(stderr, "hogan: opendir(%s): %s\n", sc->path,
+			    strerror(errno));
+			WRONG("hogan: cannot empty the store");
+		}
+		/* An error reading the directory must not pass for its end:
+		 * the old store would then be opened as it is. */
+		for (errno = 0; (de = readdir(dir)) != NULL; errno = 0) {
+			if (!hogan_wipe_moves(de->d_name))
+				continue;
+			if (fstatat(sc->dir_fd, de->d_name, &st,
+			    AT_SYMLINK_NOFOLLOW) != 0) {
+				if (errno == ENOENT)
+					continue;
+				fprintf(stderr, "hogan: stat %s/%s: %s\n",
+				    sc->path, de->d_name, strerror(errno));
+				WRONG("hogan: cannot empty the store");
+			}
+			if (S_ISDIR(st.st_mode))
+				continue;
+			if (renameat(sc->dir_fd, de->d_name, sfd,
+			    de->d_name) != 0) {
+				fprintf(stderr, "hogan: moving %s/%s to %s: %s\n",
+				    sc->path, de->d_name, sub, strerror(errno));
+				WRONG("hogan: cannot empty the store");
+			}
+			moved++;
+		}
+		if (errno != 0) {
+			fprintf(stderr, "hogan: reading %s: %s\n", sc->path,
+			    strerror(errno));
+			WRONG("hogan: cannot empty the store");
+		}
+		AZ(closedir(dir));
+		n += moved;
+	} while (moved > 0);
+	/* Not fatal: the marker stays until a clean stop, so a start after
+	 * moves that were lost empties the store again. */
+	if (fsync(sfd) != 0 || fsync(sc->dir_fd) != 0)
+		fprintf(stderr, "hogan: syncing %s after emptying it: %s\n",
+		    sc->path, strerror(errno));
+	AZ(close(sfd));
+	free(sub);
+	return (n);
+}
+
+/* Calls f for each directory of moved files, with its descriptor. */
+static void
+hogan_wipe_each(struct hogan_sc *sc, void (*f)(struct hogan_sc *, int,
+    const char *))
+{
+	struct dirent *de;
+	struct stat st;
+	DIR *dir;
+	int fd;
+
+	dir = opendir(sc->path);
+	if (dir == NULL)
+		return;
+	while ((de = readdir(dir)) != NULL) {
+		if (strncmp(de->d_name, HOGAN_WIPED, strlen(HOGAN_WIPED)) ||
+		    fstatat(sc->dir_fd, de->d_name, &st,
+		    AT_SYMLINK_NOFOLLOW) != 0 || !S_ISDIR(st.st_mode))
+			continue;
+		fd = openat(sc->dir_fd, de->d_name,
+		    O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+		if (fd < 0)
+			continue;
+		f(sc, fd, de->d_name);
+		/* f closes fd. */
+		if (__atomic_load_n(&sc->wiper_stop, __ATOMIC_ACQUIRE))
+			break;
+	}
+	AZ(closedir(dir));
+}
+
+static void
+hogan_wipe_count_dir(struct hogan_sc *sc, int fd, const char *name)
+{
+	struct dirent *de;
+	struct stat st;
+	DIR *dir;
+
+	(void)name;
+	dir = fdopendir(fd);
+	AN(dir);
+	while ((de = readdir(dir)) != NULL) {
+		if (fstatat(fd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 ||
+		    S_ISDIR(st.st_mode))
+			continue;
+		sc->wipe_files++;
+	}
+	AZ(closedir(dir));
+}
+
+static void
+hogan_wipe_dir(struct hogan_sc *sc, int fd, const char *name)
+{
+	struct dirent *de;
+	struct stat st;
+	DIR *dir;
+
+	dir = fdopendir(fd);
+	AN(dir);
+	while ((de = readdir(dir)) != NULL) {
+		if (__atomic_load_n(&sc->wiper_stop, __ATOMIC_ACQUIRE))
+			break;
+		if (fstatat(fd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 ||
+		    S_ISDIR(st.st_mode))
+			continue;
+		if (unlinkat(fd, de->d_name, 0) != 0) {
+			fprintf(stderr, "hogan: deleting %s/%s/%s: %s\n",
+			    sc->path, name, de->d_name, strerror(errno));
+			continue;
+		}
+		if (sc->wipe_files > 0)
+			sc->stats->g_wipe_files = --sc->wipe_files;
+	}
+	AZ(closedir(dir));
+	/* Fails while files remain, after a stop or an error: the next
+	 * start carries on. */
+	(void)unlinkat(sc->dir_fd, name, AT_REMOVEDIR);
+}
+
+/* Deletes what earlier wipes moved aside, while the cache runs. */
+static void *
+hogan_wiper(void *priv)
+{
+	struct hogan_sc *sc;
+	vtim_mono t0;
+	uint64_t files;
+
+	CAST_OBJ_NOTNULL(sc, priv, HOGAN_SC_MAGIC);
+	(void)pthread_setname_np(pthread_self(), "hogan-wipe");
+	t0 = VTIM_mono();
+	files = sc->wipe_files;
+	hogan_wipe_each(sc, hogan_wipe_dir);
+	fprintf(stderr, "hogan: deleted %ju of %ju files of an emptied store "
+	    "in %.3f s\n", (uintmax_t)(files - sc->wipe_files),
+	    (uintmax_t)files, VTIM_mono() - t0);
+	return (NULL);
+}
+
+/* In hogan_open(), before RocksDB opens the directory. */
+static void
+hogan_store_open(struct hogan_sc *sc)
+{
+	vtim_mono t0;
+	uint64_t below;
+	unsigned n;
+
+	sc->dir_fd = open(sc->path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (sc->dir_fd < 0) {
+		fprintf(stderr, "hogan: open(%s): %s\n", sc->path,
+		    strerror(errno));
+		WRONG("hogan: cannot open the database directory");
+	}
+	/* RocksDB's own lock is taken only at its open, after a wipe would
+	 * have moved the files of another child still using them. */
+	if (flock(sc->dir_fd, LOCK_EX | LOCK_NB) != 0) {
+		fprintf(stderr, "hogan: %s is in use by another process: %s\n",
+		    sc->path, strerror(errno));
+		WRONG("hogan: the database directory is in use");
+	}
+	PTOK(pthread_mutex_init(&sc->marker_mtx, NULL));
+	if (hogan_marker_read(sc, &below)
+#ifdef HOGAN_DEBUG
+	    && !sc->test_restore_unclean
+#endif
+	    ) {
+		t0 = VTIM_mono();
+		n = hogan_wipe_move(sc);
+		sc->wiped = 1;
+		sc->wipe_next_id = below;
+		sc->stats->g_unclean_wipe = 1;
+		fprintf(stderr, "hogan: the last stop was not clean: started "
+		    "with an empty store; %u files moved aside in %.3f s, to "
+		    "be deleted in the background\n", n, VTIM_mono() - t0);
+		if (below == 0)
+			fprintf(stderr, "hogan: %s/%s holds no id bound: new "
+			    "object ids may repeat ones issued before\n",
+			    sc->path, HOGAN_MARKER);
+	}
+	hogan_wipe_each(sc, hogan_wipe_count_dir);
+	sc->stats->g_wipe_files = sc->wipe_files;
+	if (sc->wipe_files > 0) {
+		PTOK(pthread_create(&sc->wiper, NULL, hogan_wiper, sc));
+		sc->wiper_started = 1;
+	}
 }
 
 /*--------------------------------------------------------------------
@@ -6372,6 +6863,7 @@ hogan_db_open(struct hogan_sc *sc)
 	int have_floor = 0, have_high = 0;
 	size_t logsz;
 	unsigned u;
+	int i;
 
 	sc->cache = rocksdb_cache_create_lru(sc->blockcache);
 	sc->bbto = rocksdb_block_based_options_create();
@@ -6469,6 +6961,8 @@ hogan_db_open(struct hogan_sc *sc)
 
 	sc->wopt = rocksdb_writeoptions_create();
 	rocksdb_writeoptions_set_sync(sc->wopt, sc->sync);
+	sc->wopt_sync = rocksdb_writeoptions_create();
+	rocksdb_writeoptions_set_sync(sc->wopt_sync, 1);
 	sc->ropt = rocksdb_readoptions_create();
 	rocksdb_readoptions_set_verify_checksums(sc->ropt, 1);
 	/* History is independent from the object loader: purges admitted while
@@ -6579,6 +7073,17 @@ hogan_db_open(struct hogan_sc *sc)
 	}
 	if (sc->next_id == 0)
 		sc->next_id = 1;
+	if (sc->wiped && sc->wipe_next_id > sc->next_id)
+		sc->next_id = sc->wipe_next_id;
+	/* Before hogan's first write of the run. RocksDB has written already,
+	 * in opening, but only to replay what was on disk. */
+	sc->id_promised = hogan_id_bound(sc->next_id, HOGAN_ID_PROMISE);
+	i = hogan_marker_write(sc, sc->id_promised);
+	if (i != 0) {
+		fprintf(stderr, "hogan: writing %s/%s: %s\n", sc->path,
+		    HOGAN_MARKER, strerror(i));
+		WRONG("hogan: cannot write the marker");
+	}
 	/* Written now if the keys are ahead of it: the loader may clear
 	 * those records, and without the mark the next start would issue
 	 * their ids again. Not in the clear's batch, because by then the
@@ -6630,7 +7135,7 @@ hogan_db_open(struct hogan_sc *sc)
 		rocksdb_writebatch_destroy(change);
 		if (err != NULL)
 			WRONG("hogan: cannot establish tag header configuration");
-		if (changed && sc->load_hi > 1)
+		if (changed && sc->load_hi > 1 && !sc->wiped)
 			fprintf(stderr, "hogan: tag header changed; discarded "
 			    "cached records before id %ju\n", (uintmax_t)sc->load_hi);
 	}
@@ -6651,6 +7156,32 @@ hogan_prop(const struct hogan_sc *sc, rocksdb_column_family_handle_t *cf,
 	else
 		(void)rocksdb_property_int(sc->db, name, &v);
 	return (v);
+}
+
+/* Best effort: a file the wiper deletes meanwhile is simply not counted. */
+static uint64_t
+hogan_wipe_dir_bytes(int pfd, const char *name)
+{
+	struct dirent *de;
+	struct stat st;
+	uint64_t sum = 0;
+	DIR *dir;
+	int fd;
+
+	fd = openat(pfd, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (fd < 0)
+		return (0);
+	dir = fdopendir(fd);
+	if (dir == NULL) {
+		AZ(close(fd));
+		return (0);
+	}
+	while ((de = readdir(dir)) != NULL)
+		if (fstatat(fd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+		    S_ISREG(st.st_mode))
+			sum += (uint64_t)st.st_blocks * 512;
+	AZ(closedir(dir));
+	return (sum);
 }
 
 /* The blocks allocated to the files in the database directory, not their
@@ -6686,6 +7217,13 @@ hogan_disk_scan(const struct hogan_sc *sc, uint64_t *sump)
 		}
 		if (S_ISREG(st.st_mode))
 			sum += (uint64_t)st.st_blocks * 512;
+		/* An emptied store's files take room until hogan_wiper() gets
+		 * to them, and the manager must count them too: a restart
+		 * before then would otherwise find the filesystem short of
+		 * room for disk=. */
+		else if (S_ISDIR(st.st_mode) && !strncmp(de->d_name,
+		    HOGAN_WIPED, strlen(HOGAN_WIPED)))
+			sum += hogan_wipe_dir_bytes(dirfd(dir), de->d_name);
 	}
 	AZ(closedir(dir));
 	if (e != 0)
@@ -7420,6 +7958,13 @@ hogan_init(struct stevedore *parent, int ac, char * const *av)
 				AN(sc->test_write_gate);
 				e = NULL;
 			}
+		} else if (!strncmp(arg, "test_restore_unclean=", 21)) {
+			if (strcmp(arg + 21, "1"))
+				e = "test_restore_unclean must be 1";
+			else {
+				sc->test_restore_unclean = 1;
+				e = NULL;
+			}
 		} else if (!strncmp(arg, "test_tag_pending_buckets=", 25)) {
 			if (strcmp(arg + 25, "1"))
 				e = "test_tag_pending_buckets must be 1";
@@ -7955,6 +8500,7 @@ hogan_open(struct stevedore *st)
 	/* Indices are process-local. Saturation keeps new values inline. */
 	sc->vary = hogan_vary_new(4096, 1024 * 1024);
 
+	hogan_store_open(sc);
 	hogan_open_files(sc);
 	hogan_db_open(sc);
 	hogan_load_bans(sc);
@@ -8017,6 +8563,7 @@ hogan_close(const struct stevedore *st, int warn)
 {
 	struct hogan_sc *sc;
 	char *err = NULL;
+	int i;
 
 	/* Vinyl calls this twice: from STV_warn() with warn=1 once requests
 	 * have stopped, and from STV_close() with warn=0 after the expiry
@@ -8033,6 +8580,11 @@ hogan_close(const struct stevedore *st, int warn)
 		PTOK(pthread_join(sc->loader, NULL));
 		sc->loader_joined = 1;
 		hogan_walk_join(sc);
+		if (sc->wiper_started) {
+			__atomic_store_n(&sc->wiper_stop, 1, __ATOMIC_RELEASE);
+			PTOK(pthread_join(sc->wiper, NULL));
+			sc->wiper_started = 0;
+		}
 		return;
 	}
 	if (!sc->loader_joined)
@@ -8071,13 +8623,26 @@ hogan_close(const struct stevedore *st, int warn)
 	PTOK(pthread_cond_broadcast(&sc->q_done));
 	PTOK(pthread_mutex_unlock(&sc->q_mtx));
 	PTOK(pthread_join(sc->writer, NULL));
+	/* With sync=0 the writer's batches are in the kernel, not yet on
+	 * stable storage. */
 	rocksdb_flush_wal(sc->db, 1, &err);
 	if (err != NULL) {
 		fprintf(stderr, "hogan: flush_wal: %s\n", err);
 		rocksdb_free(err);
+		hogan_unclean(sc, "the final sync of the write-ahead log failed");
 	}
+	/* BAN_Shutdown()'s export has been written by now, if it was going
+	 * to be. */
+	PTOK(pthread_mutex_lock(&sc->q_mtx));
+	i = sc->ban_unsaved != 0;
+	PTOK(pthread_mutex_unlock(&sc->q_mtx));
+	if (i)
+		hogan_unclean(sc, "a ban is on disk neither by its key nor in "
+		    "an export");
 	/* The database stays open: Vinyl may still free objects, and the
-	 * process exits next. */
+	 * process exits next. Those frees write synchronously, so the
+	 * marker can go now. */
+	hogan_marker_remove(sc);
 }
 
 const struct stevedore hogan_stevedore = {

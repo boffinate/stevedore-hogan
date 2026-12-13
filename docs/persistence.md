@@ -12,19 +12,42 @@ With `linger=1000`, the writer waits up to 1 ms from the first record to collect
 
 ## What survives a stop or crash
 
+The store is restored only after a clean stop. Anything else empties it at the next start.
+
 | Event | Expected behaviour |
 |---|---|
-| Clean stop with healthy storage | The writer drains the queue before exit. A write failure during shutdown can still lose records. |
-| Process crash or `kill -9` | Finished write batches survive; saves, deletes and metadata updates still in memory are lost. A lost ordinary delete can restore a purged or evicted object; a lost metadata update restores its older TTL or ban time. |
-| Machine or storage power loss | With `sync=0`, even recently written batches can be lost because the WAL has not been synchronised. `sync=1` synchronises each ordinary batch, subject to the storage system honouring synchronisation. Hardware durability needs separate testing. |
+| Clean stop with healthy storage | The writer drains the queue, the WAL is synced, and the next start restores everything. |
+| Stop during a write failure | Batches still failing at the stop are given up. The stop is not clean, and the next start empties the store. |
+| Process crash, `kill -9`, or a panic and the manager's restart | The next start empties the store. Every object is fetched again. |
+| A stop that outlasts the manager's wait | Vinyl waits for running requests and fetches before Hogan can finish its stop. If the child has not exited after `cli_timeout` × 10 × 0.1 s (60 s by default), the manager kills it, and the next start empties the store. A slow download, a pipe or a long streamed fetch at the stop is enough. Drain traffic before a planned stop, or raise `cli_timeout`. A service manager that kills sooner (`docker stop` waits 10 s) has the same effect. |
+| Machine or storage power loss | The next start empties the store, whatever `sync=` says. |
 
-`g_queue_items` includes records in the writer’s batch until the write completes. Zero means that queue has drained at that observation; it does not establish that every application invalidation reached the cache. Acknowledged tag purges remain protected by their durable generation history even if ordinary object deletion is delayed or lost.
+The reason is the deletes and metadata updates a crash can lose: a lost delete would restore a purged, banned or evicted object, and a lost metadata update would restore an older TTL or ban time. Starting empty costs origin traffic, but nothing removed before the crash is served again.
+
+### The marker
+
+While a child has the store open, the database directory holds a file named `hogan.open`. Hogan writes it, with a sync of the file and the directory, before its first write of the run, and removes it at a clean stop. A stop counts as clean once:
+
+- the writer has written everything queued, and gave up no batch;
+- the final sync of the WAL succeeded;
+- every ban whose own key failed to write is in a ban list export that was written;
+- no write or sync during the run failed in a way Hogan does not retry: a purge's history write, a WAL sync in background cleanup, a loader that could not read or clean the store.
+
+Once any of these fails, `g_unclean` is 1 and the log says the next start empties the store. Writes after the clean stop, when Vinyl frees objects on its way out, are each synced on their own; one that fails puts the marker back.
+
+A start that finds `hogan.open` moves every file of the store into a new subdirectory named `hogan-wiped.*`, opens an empty store, and deletes the moved files in a background thread. The info `LOG` files stay in place for diagnosis. Moving the files costs one rename per file, so start-up does not depend on the size of the store. `g_unclean_wipe` is 1 for the life of a child that started this way, and `g_wipe_files` counts the files still to delete. Until they are deleted they take disk space, and `disk=` counts them. A child that stops before deleting them all leaves the rest for the next start.
+
+Object ids carry on above the highest id the previous run could have issued, which the marker records, so a number seen in a log or a response before the crash is not given to a new object.
+
+The child holds a lock on the database directory from start to exit. A second child pointed at a directory in use refuses to start rather than empty a live store.
+
+`g_queue_items` includes records in the writer’s batch until the write completes. Zero means that queue has drained at that observation; it does not establish that every application invalidation reached the cache.
 
 ## Bans
 
 Hogan writes a new Vinyl ban immediately under its own key. Whole ban-list exports go through the queue at startup, shutdown and after a ban-key write fails. Exports follow earlier queued deletes and metadata updates. If a batch is abandoned during shutdown, a later export is skipped so it cannot shorten the ban list while older object records remain.
 
-A failed new-ban write remains vulnerable to process loss until an export commits it. While ordinary writes fail, new ban writes fail too. Hogan retains only the queued export with the newest ban snapshot. An export replaces keys only through that snapshot’s newest ban, preserving bans added later. If Hogan cannot unambiguously identify that boundary among the last 1,024 reported bans, it skips the export and retains the stored list.
+A failed new-ban write remains vulnerable to process loss until an export commits it; a stop before then is not clean. While ordinary writes fail, new ban writes fail too. Hogan retains only the queued export with the newest ban snapshot. An export replaces keys only through that snapshot’s newest ban, preserving bans added later. If Hogan cannot unambiguously identify that boundary among the last 1,024 reported bans, it skips the export and retains the stored list.
 
 A deletion not yet queued when Vinyl takes its export snapshot is outside this ordering guarantee. See [storage restoration](storage-format.md#restoration) for the loader’s handling of saved ban references.
 
@@ -34,7 +57,7 @@ On failure, the writer retries the same batch with a delay that doubles from 1 m
 
 A new save that finds a full queue while writes are failing is refused instead of holding its fetch for the whole outage. `c_persist_fail` counts it, and the object joins the [unsaved-object budget](storage-limits.md#objects-that-cannot-be-saved). Deletes and metadata updates continue queuing without a byte limit, at 120 bytes per record before allocator overhead.
 
-Some RocksDB errors remain latched until the database reopens, including a failed WAL creation. Hogan does not reopen the database while the child runs. At shutdown, each remaining batch gets one final attempt before Hogan abandons it and logs the number of lost records. Previously committed objects remain recoverable; ordinary deletes lost during the outage can let objects reappear after restart.
+Some RocksDB errors remain latched until the database reopens, including a failed WAL creation. Hogan does not reopen the database while the child runs. At shutdown, each remaining batch gets one final attempt before Hogan abandons it and logs the number of lost records. The stop is then not clean, and the next start empties the store.
 
 A failed flush or compaction can also stop writes. `c_rocksdb_bg_errors` samples RocksDB’s cumulative background-error count about once a second. Each rise produces a stderr and VSL error naming the database’s `LOG` file. The count resets when the child restarts. A rise alone does not prove writes have stopped: check `c_write_fail` and `g_write_failing` too. Foreground batch-write failures count in `c_write_fail`, not `c_rocksdb_bg_errors`.
 
@@ -42,11 +65,11 @@ An outage is not a sustainable RAM-only mode. Pending saves cannot be evicted, a
 
 ## Restart
 
-Hogan restores saved metadata as stubs and loads bodies on demand. Restart work therefore depends mainly on object count rather than body volume. With capacity limits enabled, a preliminary scan keeps the newest objects that fit. Bodies are not verified by that scan.
+After a clean stop, Hogan restores saved metadata as stubs and loads bodies on demand. Restart work therefore depends mainly on object count rather than body volume. With capacity limits enabled, a preliminary scan keeps the newest objects that fit. Bodies are not verified by that scan.
 
 `g_loaded=1` means the loader ended, including an empty store. It does not mean restoration succeeded. Inspect the restore log, final counts and persistence errors. Loader metadata updates can still be queued after restoration ends; `g_queue_items=0` shows they have drained.
 
-Stopping partway through restoration can lose some cache contents at the next start: unvisited records may name a completed ban that shutdown retires. The next loader rejects those records and requests refetch from the origin. This does not revive an acknowledged tag invalidation, but it can increase origin load.
+An orderly stop partway through restoration is clean, but can lose some cache contents at the next start: unvisited records may name a completed ban that shutdown retires. The next loader rejects those records and requests refetch from the origin. This does not revive an acknowledged tag invalidation, but it can increase origin load. A crash during restoration empties the store like any other.
 
 Hogan does not support two persistent Hogan stores in one child: their restoration can interfere through Vinyl’s shared ban list. See [storage format and compatibility](storage-format.md) before upgrades or rollback.
 

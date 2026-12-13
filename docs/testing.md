@@ -25,6 +25,7 @@ Use these only in disposable test stores. Paths must be absolute paths inside th
 | `test_nofile=<n>` | off | set the open file limit to *n* (at least 64) instead of raising it. |
 | `test_write_gate=<path>` | off | while the file exists, every batch write waits before it is made, so the queue fills. `<path>.held` is created when a write starts waiting. |
 | `test_free_delay=<µs>` | off | sleep this long in every free of an object. Frees mostly run on Vinyl's expiry thread, so this holds it back. |
+| `test_restore_unclean=1` | off | a start after a stop that was not clean restores the store instead of emptying it. Tests use it to check what reached disk before a crash or a failed stop. |
 | `test_compact_idle=<s>` | 30 | how long no object must have been saved before deletes alone ask for a flush and compaction (see [space reclamation](storage-limits.md#freeing-space-after-deletes)). |
 
 The parser in `src/hogan_storage.c` also exposes focused regression hooks: `test_tag_pending_buckets=1` forces hash collisions, `test_tag_pending_probe=/absolute/path` enables pending-lookup probe counters while that file exists, `test_esi_nuke=1` exercises ESI allocation fallback, and `test_unsaved=1M` overrides the unsaved-object keep budget. Use the corresponding fixtures in `tests/` for their setup.

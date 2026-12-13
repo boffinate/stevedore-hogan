@@ -1,0 +1,177 @@
+vtest "hogan: a clean stop restores the store; kill -9 and a panic empty it"
+
+# The marker hogan.open is in the database directory while a child has the
+# store open, and only a clean stop removes it. A start that finds it starts
+# with an empty store, and every object is fetched again. Ids carry on
+# above the bound the marker gave: the first run issues small ids, so an id
+# above 2^32 shows the bound was used.
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Gen: 1" -body "a-1"
+	rxreq
+	expect req.url == "/b"
+	txresp -hdr "X-Gen: 1" -bodylen 300000
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-p feature=+no_coredump" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M" \
+	-vcl+backend {
+	import hogan from "${vmodhogan}";
+
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+	sub vcl_deliver {
+		set resp.http.X-Id = hogan.object_id();
+	}
+} -start
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "a-1"
+	expect resp.http.X-Id < 100
+	txreq -url "/b"
+	rxresp
+	expect resp.bodylen == 300000
+} -run
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_persist == 2
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 0
+vinyl v1 -expect HOGAN.hogan.g_unclean == 0
+shell {test -f ${tmpdir}/hogan.db/hogan.open}
+
+# A clean stop: everything comes back, with no backend fetch.
+vinyl v1 -stop
+shell {test ! -e ${tmpdir}/hogan.db/hogan.open}
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.g_loaded == 1
+vinyl v1 -expect HOGAN.hogan.c_restored == 2
+vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 0
+shell {test -f ${tmpdir}/hogan.db/hogan.open}
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.http.X-Gen == "1"
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.body == "a-1"
+	txreq -url "/b"
+	rxresp
+	expect resp.http.X-Gen == "1"
+	expect resp.bodylen == 300000
+} -run
+vinyl v1 -expect MAIN.backend_req == 0
+
+# kill -9: the next start empties the store and refetches.
+shell {kill -9 $(pgrep -P ${v1_pid})}
+vinyl v1 -wait-stopped
+shell {test -f ${tmpdir}/hogan.db/hogan.open}
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Gen: 2" -body "a-2"
+	rxreq
+	expect req.url == "/b"
+	txresp -hdr "X-Gen: 2" -bodylen 300001
+} -start
+
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.g_loaded == 1
+vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 1
+vinyl v1 -expect HOGAN.hogan.c_restored == 0
+vinyl v1 -expect HOGAN.hogan.c_restore_skip == 0
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.http.X-Gen == "2"
+	expect resp.body == "a-2"
+	expect resp.http.X-Id > 4294967296
+	txreq -url "/b"
+	rxresp
+	expect resp.http.X-Gen == "2"
+	expect resp.bodylen == 300001
+} -run
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 2
+
+# The old files are deleted in the background, all of them.
+vinyl v1 -expect HOGAN.hogan.g_wipe_files == 0
+shell {test -z "$(ls -d ${tmpdir}/hogan.db/hogan-wiped.* 2>/dev/null)"}
+vinyl v1 -expect HOGAN.hogan.c_persist == 2
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+# A second unclean stop in a row empties it again.
+shell {kill -9 $(pgrep -P ${v1_pid})}
+vinyl v1 -wait-stopped
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Gen: 3" -body "a-3"
+} -start
+
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.g_loaded == 1
+vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 1
+vinyl v1 -expect HOGAN.hogan.c_restored == 0
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.http.X-Gen == "3"
+	expect resp.http.X-Id > 8589934592
+} -run
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+# A panic, and the manager starting a new child on its own: that child
+# empties the store too.
+vinyl v1 -cliok "param.set auto_restart on"
+vinyl v1 -clierr 400 "debug.panic.worker"
+delay 2
+vinyl v1 -cliexpect "running" "status"
+vinyl v1 -cliexpect "Panic" "panic.show"
+vinyl v1 -expect HOGAN.hogan.g_loaded == 1
+vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 1
+vinyl v1 -expect HOGAN.hogan.c_restored == 0
+vinyl v1 -cliok "panic.clear"
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Gen: 4" -body "a-4"
+} -start
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.http.X-Gen == "4"
+} -run
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+# And a clean stop after all that restores again.
+vinyl v1 -stop
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.g_loaded == 1
+vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 0
+vinyl v1 -expect HOGAN.hogan.c_restored == 1
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.http.X-Gen == "4"
+	expect resp.http.X-Vinyl ~ " "
+} -run
+vinyl v1 -expect MAIN.backend_req == 0
+
+vinyl v1 -vsc HOGAN.*
+vinyl v1 -expectexit 0x40

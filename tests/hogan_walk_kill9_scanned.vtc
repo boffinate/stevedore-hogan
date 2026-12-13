@@ -17,7 +17,7 @@ server s1 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,walk=kill,test_walk_now=${tmpdir}/now,test_walk_gate=${tmpdir}/gate" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,walk=kill,test_walk_now=${tmpdir}/now,test_walk_gate=${tmpdir}/gate,test_restore_unclean=1" \
 	-vcl+backend {
 		import hogan from "${vmodhogan}";
 
@@ -73,6 +73,9 @@ vinyl v1 -expect HOGAN.hogan.g_objects == 0
 
 shell {kill -9 $(pgrep -P ${v1_pid})}
 vinyl v1 -wait-stopped
+# The marker stays; test_restore_unclean restores the store anyway, to show
+# what reached disk.
+shell {test -f ${tmpdir}/hogan.db/hogan.open}
 shell {rm -rf ${tmpdir}/gate ${tmpdir}/now ${tmpdir}/now.done}
 server s1 {
 	rxreq

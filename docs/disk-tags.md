@@ -84,9 +84,9 @@ A tagged response without a successful `begin_fetch()` reservation cannot be reu
 
 Any matching object older than a successful purge is stale at a final `hogan.stale()` decision made after the acknowledgement. A response already being transmitted can finish. The boundary is the final freshness check, not when a client receives the first or last byte.
 
-`invalidate()` returns false for invalid input, a full purge queue, exhausted IDs or a write failure. Do not acknowledge that purge to the caller. A real RocksDB write error may have committed despite returning an error. Hogan then blocks cached service and further purges until the database reopens; the caller must retain the failed invalidation and [reconcile after restart](production-readiness.md#recovering-from-an-uncertain-write).
+`invalidate()` returns false for invalid input, a full purge queue, exhausted IDs or a write failure. Do not acknowledge that purge to the caller. A real RocksDB write error may have committed despite returning an error. Hogan then blocks cached service and further purges until the database reopens; the caller must retain the failed invalidation and [reconcile after restart](production-readiness.md#recovering-from-an-uncertain-write). Such a failure also makes the next start empty the store.
 
-A process-kill test can establish recovery ordering. It cannot establish hardware power-loss durability.
+A crash, `kill -9` or power loss empties the store at the next start (see [the marker](persistence.md#the-marker)), so the old objects a purge covered cannot come back from disk whether or not its history reached it. A process-kill test can establish recovery ordering. It cannot establish hardware power-loss durability.
 
 ## How freshness checks work
 

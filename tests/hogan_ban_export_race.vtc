@@ -24,7 +24,7 @@ server s1 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,test_ban_fail=${tmpdir}/banfail,test_export_delay=2000000" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,test_ban_fail=${tmpdir}/banfail,test_export_delay=2000000,test_restore_unclean=1" \
 	-vcl+backend {
 	import std;
 
@@ -84,6 +84,9 @@ vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
 # v1_pid is the manager; its only child is the cache process.
 shell {kill -9 $(pgrep -P ${v1_pid})}
 vinyl v1 -wait-stopped
+# The marker stays; test_restore_unclean restores the store anyway, to show
+# what reached disk.
+shell {test -f ${tmpdir}/hogan.db/hogan.open}
 
 server s1 {
 	rxreq

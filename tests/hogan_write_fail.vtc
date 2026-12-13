@@ -15,16 +15,15 @@ vtest "hogan: failed batch writes are written again, and eviction goes on"
 # delete queues behind the save, so after recovery it is not on disk.
 #
 # Third outage: vinyld stops while /q's batch still fails. The writer
-# gives the batch up rather than keep the child from exiting.
-#
-# After a restart /a, /b and /c come back with their bodies; /p and /q do
-# not.
+# gives the batch up rather than keep the child from exiting, and the stop
+# is not clean: the marker stays, and the restart empties the store.
 
 server s300 -repeat 4 {
 	rxreq
 	txresp -bodylen 307200
 } -start
 
+# /p and /q, and each again after the restart.
 server s10 -repeat 4 {
 	rxreq
 	txresp -bodylen 10240
@@ -156,36 +155,34 @@ client c9 {
 	expect resp.bodylen == 10240
 } -run
 vinyl v1 -expect HOGAN.hogan.g_write_failing == 1
+vinyl v1 -expect HOGAN.hogan.g_unclean == 0
 vinyl v1 -vsc HOGAN.hogan.c_*
 vinyl v1 -stop
+shell {test -f ${tmpdir}/hogan.db/hogan.open}
 shell {rm ${tmpdir}/wfail}
-vinyl v1 -start
 
-shell {
-	for i in $(seq 100); do
-		got=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.c_restored |
-		    awk '{print $2}')
-		test "$got" = 3 && exit 0
-		sleep 0.1
-	done
-	echo "restored $got"
-	exit 1
-}
-vinyl v1 -expect HOGAN.hogan.c_restore_skip == 0
+server s300 -repeat 3 {
+	rxreq
+	txresp -bodylen 307201
+} -start
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.g_loaded == 1
+vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 1
+vinyl v1 -expect HOGAN.hogan.c_restored == 0
 
 client c10 {
 	txreq -url "/a"
 	rxresp
 	expect resp.http.X-Obj == "/a"
-	expect resp.bodylen == 307200
+	expect resp.bodylen == 307201
 	txreq -url "/b"
 	rxresp
 	expect resp.http.X-Obj == "/b"
-	expect resp.bodylen == 307200
+	expect resp.bodylen == 307201
 	txreq -url "/c"
 	rxresp
 	expect resp.http.X-Obj == "/c"
-	expect resp.bodylen == 307200
+	expect resp.bodylen == 307201
 	txreq -url "/p"
 	rxresp
 	expect resp.http.X-Obj == "/p"
@@ -196,8 +193,5 @@ client c10 {
 	expect resp.bodylen == 10240
 } -run
 
-# Only /p and /q were fetched again.
-vinyl v1 -expect MAIN.backend_req == 2
-vinyl v1 -expect HOGAN.hogan.c_attr_reload == 3
-vinyl v1 -expect HOGAN.hogan.c_reload_fail == 0
+vinyl v1 -expect MAIN.backend_req == 5
 vinyl v1 -expect HOGAN.hogan.c_write_fail == 0

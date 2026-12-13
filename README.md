@@ -1,6 +1,6 @@
 # Hogan
 
-Hogan is a persistent storage backend (a *stevedore*) for [Vinyl Cache](https://vinyl-cache.org/). It keeps frequently used objects in RAM and saves completed cacheable objects to RocksDB on disk. When RAM fills, Hogan drops saved objects from memory and reads them back when needed. Saved objects and bans can survive a cache restart.
+Hogan is a persistent storage backend (a *stevedore*) for [Vinyl Cache](https://vinyl-cache.org/). It keeps frequently used objects in RAM and saves completed cacheable objects to RocksDB on disk. When RAM fills, Hogan drops saved objects from memory and reads them back when needed. Saved objects and bans survive a clean stop and restart. After a crash, `kill -9` or power loss the next start empties the store, so that a purge, ban or eviction the crash cut short cannot bring back an old object.
 
 Use Hogan when you want a cache larger than RAM and want to reuse cached content after a restart. The RAM size controls the memory used for cached bodies and headers; RocksDB buffers, object bookkeeping and Vinyl itself need additional memory.
 
@@ -66,7 +66,7 @@ Sizes accept a byte count or a binary suffix: `16777216` and `16M` both mean 16 
 | `tag_history=<count>` | Object cap, or `1048576` if no cap | Maximum distinct purged tags remembered, for example `tag_history=2000000`. Trimming a full history also invalidates unrelated older objects. Memory grows with the history retained. See [history limits](docs/disk-tags.md#history-limits). |
 | `readiness=legacy\|required` | `legacy` | With `required`, a tagged store cannot serve cached content after startup until a trusted controller confirms recovery. Requires `tags=` and the [recovery procedure](docs/production-readiness.md). |
 | `walk=off\|count\|kill\|on` | `kill` with tags; `off` without | Background cleanup after purges. `kill` removes invalidated objects; `on` also removes purge-history entries no object needs. `count` reports what a pass finds without changing the store. All active modes require `tags=`. See [background cleanup](docs/background-cleanup.md). |
-| `sync=0\|1` | `0` | `1` synchronises the write-ahead log on every ordinary write batch. Tag purges always synchronise before reporting success. Saves still wait in a memory queue first. See [durability](docs/persistence.md). |
+| `sync=0\|1` | `0` | `1` synchronises the write-ahead log on every ordinary write batch. Tag purges always synchronise before reporting success. Saves still wait in a memory queue first. A crash empties the store either way, so `1` buys nothing a restart can use. See [durability](docs/persistence.md). |
 | `direct_reads=0\|1` | `1` | Read table and blob files with direct I/O, bypassing the operating system’s page cache. Use `0` on filesystems without direct I/O support. |
 | `direct_writes=0\|1` | `1` | Use direct I/O for flushes and compactions. The write-ahead log remains buffered. Use `0` on filesystems without direct I/O support. |
 | `blob_gc=0\|1` | `1` | Reclaim obsolete bodies from blob files. `0` disables collection for diagnosis and can let the database grow indefinitely. Must remain `1` with `disk=`. |
@@ -83,7 +83,7 @@ On a filesystem without direct I/O support, set both `direct_reads=0,direct_writ
 - [Building and testing](docs/building.md): prerequisites, installation and Docker test commands.
 - [Memory sizing and disk reads](docs/memory.md): memory beyond the RAM setting, eviction and read failures.
 - [Object and disk limits](docs/storage-limits.md): capacity, unsaved objects and space reclamation.
-- [Persistence and restart](docs/persistence.md): what survives a clean stop, crash or write failure.
+- [Persistence and restart](docs/persistence.md): what survives a clean stop, and why a crash or failed write empties the store.
 - [Tag invalidation](docs/disk-tags.md): purge related responses without loading them all into RAM.
 - [Background cleanup](docs/background-cleanup.md): remove invalidated objects and reclaim unneeded purge history.
 - [Deployment and recovery](docs/production-readiness.md): prevent stale content after missed purges or storage errors.

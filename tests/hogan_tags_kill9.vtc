@@ -2,6 +2,9 @@ vtest "hogan: an acknowledged tag purge survives a cache-process crash"
 
 # The old save must have committed before the purge; otherwise losing the
 # save alone could make the restart test pass without any durable history.
+# The crash leaves the marker, and test_restore_unclean restores the store
+# anyway, so that the purge's history on disk is what keeps the old /a out.
+# hogan_unclean_tags.vtc shows the start that empties the store.
 
 server s1 {
 	rxreq
@@ -11,7 +14,7 @@ server s1 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_restore_unclean=1" \
 	-vcl+backend {
 		import hogan from "${vmodhogan}";
 
@@ -43,6 +46,7 @@ client cpurge {
 
 shell {kill -9 $(pgrep -P ${v1_pid})}
 vinyl v1 -wait-stopped
+shell {test -f ${tmpdir}/hogan.db/hogan.open}
 server s1 {
 	rxreq
 	expect req.url == "/a"

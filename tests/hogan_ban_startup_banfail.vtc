@@ -24,7 +24,7 @@ server s1 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,test_ban_fail=${tmpdir}/banfail,test_write_gate=${tmpdir}/gate" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,test_ban_fail=${tmpdir}/banfail,test_write_gate=${tmpdir}/gate,test_restore_unclean=1" \
 	-arg "-pban_lurker_sleep=0.01" \
 	-arg "-pban_lurker_age=0" \
 	-vcl+backend {
@@ -74,6 +74,9 @@ vinyl v1 -expect HOGAN.hogan.c_meta_update == 3
 # v1_pid is the manager; its only child is the cache process.
 shell {kill -9 $(pgrep -P ${v1_pid})}
 vinyl v1 -wait-stopped
+# The marker stays; test_restore_unclean restores the store anyway, to show
+# what reached disk.
+shell {test -f ${tmpdir}/hogan.db/hogan.open}
 
 vinyl v1 -start
 vinyl v1 -expect HOGAN.hogan.c_restored == 3

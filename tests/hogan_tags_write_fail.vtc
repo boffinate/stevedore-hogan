@@ -2,6 +2,8 @@ vtest "hogan: a tag purge fails during a write outage and a durable retry surviv
 
 # A failure of the history write must publish nothing. Retrying after recovery
 # must survive an immediate cache-process crash, independently of save sync=.
+# The crash leaves the marker, and test_restore_unclean restores the store
+# anyway, to show the retry's history reached disk.
 
 server s1 {
 	rxreq
@@ -11,7 +13,7 @@ server s1 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_tag_gen_fail=${tmpdir}/wfail" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_tag_gen_fail=${tmpdir}/wfail,test_restore_unclean=1" \
 	-vcl+backend {
 		import hogan from "${vmodhogan}";
 
@@ -68,6 +70,7 @@ vinyl v1 -expect HOGAN.hogan.c_tag_purge_complete == 1
 
 shell {kill -9 $(pgrep -P ${v1_pid})}
 vinyl v1 -wait-stopped
+shell {test -f ${tmpdir}/hogan.db/hogan.open}
 server s1 {
 	rxreq
 	expect req.url == "/a"

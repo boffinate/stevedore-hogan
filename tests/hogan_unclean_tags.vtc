@@ -1,0 +1,70 @@
+vtest "hogan: an acknowledged tag purge is not undone by a cache-process crash"
+
+# The crash empties the store at the next start, so the old /a cannot come
+# back. hogan_tags_kill9.vtc restores the store after a crash to show that
+# the purge's history is on disk as well.
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: foo" -body "old"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+		sub vcl_recv {
+			if (req.url == "/invalidate") {
+				if (hogan.invalidate("hogan", "foo")) { return (synth(200)); }
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+	} -start
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "old"
+} -run
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+client cpurge {
+	txreq -url "/invalidate"
+	rxresp
+	expect resp.status == 200
+} -run
+
+shell {kill -9 $(pgrep -P ${v1_pid})}
+vinyl v1 -wait-stopped
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: foo" -body "new"
+} -start
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.g_loaded == 1
+vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 1
+vinyl v1 -expect HOGAN.hogan.c_restored == 0
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "new"
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "new"
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "new"
+} -run
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 1
+vinyl v1 -vsc HOGAN.*
+vinyl v1 -expectexit 0x40

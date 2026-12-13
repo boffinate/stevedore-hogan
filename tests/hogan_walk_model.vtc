@@ -9,7 +9,9 @@ vtest "hogan: randomised purges, walker passes, restarts and kill -9 against a m
 # kill. HOGAN_WALK_MODEL_SEEDS and HOGAN_WALK_MODEL_NOKILL_SEEDS name other
 # seeds for longer runs (see scripts/docker-test-walker-model.sh). The
 # history table starts at 4 slots, so that a seed's purges rebuild it
-# larger and its passes rebuild it smaller, many times over.
+# larger and its passes rebuild it smaller, many times over. Both stores
+# restore after kill -9 (test_restore_unclean=1), so that the model checks
+# what reached disk rather than an emptied store.
 
 shell {
 	mkdir ${tmpdir}/m1 ${tmpdir}/m2
@@ -35,7 +37,7 @@ shell {
 }
 
 vinyl v1 -jail "-jnone" -arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/m1/hogan.db,1M,tags=X-Cache-Tags,objects=12,tag_history=100000,test_tag_history_min=4,walk=on,test_walk_now=${tmpdir}/m1/now,test_walk_gate=${tmpdir}/m1/gate,test_walk_wait=2000,test_save_gate=${tmpdir}/m1/save,test_write_fail=${tmpdir}/m1/wfail,test_write_gate=${tmpdir}/m1/wgate" \
+	-arg "-shogan=hogan,${tmpdir}/m1/hogan.db,1M,tags=X-Cache-Tags,objects=12,tag_history=100000,test_tag_history_min=4,walk=on,test_walk_now=${tmpdir}/m1/now,test_walk_gate=${tmpdir}/m1/gate,test_walk_wait=2000,test_save_gate=${tmpdir}/m1/save,test_write_fail=${tmpdir}/m1/wfail,test_write_gate=${tmpdir}/m1/wgate,test_restore_unclean=1" \
 	-vcl { backend none none; } -start
 vinyl v1 -cliok "vcl.load model ${tmpdir}/model.vcl"
 vinyl v1 -cliok "vcl.use model"
@@ -46,7 +48,7 @@ vinyl v1 -stop
 vinyl v1 -expectexit 0x40
 
 vinyl v2 -jail "-jnone" -arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/m2/hogan.db,1M,tags=X-Cache-Tags,objects=12,tag_history=100000,test_tag_history_min=4,walk=on,test_walk_nokill=1,test_walk_now=${tmpdir}/m2/now,test_walk_gate=${tmpdir}/m2/gate,test_walk_wait=2000,test_save_gate=${tmpdir}/m2/save,test_write_fail=${tmpdir}/m2/wfail,test_write_gate=${tmpdir}/m2/wgate" \
+	-arg "-shogan=hogan,${tmpdir}/m2/hogan.db,1M,tags=X-Cache-Tags,objects=12,tag_history=100000,test_tag_history_min=4,walk=on,test_walk_nokill=1,test_walk_now=${tmpdir}/m2/now,test_walk_gate=${tmpdir}/m2/gate,test_walk_wait=2000,test_save_gate=${tmpdir}/m2/save,test_write_fail=${tmpdir}/m2/wfail,test_write_gate=${tmpdir}/m2/wgate,test_restore_unclean=1" \
 	-vcl { backend none none; } -start
 vinyl v2 -cliok "vcl.load model ${tmpdir}/model.vcl"
 vinyl v2 -cliok "vcl.use model"

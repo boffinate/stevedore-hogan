@@ -22,9 +22,11 @@ A complete reload is one RocksDB `Get` of the `body` value. If headers are alrea
 
 The `tag_gen` family stores purge generations, the history floor and sequence records. A purge synchronises its own WAL batch before acknowledgement, independently of ordinary `sync=`. With `walk=on`, background cleanup can remove history entries that no object or active fetch needs. It synchronises prior queued writes before retiring history, and retains the newest generation for startup validation. The retirement itself need not synchronise: losing that removal in a crash restores an unnecessary invalidation, which is safe. See [tag invalidation](disk-tags.md) for the comparisons and publication ordering.
 
-The `default` family holds Vinyl’s bans and `id_mark`, a durable reservation boundary for object IDs. A save reaching that boundary advances it by 1,048,576 IDs in the same batch. On startup, the allocator advances beyond that mark, saved object IDs, the purge high-water mark and the floor. An ID that reached disk is never reused, even after deleting the newest objects or clearing an incompatible object format. Stores from builds without the mark acquire one at startup.
+The `default` family holds Vinyl’s bans and `id_mark`, a durable reservation boundary for object IDs. A save reaching that boundary advances it by 1,048,576 IDs in the same batch. On startup, the allocator advances beyond that mark, saved object IDs, the purge high-water mark and the floor. An ID that reached disk is never reused, even after deleting the newest objects or clearing an incompatible object format. When the store is emptied after a stop that was not clean, IDs carry on above a bound the marker file records, which the running child keeps at least one ID ahead of every ID it issues. Stores from builds without the mark acquire one at startup.
 
 ## Restoration
+
+Restoration happens only after a clean stop. A start that finds the file `hogan.open` in the directory empties the store instead: see [the marker](persistence.md#the-marker). The rest of this section describes a start after a clean stop.
 
 The loader reads `meta` and `fixed` side by side and restores each usable object as a stub. It does not read bodies. With `objects=` or `disk=`, a preliminary newest-first scan selects records that fit before ordinary restoration begins.
 
@@ -38,7 +40,7 @@ This costs one metadata write for each moved object, but avoids taking Vinyl’s
 
 Hogan snapshots the newest ban and newest unfinished-ban time during storage open on the CLI thread. It does not change Vinyl’s ban list. Before queueing object updates, the loader waits for the placeholder ban’s own write or a covering ban-list export to commit. A write outage can therefore pause restoration, as can its [metadata-queue limit](persistence.md#queued-writes).
 
-If no export could even be queued, for example because of allocation failure or an unknown newest ban, the loader can proceed without that durable reference. A crash can then leave objects naming an absent ban; the next start drops them.
+If no export could even be queued, for example because of allocation failure or an unknown newest ban, the loader can proceed without that durable reference.
 
 Orderly shutdown interrupts loader waits, waits for it to release its ban-list hold, then stops the ban lurker and remaining workers. Unvisited records can still name a completed ban that retires at shutdown, so an interrupted restore can lose cache contents at the next start. Those objects refetch from the origin; acknowledged tag invalidations remain protected.
 

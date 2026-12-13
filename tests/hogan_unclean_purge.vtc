@@ -1,0 +1,84 @@
+vtest "hogan: a purged object whose delete was still queued at kill -9 is not served after the restart"
+
+# linger=1000000 lets the writer hold a short batch for up to a second, so
+# the purge's metadata update and delete sit in the queue when the child is
+# killed. A restart that restored the store would serve the purged object
+# (checked by hand with the debug option that restores after a crash).
+
+server s1 {
+	rxreq
+	expect req.url == "/p"
+	txresp -hdr "X-Gen: 1" -body "p-1"
+	rxreq
+	expect req.url == "/q"
+	txresp -hdr "X-Gen: 1" -body "q-1"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,linger=1000000" \
+	-vcl+backend {
+	sub vcl_recv {
+		if (req.method == "PURGE") {
+			return (purge);
+		}
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+} -start
+
+client c1 {
+	txreq -url "/p"
+	rxresp
+	expect resp.body == "p-1"
+	txreq -url "/q"
+	rxresp
+	expect resp.body == "q-1"
+} -run
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_persist == 2
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+client c1 {
+	txreq -req PURGE -url "/p"
+	rxresp
+	expect resp.status == 200
+} -run
+
+# The object is freed, and its delete is queued, not written.
+vinyl v1 -expect MAIN.n_object == 1
+vinyl v1 -expect HOGAN.hogan.g_queue_items > 0
+vinyl v1 -expect HOGAN.hogan.c_delete == 0
+shell {kill -9 $(pgrep -P ${v1_pid})}
+vinyl v1 -wait-stopped
+
+server s1 {
+	rxreq
+	expect req.url == "/p"
+	txresp -hdr "X-Gen: 2" -body "p-2"
+	rxreq
+	expect req.url == "/q"
+	txresp -hdr "X-Gen: 2" -body "q-2"
+} -start
+
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.g_loaded == 1
+vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 1
+vinyl v1 -expect HOGAN.hogan.c_restored == 0
+
+client c1 {
+	txreq -url "/p"
+	rxresp
+	expect resp.http.X-Gen == "2"
+	expect resp.body == "p-2"
+	txreq -url "/q"
+	rxresp
+	expect resp.http.X-Gen == "2"
+	expect resp.body == "q-2"
+} -run
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 2
+
+vinyl v1 -vsc HOGAN.*
+vinyl v1 -expectexit 0x40

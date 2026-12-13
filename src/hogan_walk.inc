@@ -792,6 +792,9 @@ hogan_walk_synced(struct hogan_walk *w)
 		hogan_log(w->wrk, "hogan walk: sync of the write-ahead log "
 		    "failed: %s", sync_err);
 		rocksdb_free(sync_err);
+		/* After a failed fsync the kernel may have dropped writes a
+		 * later sync would report as synced. */
+		hogan_unclean(w->sc, "a sync of the write-ahead log failed");
 		hogan_walk_stop(w, "the WAL could not be synced", 1);
 		return (0);
 	}
