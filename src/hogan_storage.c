@@ -51,7 +51,14 @@
  *   min_blob=<bytes>	smallest body column family value stored as a
  *			blob; the value is the attribute block and the
  *			body (default 0). Refused above 0 with disk=
- *   sync=0|1		fsync the WAL on every batch (default 0)
+ *   sync=0|1		fsync the WAL on every batch (default 0); needs
+ *			wal=1
+ *   wal=0|1		write the write-ahead log (default 1). With 0, no
+ *			write of the run goes to the log: everything waits
+ *			in the memtables for a flush, and a clean stop
+ *			flushes every column family before the marker goes
+ *			(hogan_stop_flush()). Bodies then reach disk once,
+ *			in the blob files, instead of twice
  *   direct_reads=0|1	open SST and blob files for reading with O_DIRECT,
  *			bypassing the page cache (default 1). Buffered, the
  *			page cache becomes a second cache outside the RAM
@@ -99,6 +106,16 @@
  *			HOGAN_DEBUG builds only: while the file exists, the
  *			loader waits before each saved object after the first;
  *			<path>.held is created when it starts waiting
+ *   test_flush_fail=<path>
+ *			HOGAN_DEBUG builds only: while the file exists, the
+ *			flushes of a clean stop with wal=0 fail as if RocksDB
+ *			had returned an error, without flushing
+ *   test_late_free=<path>
+ *			HOGAN_DEBUG builds only: while the file exists, up to
+ *			16 frees of saved objects hold their deletes back
+ *			until the end of the final close, after the marker
+ *			has gone, and write them there as a free after the
+ *			writer has stopped would
  *   test_restore_unclean=1
  *			HOGAN_DEBUG builds only: a start after a stop that
  *			was not clean restores the store instead of emptying
@@ -178,7 +195,8 @@
  *
  * The RAM size covers bodies and object headers only. RocksDB's memtables
  * and block cache come on top: up to 3.5 x memtable + blockcache (912M at
- * 2G with the defaults, 128M at 256M), plus the batch being written (up to
+ * 2G with the defaults, 128M at 256M; a quarter memtable more with wal=0,
+ * for the default family's buffers), plus the batch being written (up to
  * the queue size in body copies) and Vinyl's own memory. A body reload that
  * cannot get room by dropping objects goes over the RAM size (c_overcommit)
  * by about the bodies being delivered; later allocations drop objects to
@@ -303,6 +321,14 @@
 #define HOGAN_WALK_DEFAULT	HOGAN_WALK_ON
 #define HOGAN_WALK_BASE		60.0
 #define HOGAN_HISTORY_MIN	0
+#endif
+/* wal= for a store that does not set it. The build for running the test
+ * suite without the write-ahead log (scripts/docker-test.sh,
+ * HOGAN_WAL_SUITE=0) defaults to wal=0. */
+#ifdef HOGAN_WAL_SUITE
+#define HOGAN_WAL_DEFAULT	HOGAN_WAL_SUITE
+#else
+#define HOGAN_WAL_DEFAULT	1
 #endif
 /* The most tags a pass can find still carried: its table of them then
  * takes 2.2M. A pass that finds more clears nothing. */
@@ -518,7 +544,7 @@ struct hogan_res {
 	VTAILQ_ENTRY(hogan_res)	list;		/* res_list, under res_mtx */
 	vtim_real		touched;
 	/* The batch this object was saved in. Its body may only be dropped
-	 * once that batch is on disk (written_seq). */
+	 * once RocksDB has that batch (written_seq). */
 	uint64_t		save_seq;
 	/* The queued save, under q_mtx. Set only while qstate is HQ_QUEUED,
 	 * so that hogan_q_detach() can take it out of the queue. */
@@ -563,6 +589,7 @@ struct hogan_sc {
 	size_t			blockcache;
 	uint64_t		min_blob;
 	int			sync;
+	int			wal;
 	int			direct_reads;
 	int			direct_writes;
 	int			blob_gc;
@@ -611,6 +638,10 @@ struct hogan_sc {
 	char			*test_write_fail;
 	unsigned		test_nofile;
 	char			*test_write_gate;
+	char			*test_flush_fail;
+	char			*test_late_free;
+	uint64_t		test_late_ids[16];
+	unsigned		test_late_n;	/* atomic */
 	unsigned		test_free_delay;	/* µs */
 	unsigned		test_esi_nuke;
 	char			*test_ban_fail;
@@ -860,11 +891,13 @@ struct hogan_sc {
 	 * directory, and when the last scan began. */
 	int			scan_failed;
 	vtim_mono		scan_t;
-	/* Every batch up to this one is on disk. Atomic. */
+	/* Every batch up to this one is written: in the WAL, or with wal=0 in
+	 * the memtables, which reads see as well. Atomic. */
 	uint64_t		written_seq;
 
 	rocksdb_t		*db;
 	rocksdb_options_t	*dbopt;
+	rocksdb_options_t	*defaultopt;
 	rocksdb_options_t	*metaopt;
 	rocksdb_options_t	*fixedopt;
 	rocksdb_options_t	*fixedcfopt;
@@ -2150,9 +2183,10 @@ hogan_free_space(const struct stevedore *stv)
  *
  * Only objects in res_list are candidates, and only the writer (once a
  * save is copied into a batch) and a reload put them there; queued and
- * in-flight saves are not. An object is dropped only once its batch is on
- * disk: the writer lists an object before its rocksdb_write() returns, and
- * written_seq never passes a batch that is not on disk, because the writer
+ * in-flight saves are not. An object is dropped only once RocksDB has its
+ * batch, so that a reload can read it back (from the memtables too): the
+ * writer lists an object before its rocksdb_write() returns, and
+ * written_seq never passes a batch not yet written, because the writer
  * writes a failed batch again before it takes the next.
  * Dropping also frees the object's hogan_res. Nothing else can be using
  * it: the reader that would (a delivery, a touch) holds a reference, and
@@ -3466,7 +3500,8 @@ hogan_writer(void *priv)
 
 		err = hogan_batch_write(sc, wb);
 		/* The WAL grows by about this much at once, and the flush
-		 * writes it again later; the reserve covers the flush. */
+		 * writes it again later; the reserve covers the flush. With
+		 * wal=0 only the flush writes it, so this counts it early. */
 		(void)rocksdb_writebatch_data(wb, &wbsize);
 		__atomic_add_fetch(&sc->disk_written, (uint64_t)wbsize,
 		    __ATOMIC_RELEASE);
@@ -4933,6 +4968,18 @@ hogan_free_delete(struct hogan_sc *sc, const struct hogan_obj *ho, int saved)
 
 	if (!saved)
 		return;
+#ifdef HOGAN_DEBUG
+	if (sc->test_late_free != NULL &&
+	    access(sc->test_late_free, F_OK) == 0) {
+		unsigned n;
+
+		n = __atomic_fetch_add(&sc->test_late_n, 1, __ATOMIC_ACQ_REL);
+		if (n < 16) {
+			sc->test_late_ids[n] = ho->id;
+			return;
+		}
+	}
+#endif
 	ALLOC_OBJ(r, HOGAN_REC_MAGIC);
 	AN(r);
 	r->kind = HR_DELETE;
@@ -6900,6 +6947,17 @@ hogan_db_open(struct hogan_sc *sc)
 
 	/* Metadata gets separate buffers so fixed-record reads and TTL rewrites
 	 * do not need to traverse the body's BlobDB records. */
+	/* RocksDB's own 64M write buffer for the default family, which holds
+	 * a few small keys: with wal=1 "WAL Full" flushes keep it small. With
+	 * wal=0 nothing does, and a purge's floor and high-water keys, written
+	 * each time, would fill it to 64M over hours. */
+	if (!sc->wal) {
+		sc->defaultopt = rocksdb_options_create_copy(sc->dbopt);
+		rocksdb_options_set_write_buffer_size(sc->defaultopt,
+		    sc->memtable / 8);
+		rocksdb_options_set_max_write_buffer_number(sc->defaultopt, 2);
+	}
+
 	sc->metaopt = rocksdb_options_create_copy(sc->dbopt);
 	rocksdb_options_set_write_buffer_size(sc->metaopt, sc->memtable / 8);
 	rocksdb_options_set_max_write_buffer_number(sc->metaopt, 2);
@@ -6935,7 +6993,7 @@ hogan_db_open(struct hogan_sc *sc)
 	rocksdb_options_set_blob_gc_age_cutoff(sc->bodyopt, sc->gc_cutoff);
 	rocksdb_options_set_blob_gc_force_threshold(sc->bodyopt, 0.5);
 
-	cf_opts[0] = sc->dbopt;
+	cf_opts[0] = sc->defaultopt != NULL ? sc->defaultopt : sc->dbopt;
 	cf_opts[1] = sc->metaopt;
 	cf_opts[2] = sc->fixedcfopt != NULL ? sc->fixedcfopt : sc->fixedopt;
 	cf_opts[3] = sc->bodyopt;
@@ -6961,6 +7019,8 @@ hogan_db_open(struct hogan_sc *sc)
 
 	sc->wopt = rocksdb_writeoptions_create();
 	rocksdb_writeoptions_set_sync(sc->wopt, sc->sync);
+	if (!sc->wal)
+		rocksdb_writeoptions_disable_WAL(sc->wopt, 1);
 	sc->wopt_sync = rocksdb_writeoptions_create();
 	rocksdb_writeoptions_set_sync(sc->wopt_sync, 1);
 	sc->ropt = rocksdb_readoptions_create();
@@ -7800,6 +7860,7 @@ hogan_init(struct stevedore *parent, int ac, char * const *av)
 	sc->blob_gc = 1;
 	sc->direct_reads = 1;
 	sc->direct_writes = 1;
+	sc->wal = HOGAN_WAL_DEFAULT;
 	sc->compact_idle = HOGAN_COMPACT_IDLE;
 	sc->c_gap = HOGAN_COMPACT_GAP;
 	sc->tag_max_count = 512;
@@ -7849,6 +7910,12 @@ hogan_init(struct stevedore *parent, int ac, char * const *av)
 			e = NULL;
 		} else if (!strcmp(arg, "sync=0")) {
 			sc->sync = 0;
+			e = NULL;
+		} else if (!strcmp(arg, "wal=1")) {
+			sc->wal = 1;
+			e = NULL;
+		} else if (!strcmp(arg, "wal=0")) {
+			sc->wal = 0;
 			e = NULL;
 		} else if (!strncmp(arg, "tags=", 5)) {
 			if (arg[5] == '\0' || strlen(arg + 5) > 128 ||
@@ -7956,6 +8023,22 @@ hogan_init(struct stevedore *parent, int ac, char * const *av)
 			else {
 				sc->test_write_gate = strdup(arg + 16);
 				AN(sc->test_write_gate);
+				e = NULL;
+			}
+		} else if (!strncmp(arg, "test_flush_fail=", 16)) {
+			if (arg[16] != '/')
+				e = "test_flush_fail must be an absolute path";
+			else {
+				sc->test_flush_fail = strdup(arg + 16);
+				AN(sc->test_flush_fail);
+				e = NULL;
+			}
+		} else if (!strncmp(arg, "test_late_free=", 15)) {
+			if (arg[15] != '/')
+				e = "test_late_free must be an absolute path";
+			else {
+				sc->test_late_free = strdup(arg + 15);
+				AN(sc->test_late_free);
 				e = NULL;
 			}
 		} else if (!strncmp(arg, "test_restore_unclean=", 21)) {
@@ -8322,6 +8405,11 @@ hogan_init(struct stevedore *parent, int ac, char * const *av)
 	}
 	if (gc_cutoff_set && !sc->blob_gc)
 		ARGV_ERR("(-s%s) gc_cutoff= needs blob_gc=1\n", parent->name);
+	/* RocksDB refuses a synced write without the log, so every batch
+	 * would fail and be tried again for ever. */
+	if (sc->sync && !sc->wal)
+		ARGV_ERR("(-s%s) sync=1 needs wal=1: with wal=0 there is no "
+		    "write-ahead log to synchronise\n", parent->name);
 	if (sc->tag_readiness_required && sc->tags_header == NULL)
 		ARGV_ERR("(-s%s) readiness=required needs tags=\n", parent->name);
 	if (sc->walk_set && sc->walk != HOGAN_WALK_OFF && sc->tags_header == NULL)
@@ -8558,6 +8646,61 @@ hogan_set_closing(struct hogan_sc *sc)
 	PTOK(pthread_mutex_unlock(&sc->walk_mtx));
 }
 
+/* wal=0: what was written without the log is only in the memtables, so a
+ * clean stop flushes every column family to table and blob files, which
+ * RocksDB syncs with their directory and the MANIFEST before a flush
+ * returns. Called once every hogan thread that writes without the log has
+ * stopped. Writes that come later use wopt_sync and so the log; nothing
+ * else of the run is in it, so the next start replays only those, on top
+ * of the flushed files. RocksDB would flush like
+ * this in rocksdb_close(), which hogan does not call.
+ *
+ * allow_write_stall: by default a flush first waits until it would not
+ * stall writes, which can mean waiting for compactions; no writes follow
+ * that it could stall. */
+static void
+hogan_stop_flush(struct hogan_sc *sc)
+{
+	rocksdb_column_family_handle_t *cfs[5];
+	rocksdb_flushoptions_t *fo;
+	vtim_mono t0;
+	char *err;
+	unsigned i, failed = 0;
+
+	cfs[0] = sc->cf_body;
+	cfs[1] = sc->cf_meta;
+	cfs[2] = sc->cf_fixed;
+	cfs[3] = sc->cf_tag_gen;
+	cfs[4] = sc->cf_default;
+	fo = rocksdb_flushoptions_create();
+	rocksdb_flushoptions_set_wait(fo, 1);
+	rocksdb_flushoptions_set_allow_write_stall(fo, 1);
+	t0 = VTIM_mono();
+	/* Every family even after a failure: a test that restores the store
+	 * anyway (test_restore_unclean) then sees all that could be saved. */
+	for (i = 0; i < 5; i++) {
+		err = NULL;
+#ifdef HOGAN_DEBUG
+		if (sc->test_flush_fail != NULL &&
+		    access(sc->test_flush_fail, F_OK) == 0) {
+			err = strdup("test_flush_fail");
+			AN(err);
+		} else
+#endif
+			rocksdb_flush_cf(sc->db, fo, cfs[i], &err);
+		if (err != NULL) {
+			fprintf(stderr, "hogan: flushing at the stop: %s\n", err);
+			rocksdb_free(err);
+			failed++;
+		}
+	}
+	rocksdb_flushoptions_destroy(fo);
+	if (failed > 0)
+		hogan_unclean(sc, "a flush at the stop failed");
+	fprintf(stderr, "hogan: flushed the memtables in %.3f s\n",
+	    VTIM_mono() - t0);
+}
+
 static void v_matchproto_(storage_close_f)
 hogan_close(const struct stevedore *st, int warn)
 {
@@ -8623,14 +8766,18 @@ hogan_close(const struct stevedore *st, int warn)
 	PTOK(pthread_cond_broadcast(&sc->q_done));
 	PTOK(pthread_mutex_unlock(&sc->q_mtx));
 	PTOK(pthread_join(sc->writer, NULL));
-	/* With sync=0 the writer's batches are in the kernel, not yet on
-	 * stable storage. */
-	rocksdb_flush_wal(sc->db, 1, &err);
-	if (err != NULL) {
-		fprintf(stderr, "hogan: flush_wal: %s\n", err);
-		rocksdb_free(err);
-		hogan_unclean(sc, "the final sync of the write-ahead log failed");
-	}
+	if (sc->wal) {
+		/* With sync=0 the writer's batches are in the kernel, not yet
+		 * on stable storage. */
+		rocksdb_flush_wal(sc->db, 1, &err);
+		if (err != NULL) {
+			fprintf(stderr, "hogan: flush_wal: %s\n", err);
+			rocksdb_free(err);
+			hogan_unclean(sc, "the final sync of the write-ahead log "
+			    "failed");
+		}
+	} else
+		hogan_stop_flush(sc);
 	/* BAN_Shutdown()'s export has been written by now, if it was going
 	 * to be. */
 	PTOK(pthread_mutex_lock(&sc->q_mtx));
@@ -8643,6 +8790,11 @@ hogan_close(const struct stevedore *st, int warn)
 	 * process exits next. Those frees write synchronously, so the
 	 * marker can go now. */
 	hogan_marker_remove(sc);
+#ifdef HOGAN_DEBUG
+	i = __atomic_load_n(&sc->test_late_n, __ATOMIC_ACQUIRE);
+	for (unsigned u = 0; u < 16 && u < (unsigned)i; u++)
+		hogan_db_delete(sc, sc->test_late_ids[u]);
+#endif
 }
 
 const struct stevedore hogan_stevedore = {

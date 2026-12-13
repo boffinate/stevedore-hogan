@@ -11,6 +11,8 @@ RocksDB can use up to three body write buffers of `memtable=` bytes, plus two bu
 = 3.5 × memtable + blockcache
 ```
 
+With `wal=0` the default column family, which holds ban keys and the purge history's floor, adds two more buffers of one eighth of `memtable=`, a quarter of `memtable=` in all; without the log's size limit forcing flushes, the small families also tend to fill their buffers before they flush. With `wal=1` that family keeps RocksDB's 64 MiB buffer size, but flushes forced by the log's size keep it small in practice.
+
 With default settings and tags disabled, those budgets add up to 912 MiB beside a `2G` RAM size, 128 MiB beside `256M`, and 72 MiB beside `128M` or less. They exclude the writer’s current batch, Vinyl’s memory and allocator overhead.
 
 The default memtable is one eighth of the RAM size, with a minimum of `16M` and maximum of `256M`. For example, a `256M` RAM size gets `memtable=32M`. An explicit setting overrides that calculation. Smaller buffers reduce memory but cause more flushes and can increase compaction work.

@@ -1,0 +1,107 @@
+vtest "hogan: with wal=0, a tag purge and a PURGE just before a clean stop hold after the restart"
+
+# Neither the purge's history nor the PURGE's delete goes to the
+# write-ahead log with wal=0. linger=1000000 keeps the delete in the
+# writer's queue when the stop begins; the stop drains the queue and
+# flushes. After the restart /t is stale by the purge's history, /p is not
+# restored at all, and /k, untouched, is a hit.
+
+server s1 {
+	rxreq
+	expect req.url == "/t"
+	txresp -hdr "X-Cache-Tags: foo" -hdr "X-Gen: 1" -body "t-1"
+	rxreq
+	expect req.url == "/p"
+	txresp -hdr "X-Gen: 1" -body "p-1"
+	rxreq
+	expect req.url == "/k"
+	txresp -hdr "X-Cache-Tags: bar" -hdr "X-Gen: 1" -body "k-1"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,wal=0,linger=1000000" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.method == "PURGE") {
+				return (purge);
+			}
+			if (req.url == "/invalidate") {
+				if (hogan.invalidate("hogan", "foo")) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+	} -start
+
+client c1 {
+	txreq -url "/t"
+	rxresp
+	expect resp.body == "t-1"
+	txreq -url "/p"
+	rxresp
+	expect resp.body == "p-1"
+	txreq -url "/k"
+	rxresp
+	expect resp.body == "k-1"
+} -run
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_persist == 3
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+client c1 {
+	txreq -url "/invalidate"
+	rxresp
+	expect resp.status == 200
+	txreq -req PURGE -url "/p"
+	rxresp
+	expect resp.status == 200
+} -run
+vinyl v1 -expect HOGAN.hogan.c_tag_purge_complete == 1
+# The PURGE's delete is queued, not written.
+vinyl v1 -expect MAIN.n_object == 2
+vinyl v1 -expect HOGAN.hogan.c_delete == 0
+
+vinyl v1 -stop
+shell {test ! -e ${tmpdir}/hogan.db/hogan.open}
+
+server s1 {
+	rxreq
+	expect req.url == "/t"
+	txresp -hdr "X-Cache-Tags: foo" -hdr "X-Gen: 2" -body "t-2"
+	rxreq
+	expect req.url == "/p"
+	txresp -hdr "X-Gen: 2" -body "p-2"
+} -start
+
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.g_loaded == 1
+vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_history_entries == 1
+
+client c1 {
+	txreq -url "/t"
+	rxresp
+	expect resp.http.X-Gen == "2"
+	expect resp.body == "t-2"
+	txreq -url "/p"
+	rxresp
+	expect resp.http.X-Gen == "2"
+	expect resp.body == "p-2"
+	txreq -url "/k"
+	rxresp
+	expect resp.http.X-Gen == "1"
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.body == "k-1"
+} -run
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 2
+
+vinyl v1 -vsc HOGAN.*

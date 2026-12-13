@@ -1,0 +1,63 @@
+vtest "hogan: with wal=0, a flush that fails at the stop leaves the marker"
+
+# test_flush_fail makes every flush of the stop report an error without
+# flushing. The stop is then not clean: the marker stays, and the next
+# start empties the store.
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Gen: 1" -body "a-1"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,wal=0,test_flush_fail=${tmpdir}/ffail" \
+	-vcl+backend {
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+} -start
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "a-1"
+} -run
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.g_unclean == 0
+
+shell {touch ${tmpdir}/ffail}
+vinyl v1 -stop
+shell {test -f ${tmpdir}/hogan.db/hogan.open}
+shell {rm ${tmpdir}/ffail}
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Gen: 2" -body "a-2"
+} -start
+
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.g_loaded == 1
+vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 1
+vinyl v1 -expect HOGAN.hogan.c_restored == 0
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.http.X-Gen == "2"
+	expect resp.body == "a-2"
+} -run
+server s1 -wait
+
+# A stop whose flush works is clean again.
+vinyl v1 -stop
+shell {test ! -e ${tmpdir}/hogan.db/hogan.open}
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 0
+vinyl v1 -expect HOGAN.hogan.c_restored == 1
+
+vinyl v1 -vsc HOGAN.*

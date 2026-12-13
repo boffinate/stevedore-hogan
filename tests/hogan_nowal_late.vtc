@@ -1,0 +1,105 @@
+vtest "hogan: with wal=0, a delete made after the stop has begun survives the clean restart"
+
+# A request for /big sleeps in vcl_deliver holding the object while /big is
+# purged, and the stop begins. The child's stop calls hogan's first close
+# (STV_warn()), then waits in VCL_Shutdown() for the request to finish; the
+# request drops the last reference, and hogan queues the delete then. The
+# second close drains the queue and flushes, so the next start does not
+# restore /big. Every write of the run went without the write-ahead log,
+# so the log files are empty after the stop.
+
+server s1 {
+	rxreq
+	expect req.url == "/big"
+	txresp -hdr "X-Gen: 1" -bodylen 100000
+	rxreq
+	expect req.url == "/keep"
+	txresp -hdr "X-Gen: 1" -body "keep-1"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,wal=0" \
+	-vcl+backend {
+	import vtc;
+
+	sub vcl_recv {
+		if (req.method == "PURGE") {
+			return (purge);
+		}
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+	sub vcl_deliver {
+		if (req.http.X-Hold) {
+			vtc.sleep(3s);
+		}
+	}
+} -start
+
+client c1 {
+	txreq -url "/big"
+	rxresp
+	expect resp.bodylen == 100000
+	txreq -url "/keep"
+	rxresp
+	expect resp.body == "keep-1"
+} -run
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_persist == 2
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+client c2 {
+	txreq -url "/big" -hdr "X-Hold: 1"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Gen == "1"
+	expect resp.bodylen == 100000
+} -start
+delay 0.5
+
+client c3 {
+	txreq -req PURGE -url "/big"
+	rxresp
+	expect resp.status == 200
+} -run
+# Held by c2's request: not freed, so no delete yet.
+vinyl v1 -expect MAIN.n_object == 2
+vinyl v1 -expect HOGAN.hogan.c_delete == 0
+
+vinyl v1 -stop
+client c2 -wait
+shell {test ! -e ${tmpdir}/hogan.db/hogan.open}
+shell {
+	cd ${tmpdir}/hogan.db
+	for f in *.log; do
+		test ! -s "$f" || { ls -l *.log; exit 1; }
+	done
+}
+
+server s1 {
+	rxreq
+	expect req.url == "/big"
+	txresp -hdr "X-Gen: 2" -bodylen 100001
+} -start
+
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.g_loaded == 1
+vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 0
+vinyl v1 -expect HOGAN.hogan.c_restored == 1
+
+client c1 {
+	txreq -url "/keep"
+	rxresp
+	expect resp.http.X-Gen == "1"
+	expect resp.http.X-Vinyl ~ " "
+	txreq -url "/big"
+	rxresp
+	expect resp.http.X-Gen == "2"
+	expect resp.bodylen == 100001
+} -run
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 1
+
+vinyl v1 -vsc HOGAN.*

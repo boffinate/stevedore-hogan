@@ -1,0 +1,24 @@
+vtest "hogan: wal= accepts 0 and 1, and sync=1 needs wal=1"
+
+# RocksDB refuses a synced write that skips the write-ahead log, so
+# sync=1 with wal=0 would fail every batch: it is refused at start.
+
+vinyl v1 -jail "-jnone" -arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/h1,16M,wal=0,sync=0" -vcl { backend none none; } -start
+vinyl v2 -jail "-jnone" -arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/h2,16M,wal=1,sync=1" -vcl { backend none none; } -start
+
+shell -err -expect "sync=1 needs wal=1" {
+	exec timeout 20 vinyld -F -n ${tmpdir}/v3 -a 127.0.0.1:0 -b none \
+	    -E ${libhogan} -s hogan=hogan,${tmpdir}/h3,16M,wal=0,sync=1
+}
+
+shell -err -expect "sync=1 needs wal=1" {
+	exec timeout 20 vinyld -F -n ${tmpdir}/v4 -a 127.0.0.1:0 -b none \
+	    -E ${libhogan} -s hogan=hogan,${tmpdir}/h4,16M,sync=1,wal=0
+}
+
+shell -err -expect "unknown option \"wal=2\"" {
+	exec timeout 20 vinyld -F -n ${tmpdir}/v5 -a 127.0.0.1:0 -b none \
+	    -E ${libhogan} -s hogan=hogan,${tmpdir}/h5,16M,wal=2
+}

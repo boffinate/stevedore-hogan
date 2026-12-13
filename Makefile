@@ -96,6 +96,13 @@ ifeq ($(HOGAN_WALK_SUITE),on)
 DEBUG_DEFS	+= -DHOGAN_WALK_SUITE=HOGAN_WALK_ON
 endif
 
+# HOGAN_WAL_SUITE=0 builds hogan for running the test suite with wal=0 as
+# the default in every store that does not set wal=. For testing only; see
+# scripts/docker-test.sh.
+ifeq ($(HOGAN_WAL_SUITE),0)
+DEBUG_DEFS	+= -DHOGAN_WAL_SUITE=0
+endif
+
 # NOT_IN_A_VMOD: hogan links into vinyld like a built-in stevedore and
 # needs the same view of the private headers (VSC_main.h for worker stats).
 ALL_CFLAGS	:= $(CFLAGS) $(DEBUG_DEFS) -std=gnu11 -fPIC -pthread \

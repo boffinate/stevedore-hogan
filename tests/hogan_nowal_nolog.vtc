@@ -1,0 +1,48 @@
+vtest "hogan: with wal=0, nothing the writer saved reaches disk before a flush"
+
+# test_restore_unclean=1 restores the store after kill -9 instead of
+# emptying it, to show what reached disk. With wal=1 the write-ahead log
+# brings back the saved objects (hogan_tags_kill9.vtc and others rely on
+# that). With wal=0 the start finds none of them: they were only in the
+# memtables. The marker is what keeps such a store from being used.
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -body "a"
+	rxreq
+	expect req.url == "/b"
+	txresp -bodylen 300000
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,wal=0,test_restore_unclean=1" \
+	-vcl+backend {
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+} -start
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	txreq -url "/b"
+	rxresp
+} -run
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_persist == 2
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+shell {kill -9 $(pgrep -P ${v1_pid})}
+vinyl v1 -wait-stopped
+shell {test -f ${tmpdir}/hogan.db/hogan.open}
+
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.g_loaded == 1
+vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 0
+vinyl v1 -expect HOGAN.hogan.c_restored == 0
+vinyl v1 -expect HOGAN.hogan.c_restore_skip == 0
+
+vinyl v1 -vsc HOGAN.*
+vinyl v1 -expectexit 0x40

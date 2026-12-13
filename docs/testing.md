@@ -25,10 +25,23 @@ Use these only in disposable test stores. Paths must be absolute paths inside th
 | `test_nofile=<n>` | off | set the open file limit to *n* (at least 64) instead of raising it. |
 | `test_write_gate=<path>` | off | while the file exists, every batch write waits before it is made, so the queue fills. `<path>.held` is created when a write starts waiting. |
 | `test_free_delay=<µs>` | off | sleep this long in every free of an object. Frees mostly run on Vinyl's expiry thread, so this holds it back. |
+| `test_flush_fail=<path>` | off | while the file exists, every flush of a clean stop with `wal=0` fails as if RocksDB had returned an error, without flushing. |
+| `test_late_free=<path>` | off | while the file exists, up to 16 frees of saved objects hold their deletes back until the end of the final close, after the marker has gone, and write them there as a free after the writer has stopped would. |
 | `test_restore_unclean=1` | off | a start after a stop that was not clean restores the store instead of emptying it. Tests use it to check what reached disk before a crash or a failed stop. |
 | `test_compact_idle=<s>` | 30 | how long no object must have been saved before deletes alone ask for a flush and compaction (see [space reclamation](storage-limits.md#freeing-space-after-deletes)). |
 
 The parser in `src/hogan_storage.c` also exposes focused regression hooks: `test_tag_pending_buckets=1` forces hash collisions, `test_tag_pending_probe=/absolute/path` enables pending-lookup probe counters while that file exists, `test_esi_nuke=1` exercises ESI allocation fallback, and `test_unsaved=1M` overrides the unsaved-object keep budget. Use the corresponding fixtures in `tests/` for their setup.
+
+## Without the write-ahead log
+
+Set `HOGAN_WAL_SUITE=0` to build Hogan with `wal=0` as the default for every store that does not set `wal=`, and run the suite with it:
+
+```sh
+HOGAN_WAL_SUITE=0 scripts/docker-test.sh
+HOGAN_WAL_SUITE=0 HOGAN_DEBUG=0 scripts/docker-test.sh
+```
+
+The build goes to `.work/hogan-nowal`, with `-production` or `-asan` before `-nowal` for those builds. Tests that set `sync=1`, which `wal=0` refuses, are skipped, and so are the tests listed in `WAL_ONLY` in `scripts/docker-test.sh`: those restore a store after `kill -9` with `test_restore_unclean=1` to check what the log brought back, or fail the walker's sync of the log. `hogan_nowal_*.vtc` test `wal=0` itself and run in every suite.
 
 ## Walker tests
 

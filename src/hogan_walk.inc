@@ -26,13 +26,15 @@
  * reservation below the generation, and it is not the newest entry, which
  * hogan_db_open() requires. Those are hogan_walk_verdict(). Before the
  * first entry goes, the writer has written everything queued before the
- * pass began (its fence) and the write-ahead log has been synced: a
- * freed object whose save was in a batch not yet written when the pass
- * began, and whose queued set hogan_objfree() had already dropped, is in
- * neither place the pass looks, but its delete was queued before that
- * drop, so ahead of the fence, and is on stable storage before the entry
- * that covers its object is removed. The removal itself need not be
- * synced: if a crash loses it, the entry is back, which is safe.
+ * pass began (its fence) and, with wal=1, the write-ahead log has been
+ * synced: a freed object whose save was in a batch not yet written when
+ * the pass began, and whose queued set hogan_objfree() had already
+ * dropped, is in neither place the pass looks, but its delete was queued
+ * before that drop, so ahead of the fence, and is written before the
+ * entry that covers its object is removed. The removal itself need not be
+ * synced: if a crash loses it, the entry is back, which is safe. With
+ * wal=0 neither reaches disk before the stop's flush, which writes both,
+ * and a crash empties the store.
  *
  * Locks. The walker holds one of tag_order_mtx, tag_view_mtx, q_mtx and a
  * registry shard's mutex at a time, but for q_mtx and tag_view_mtx inside
@@ -777,6 +779,11 @@ hogan_walk_synced(struct hogan_walk *w)
 {
 	char *sync_err = NULL;
 
+	/* With wal=0 the deletes are only in the memtables until the stop's
+	 * flush, and a stop that is not clean empties the store, so there is
+	 * nothing a sync would make safer. */
+	if (!w->sc->wal)
+		return (1);
 #ifdef HOGAN_DEBUG
 	/* rocksdb_free() is free(), so this copy goes the same way as
 	 * RocksDB's own message. Not calling RocksDB leaves it writable,
@@ -1720,6 +1727,8 @@ hogan_walker(struct worker *wrk, void *priv)
 		w->wopt = rocksdb_writeoptions_create();
 		AN(w->wopt);
 		rocksdb_writeoptions_set_sync(w->wopt, 0);
+		if (!sc->wal)
+			rocksdb_writeoptions_disable_WAL(w->wopt, 1);
 	}
 	w->backoff = 1;
 	w->last_end = VTIM_mono();

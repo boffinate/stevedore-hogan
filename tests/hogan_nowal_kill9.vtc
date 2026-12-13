@@ -1,0 +1,68 @@
+vtest "hogan: with wal=0, kill -9 empties the store at the next start"
+
+# The objects are in RocksDB's memtables only, and the marker makes the
+# next start empty the store and fetch everything again.
+# hogan_nowal_nolog.vtc restores the store after such a kill anyway, to
+# show that nothing of it reached disk.
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Gen: 1" -body "a-1"
+	rxreq
+	expect req.url == "/b"
+	txresp -hdr "X-Gen: 1" -bodylen 300000
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,wal=0" \
+	-vcl+backend {
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+} -start
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	txreq -url "/b"
+	rxresp
+} -run
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_persist == 2
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+shell {kill -9 $(pgrep -P ${v1_pid})}
+vinyl v1 -wait-stopped
+shell {test -f ${tmpdir}/hogan.db/hogan.open}
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Gen: 2" -body "a-2"
+	rxreq
+	expect req.url == "/b"
+	txresp -hdr "X-Gen: 2" -bodylen 300001
+} -start
+
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.g_loaded == 1
+vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 1
+vinyl v1 -expect HOGAN.hogan.c_restored == 0
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.http.X-Gen == "2"
+	expect resp.body == "a-2"
+	txreq -url "/b"
+	rxresp
+	expect resp.http.X-Gen == "2"
+	expect resp.bodylen == 300001
+} -run
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 2
+
+vinyl v1 -vsc HOGAN.*
+vinyl v1 -expectexit 0x40

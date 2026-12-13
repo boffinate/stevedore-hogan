@@ -82,6 +82,8 @@ A tagged response without a successful `begin_fetch()` reservation cannot be reu
 
 `hogan.invalidate()` returns true only after Hogan has synchronised the new purge history to the write-ahead log and made it visible to readers. This always synchronises, regardless of `sync=`. It does not wait for ordinary queued saves or walk every matching object.
 
+With `wal=0` the history goes to the memtable only, like every other write of the run, and `invalidate()` returns once that write has returned. The purge holds for every later freshness check of the run, reaches the disk at the next flush or at the clean stop's flush, and any other end of the run empties the store. See [without the write-ahead log](persistence.md#without-the-write-ahead-log).
+
 Any matching object older than a successful purge is stale at a final `hogan.stale()` decision made after the acknowledgement. A response already being transmitted can finish. The boundary is the final freshness check, not when a client receives the first or last byte.
 
 `invalidate()` returns false for invalid input, a full purge queue, exhausted IDs or a write failure. Do not acknowledge that purge to the caller. A real RocksDB write error may have committed despite returning an error. Hogan then blocks cached service and further purges until the database reopens; the caller must retain the failed invalidation and [reconcile after restart](production-readiness.md#recovering-from-an-uncertain-write). Such a failure also makes the next start empty the store.

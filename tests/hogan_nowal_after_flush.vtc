@@ -1,0 +1,90 @@
+vtest "hogan: with wal=0, a delete written after the stop's flush is replayed from the log at the next start"
+
+# Vinyl's own stop finishes requests and the expiry thread before hogan's
+# final close, so no free reaches hogan after its flush in practice.
+# test_late_free holds back the delete of a purged object until the end of
+# the final close, after the flush and the marker's removal, and writes it
+# there as such a free would: to the write-ahead log, synced. The log is
+# then the only one with anything in it, and the next start replays it
+# over the flushed files: /a is not restored, /b is.
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Gen: 1" -body "a-1"
+	rxreq
+	expect req.url == "/b"
+	txresp -hdr "X-Gen: 1" -body "b-1"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,wal=0,test_late_free=${tmpdir}/late" \
+	-vcl+backend {
+	sub vcl_recv {
+		if (req.method == "PURGE") {
+			return (purge);
+		}
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+} -start
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	txreq -url "/b"
+	rxresp
+} -run
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_persist == 2
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+shell {touch ${tmpdir}/late}
+client c1 {
+	txreq -req PURGE -url "/a"
+	rxresp
+	expect resp.status == 200
+} -run
+vinyl v1 -expect MAIN.n_object == 1
+# Held back, so not written by the writer.
+vinyl v1 -expect HOGAN.hogan.c_delete == 0
+
+vinyl v1 -stop
+shell {test ! -e ${tmpdir}/hogan.db/hogan.open}
+shell {
+	cd ${tmpdir}/hogan.db
+	n=0
+	for f in *.log; do
+		test -s "$f" && n=$((n + 1))
+	done
+	test $n -eq 1 || { ls -l *.log; exit 1; }
+}
+shell {rm ${tmpdir}/late}
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Gen: 2" -body "a-2"
+} -start
+
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.g_loaded == 1
+vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 0
+vinyl v1 -expect HOGAN.hogan.c_restored == 1
+
+client c1 {
+	txreq -url "/b"
+	rxresp
+	expect resp.http.X-Gen == "1"
+	expect resp.http.X-Vinyl ~ " "
+	txreq -url "/a"
+	rxresp
+	expect resp.http.X-Gen == "2"
+	expect resp.body == "a-2"
+} -run
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 1
+
+vinyl v1 -vsc HOGAN.*

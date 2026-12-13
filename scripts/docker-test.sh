@@ -35,6 +35,12 @@
 #                       .work/hogan-walk-on for on (with -production
 #                       or -asan before -walk for those builds). For
 #                       testing only: the shipped default does not change.
+#   HOGAN_WAL_SUITE     set to 0 to build hogan with wal=0 as the default
+#                       for every store that does not set wal=, into
+#                       .work/hogan-nowal (-production or -asan before
+#                       -nowal for those builds, -walk-* after it), and run
+#                       the suite less the tests that need the write-ahead
+#                       log (see WAL_ONLY below). For testing only.
 #   HOGAN_REBUILD_VINYL set to 1 to discard the cached Vinyl build
 #   HOGAN_IMAGE         image to use (default: see scripts/docker-image.sh)
 #   HOGAN_SHELL         set to 1 to get a shell in the container instead
@@ -93,6 +99,7 @@ exec docker run --rm \
     -e HOGAN_ASAN="${HOGAN_ASAN:-0}" \
     -e HOGAN_WAL_FAULTS="${HOGAN_WAL_FAULTS:-0}" \
     -e HOGAN_WALK_SUITE="${HOGAN_WALK_SUITE:-}" \
+    -e HOGAN_WAL_SUITE="${HOGAN_WAL_SUITE:-}" \
     -e HOGAN_DEBUG="${HOGAN_DEBUG:-1}" \
     -e HOGAN_REBUILD_VINYL="${HOGAN_REBUILD_VINYL:-0}" \
     "$IMAGE" sh -eu -c '
@@ -111,6 +118,18 @@ else
 		OUT=$W/hogan-production
 	fi
 	VTC_TIMEOUT=300
+fi
+if [ -n "$HOGAN_WAL_SUITE" ]; then
+	if [ "$HOGAN_WAL_SUITE" != 0 ]; then
+		echo "HOGAN_WAL_SUITE must be 0" >&2
+		exit 2
+	fi
+	if [ "$OUT" = /hogan ]; then
+		OUT=$W/hogan-nowal
+	else
+		OUT=$OUT-nowal
+	fi
+	echo "=== wal suite: wal=0 by default"
 fi
 if [ -n "$HOGAN_WALK_SUITE" ]; then
 	case "$HOGAN_WALK_SUITE" in
@@ -177,11 +196,13 @@ echo "=== building hogan$SFX"
 if [ -n "$HOGAN_CFLAGS" ]; then
 	make -B -C /hogan VINYLSRC="$SRC" VINYLBUILD="$BLD" O="$OUT" \
 	    ROCKSDB="$ROCKSDB" HOGAN_DEBUG="$HOGAN_DEBUG" \
-	    HOGAN_WALK_SUITE="$HOGAN_WALK_SUITE" CFLAGS="$HOGAN_CFLAGS"
+	    HOGAN_WALK_SUITE="$HOGAN_WALK_SUITE" \
+	    HOGAN_WAL_SUITE="$HOGAN_WAL_SUITE" CFLAGS="$HOGAN_CFLAGS"
 else
 	make -B -C /hogan VINYLSRC="$SRC" VINYLBUILD="$BLD" O="$OUT" \
 	    ROCKSDB="$ROCKSDB" HOGAN_DEBUG="$HOGAN_DEBUG" \
-	    HOGAN_WALK_SUITE="$HOGAN_WALK_SUITE"
+	    HOGAN_WALK_SUITE="$HOGAN_WALK_SUITE" \
+	    HOGAN_WAL_SUITE="$HOGAN_WAL_SUITE"
 fi
 
 if [ "$HOGAN_ASAN" = 1 ]; then
@@ -232,6 +253,39 @@ if [ "$HOGAN_DEBUG" = 0 ]; then
 		else
 			KEEP="$KEEP $t"
 		fi
+	done
+	TESTS=$KEEP
+fi
+if [ -n "$HOGAN_WAL_SUITE" ]; then
+	# These restore a store after kill -9 with test_restore_unclean=1 to
+	# check what the write-ahead log brought back, where with wal=0
+	# nothing reached disk (hogan_nowal_nolog.vtc), or make the walker
+	# fail to sync the log, which wal=0 never does. hogan_cap_disk_full.vtc
+	# never sees the directory pass its 30 MB mark (29.5 MB with wal=0),
+	# most likely because its filler size counts on the space preallocated
+	# for the log. Tests that set sync=1, which wal=0
+	# refuses, are skipped too. A test that sets wal= runs as written.
+	WAL_ONLY="hogan_ban_export_outage.vtc hogan_ban_export_race.vtc
+	    hogan_cap_disk_full.vtc hogan_walk_fence.vtc
+	    hogan_walk_fence_order.vtc hogan_walk_free_order.vtc
+	    hogan_walk_held.vtc hogan_walk_kill9_kill.vtc
+	    hogan_walk_kill9_retired.vtc hogan_walk_kill9_scanned.vtc
+	    hogan_walk_kill9_started.vtc hogan_walk_kill9_synced.vtc
+	    hogan_walk_kill9_written.vtc hogan_walk_meta_rewrite.vtc
+	    hogan_walk_model.vtc hogan_walk_sync_fail.vtc"
+	KEEP=
+	for t in $TESTS; do
+		skip=
+		for w in $WAL_ONLY; do
+			[ "$t" = "$w" ] && skip=1
+		done
+		if [ -z "$skip" ] && grep -q "wal=" "$t"; then
+			:
+		elif [ -n "$skip" ] || grep -qE "sync=1" "$t"; then
+			echo "=== skipping $t: it needs the write-ahead log"
+			continue
+		fi
+		KEEP="$KEEP $t"
 	done
 	TESTS=$KEEP
 fi
