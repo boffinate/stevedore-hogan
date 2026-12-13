@@ -1,7 +1,7 @@
-vtest "hogan: experimental options are checked, reach RocksDB, and keep a clean restart"
+vtest "hogan: the RocksDB tuning options have their defaults, are checked, reach RocksDB, and keep a clean restart"
 
 # Values that make no sense are refused at start, as is wal_sync_once=1
-# on a store that keeps the write-ahead log.
+# named on a store that names the write-ahead log too.
 shell {
 	check() {
 		if out=$(timeout 20 vinyld -F -n ${tmpdir}/bad -a 127.0.0.1:0 \
@@ -32,13 +32,53 @@ shell {
 	check wal_sync_once=1,wal=1 "wal_sync_once=1 needs wal=0"
 }
 
+# What a store runs with, as it logs it when it opens: the defaults, which
+# no command line shows, and each of them changed by its option. The sync
+# of the empty log at open is on by default only where there is no log to
+# roll; wal=1 alone turns it off, and wal_sync_once=0 does with wal=0.
+# The suite built with HOGAN_WAL_SUITE=1 has wal=1 as its default, and
+# HOGAN_EXPERIMENT_SUITE changes the others, so the bare store is checked
+# only in a build with neither.
+shell {
+	n=0
+	running() {
+		n=$((n + 1))
+		timeout 30 vinyld -F -n ${tmpdir}/run$n -a 127.0.0.1:0 \
+		    -b none -E ${libhogan} \
+		    -s "hogan=hogan,${tmpdir}/run$n.db,16M$1" \
+		    > ${tmpdir}/run$n.out 2>&1 &
+		pid=$!
+		for i in $(seq 1 200); do
+			grep -q "hogan: running with" ${tmpdir}/run$n.out && break
+			sleep 0.05
+		done
+		kill $pid
+		wait $pid || true
+		if ! grep -qF "hogan: running with $2" ${tmpdir}/run$n.out; then
+			echo "\"$1\": expected \"$2\", got: $(grep 'hogan: running' ${tmpdir}/run$n.out)" >&2
+			exit 1
+		fi
+	}
+	if [ -z "$HOGAN_WAL_SUITE$HOGAN_EXPERIMENT_SUITE" ]; then
+		running "" "wal=0 wal_sync_once=1 flush_threads=2 small_memtable_div=4 body_memtables=3 read_filter=10 read_pin_l0=0"
+	fi
+	if [ -z "$HOGAN_EXPERIMENT_SUITE" ]; then
+		running ",wal=0" "wal=0 wal_sync_once=1 flush_threads=2 small_memtable_div=4 body_memtables=3 read_filter=10 read_pin_l0=0"
+		running ",wal=1" "wal=1 wal_sync_once=0 flush_threads=2 small_memtable_div=4 body_memtables=3 read_filter=10 read_pin_l0=0"
+	fi
+	running ",wal=0,wal_sync_once=0,flush_threads=1,small_memtable_div=8,read_filter=0" \
+	    "wal=0 wal_sync_once=0 flush_threads=1 small_memtable_div=8 "
+	running ",wal=1,wal_sync_once=0" "wal=1 wal_sync_once=0 "
+}
+
 server s1 {
 	rxreq
 	txresp -body "kept"
 } -start
 
-# Values other than the ones the experiment suite build starts from, so
-# that this also shows a store's own options winning over those.
+# Values other than the defaults and other than the ones an experiment
+# suite build is likely to start from, so that this also shows a store's
+# own options winning over both.
 vinyl v1 -jail "-jnone" -arg "-E${libhogan}" \
     -arg "-shogan=hogan,${tmpdir}/h1,16M,memtable=16M,sst_index=fixed,wal=0,sync=0,wal_sync_once=1,flush_threads=3,small_memtable_div=2,body_memtables=4,read_filter=12,read_pin_l0=1" \
     -vcl+backend { sub vcl_backend_response { set beresp.ttl = 1h; } } -start
@@ -90,7 +130,38 @@ client c2 -connect ${v2_sock} {
 vinyl v2 -expect MAIN.backend_req == 0
 vinyl v2 -stop
 
-# Each switch spelled as off, with the log on.
+# A store that names none of the options, beyond wal=0 for the suite built
+# with the log as its default: the defaults reach RocksDB.
+vinyl v4 -jail "-jnone" -arg "-E${libhogan}" \
+    -arg "-shogan=hogan,${tmpdir}/h4,16M,memtable=16M,wal=0" \
+    -vcl { backend none none; } -start
+vinyl v4 -stop
+
+shell {
+	test -n "$HOGAN_EXPERIMENT_SUITE" || python3 -c '
+import configparser, glob
+p = configparser.ConfigParser()
+p.read(sorted(glob.glob("${tmpdir}/h4/OPTIONS-*"))[-1])
+q = chr(34)
+db = p["DBOptions"]
+assert db["max_background_flushes"] == "2", db["max_background_flushes"]
+assert db["max_background_compactions"] == "3", db["max_background_compactions"]
+cf = lambda n: p["CFOptions " + q + n + q]
+tb = lambda n: p["TableOptions/BlockBasedTable " + q + n + q]
+assert cf("body")["max_write_buffer_number"] == "3"
+assert cf("body")["write_buffer_size"] == str(16 << 20)
+for n in ("meta", "fixed", "tag_gen"):
+    assert cf(n)["write_buffer_size"] == str(4 << 20), (n, cf(n)["write_buffer_size"])
+    assert cf(n)["max_write_buffer_number"] == "2"
+assert cf("default")["write_buffer_size"] == str(2 << 20), cf("default")["write_buffer_size"]
+for n in ("default", "meta", "fixed", "body", "tag_gen"):
+    assert cf(n)["optimize_filters_for_hits"] == "true", n
+    assert tb(n)["filter_policy"] == "bloomfilter", (n, tb(n)["filter_policy"])
+    assert tb(n)["pin_l0_filter_and_index_blocks_in_cache"] == "false", n
+'
+}
+
+# Each of them at its earlier value or off, with the log on.
 vinyl v3 -jail "-jnone" -arg "-E${libhogan}" \
     -arg "-shogan=hogan,${tmpdir}/h3,16M,memtable=16M,wal=1,wal_sync_once=0,read_filter=0,read_pin_l0=0,flush_threads=1,small_memtable_div=8,body_memtables=3" \
     -vcl { backend none none; } -start

@@ -16,7 +16,7 @@ server s1 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,test_write_fail=${tmpdir}/wfail,test_ban_fail=${tmpdir}/banfail,test_restore_unclean=1" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,test_write_fail=${tmpdir}/wfail,test_ban_fail=${tmpdir}/banfail,test_restore_unclean=1,wal=1" \
 	-vcl+backend {
 	sub vcl_backend_response {
 		set beresp.ttl = 1h;

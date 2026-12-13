@@ -24,7 +24,7 @@ shell {
 	EOV
 }
 
-vinyl v1 -jail "-jnone" -arg "-E${libhogan}" -arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,tag_history=2,sync=1" -vcl { backend none none; } -start
+vinyl v1 -jail "-jnone" -arg "-E${libhogan}" -arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,tag_history=2,sync=1,wal=1" -vcl { backend none none; } -start
 vinyl v1 -cliok "vcl.load model ${tmpdir}/model.vcl"
 vinyl v1 -cliok "vcl.use model"
 shell {python3 -I ${testdir}/hogan_freshness_model.py drive ${v1_addr} ${v1_port} $(cat ${tmpdir}/origin.port) ${tmpdir}/model.json}

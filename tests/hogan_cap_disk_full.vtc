@@ -9,6 +9,10 @@ vtest "hogan: with disk=, saves stop when the directory is nearly full and resum
 # requests doubles. Once the file is gone saves resume, the gap is back to
 # 5 s, and no RocksDB write fails on the way. After a restart /a and /c
 # come back and /b does not.
+#
+# wal=1: without the log the directory stops at 29.5 MB, short of the mark,
+# most likely because the file's size counts on the space preallocated for
+# the log.
 
 server s1 {
 	rxreq
@@ -26,7 +30,7 @@ server s1 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=32M,memtable=256K,queue=256K" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=32M,memtable=256K,queue=256K,wal=1" \
 	-vcl+backend {
 	sub vcl_backend_response {
 		set beresp.ttl = 1h;

@@ -82,7 +82,7 @@ See [monitoring](monitoring.md) and [stopped-store auditing](cleanup-verifier.md
 
 ## Upgrades, rollback and rollout
 
-Pin Hogan, its VMOD, Vinyl, RocksDB and the serving VCL together. The supported deployment profile uses one persistent Hogan store per child and `sst_index=fixed`. Record effective storage options, including `walk=`, tag limits, process-memory allowance, disk reserve and filesystem/device assumptions for your own profile. The historical qualification ran without the walker (`walk=off`); its results do not qualify the new default cleanup behaviour. See [background cleanup](background-cleanup.md) before enabling a different profile.
+Pin Hogan, its VMOD, Vinyl, RocksDB and the serving VCL together. The supported deployment profile uses one persistent Hogan store per child and `sst_index=fixed`. Record effective storage options, including `walk=`, tag limits, process-memory allowance, disk reserve and filesystem/device assumptions for your own profile. The historical qualification ran without the walker (`walk=off`) and with the write-ahead log synchronised on every batch (`sync=1`, which now needs `wal=1` beside it); its results do not qualify the new default cleanup behaviour or the default of running without the log. See [background cleanup](background-cleanup.md) before enabling a different profile.
 
 For an upgrade, interrupted handoff, snapshot restore or rollback, preserve acknowledged invalidations or start empty and refill from the authoritative origin. Never serve a snapshot predating a purge without replay. Rehearse origin refill load, disk-space needs, node removal and bypass before rollout. See [format compatibility](storage-format.md#compatibility).
 

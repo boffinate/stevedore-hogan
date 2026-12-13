@@ -16,7 +16,7 @@ server s1 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,readiness=required" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,readiness=required,wal=1" \
 	-vcl+backend {
 		import hogan from "${vmodhogan}";
 		import vtc;
@@ -111,7 +111,7 @@ vinyl v1 -stop
 
 vinyl v2 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,readiness=required" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,readiness=required,wal=1" \
 	-vcl+backend {
 		import hogan from "${vmodhogan}";
 		sub vcl_recv {

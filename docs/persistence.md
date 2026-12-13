@@ -1,6 +1,6 @@
 # Persistence and restart
 
-Hogan saves completed objects in the background. An HTTP response does not acknowledge a durable save, and `sync=1` does not remove the time a save spends waiting in memory. Tag purges use a separate write path, synchronised unless `wal=0`; their successful acknowledgement has [different guarantees](disk-tags.md#what-a-successful-purge-means).
+Hogan saves completed objects in the background. An HTTP response does not acknowledge a durable save. Tag purges use a separate write path; their successful acknowledgement has [different guarantees](disk-tags.md#what-a-successful-purge-means).
 
 ## Queued writes
 
@@ -16,11 +16,11 @@ The store is restored only after a clean stop. Anything else empties it at the n
 
 | Event | Expected behaviour |
 |---|---|
-| Clean stop with healthy storage | The writer drains the queue, the WAL is synced (with `wal=0`, every memtable is flushed instead), and the next start restores everything. |
+| Clean stop with healthy storage | The writer drains the queue, every memtable is flushed (with `wal=1`, the WAL is synced instead), and the next start restores everything. |
 | Stop during a write failure | Batches still failing at the stop are given up. The stop is not clean, and the next start empties the store. |
 | Process crash, `kill -9`, or a panic and the manager's restart | The next start empties the store. Every object is fetched again. |
 | A stop that outlasts the manager's wait | Vinyl waits for running requests and fetches before Hogan can finish its stop. If the child has not exited after `cli_timeout` × 10 × 0.1 s (60 s by default), the manager kills it, and the next start empties the store. Clients that keep sending on connections they already have, a slow download, a pipe or a long streamed fetch at the stop is enough. Follow [stopping a cache that is in use](#stopping-a-cache-that-is-in-use). A service manager that kills sooner (`docker stop` waits 10 s) has the same effect. |
-| Machine or storage power loss | The next start empties the store, whatever `sync=` says. |
+| Machine or storage power loss | The next start empties the store, whatever `wal=` and `sync=` say. |
 
 The reason is the deletes and metadata updates a crash can lose: a lost delete would restore a purged, banned or evicted object, and a lost metadata update would restore an older TTL or ban time. Starting empty costs origin traffic, but nothing removed before the crash is served again.
 
@@ -55,21 +55,25 @@ New responses fetched after the warning are delivered but not saved: see [new ob
 While a child has the store open, the database directory holds a file named `hogan.open`. Hogan writes it, with a sync of the file and the directory, before its first write of the run, and removes it at a clean stop. A stop counts as clean once:
 
 - the writer has written everything queued, and gave up no batch;
-- the final sync of the WAL succeeded, or with `wal=0` every column family's flush succeeded;
+- every column family's flush succeeded, or with `wal=1` the final sync of the WAL succeeded;
 - every ban whose own key failed to write is in a ban list export that was written;
 - no write or sync during the run failed in a way Hogan does not retry: a purge's history write, a WAL sync in background cleanup, a loader that could not read or clean the store.
 
 Once any of these fails, `g_unclean` is 1 and the log says the next start empties the store. Writes after the clean stop, when Vinyl frees objects on its way out, are each synced on their own; one that fails puts the marker back.
 
-### Without the write-ahead log
+### The write-ahead log
 
-`wal=0` writes nothing of the run to RocksDB's write-ahead log: saves, deletes, metadata updates, ban keys, purge history and background cleanup's removals all wait in the memtables until a memtable fills and is flushed to table and blob files. Each body then reaches the disk once, in a blob file, instead of once in the log and again at the flush. The option is experimental: a final form would probably drop it and always run this way.
+By default (`wal=0`) Hogan writes nothing of the run to RocksDB's write-ahead log: saves, deletes, metadata updates, ban keys, purge history and background cleanup's removals all wait in the memtables until a memtable fills and is flushed to table and blob files. Each body then reaches the disk once, in a blob file, instead of once in the log and again at the flush. A log would buy nothing a restart can use, because a start after anything but a clean stop empties the store.
 
 A clean stop stops every Hogan thread that writes, the writer last, then flushes every column family and waits for each flush. A flush writes and syncs its table and blob files, syncs the directory and records the files in the MANIFEST. Only then does the marker go. A flush that fails, at the stop or earlier, keeps the marker, so the next start empties the store. Writes after the flush, which go through no Hogan thread, still use the log with a sync each. Nothing else of the run is in the log, so at the next start RocksDB replays only those, on top of the flushed files.
 
-What a crash would lose is everything since each column family's last flush, but the marker makes a crash empty the store anyway, so nothing older is ever served from a store that lost newer writes. Because no write of the run waits for a log sync, a purge's acknowledgement with `wal=0` means: the history is in RAM and in the memtable, every request from then on sees the purge, and after a clean stop it is on disk; any other end of the run empties the store. `sync=1` needs the log and is refused with `wal=0`.
+What a crash would lose is everything since each column family's last flush, but the marker makes a crash empty the store anyway, so nothing older is ever served from a store that lost newer writes. Because no write of the run waits for a log sync, a purge's acknowledgement means: the history is in RAM and in the memtable, every request from then on sees the purge, and after a clean stop it is on disk; any other end of the run empties the store.
 
-The memtables hold more on average with `wal=0`, since no flush is forced by the log's size: each family keeps writing until its own buffer is full. The default family, which holds ban keys and the purge history's floor, gets two buffers of an eighth of `memtable=`, as `meta` and `fixed` do; with `wal=1` it keeps RocksDB's own 64 MiB size, and the log's size limit flushes it long before that. See [memory](memory.md).
+When the store opens, Hogan synchronises the still-empty log once (`wal_sync_once=1`). Until some sync has covered the current log file, RocksDB synchronises the log's directory before every memtable flush, and without the log nothing else ever does.
+
+The memtables hold more on average than they would with the log, since no flush is forced by the log's size: each family keeps writing until its own buffer is full. The default family, which holds ban keys and the purge history's floor, gets two buffers of an eighth of `memtable=`. See [memory](memory.md).
+
+`wal=1` puts the log back. Every write then goes to the log first, a clean stop syncs the log in place of the flushes, a tag purge syncs its own batch before it is acknowledged, and `sync=1` syncs every ordinary batch as well. The default family keeps RocksDB's own 64 MiB buffer size, and the log's size limit flushes it long before that. The marker still makes any other end of the run empty the store, so the log changes how much is written to the disk, not what a restart restores. `sync=1` needs the log and is refused at start without `wal=1`; `wal_sync_once=1` is refused with it. `wal=` and `sync=` are kept for now so that the two write paths can be compared, and are due to be removed.
 
 A start that finds `hogan.open` moves every file of the store into a new subdirectory named `hogan-wiped.*`, opens an empty store, and deletes the moved files in a background thread. The info `LOG` files stay in place for diagnosis. Moving the files costs one rename per file, so start-up does not depend on the size of the store. `g_unclean_wipe` is 1 for the life of a child that started this way, and `g_wipe_files` counts the files still to delete. Until they are deleted they take disk space, and `disk=` counts them. A child that stops before deleting them all leaves the rest for the next start.
 

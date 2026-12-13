@@ -103,15 +103,15 @@ A tagged response that goes to Transient storage cannot be shared: it is marked 
 The reserve covers writes RocksDB may still make after saving stops:
 
 - One body compaction: the larger of one tenth of the live target or `2.25 × gc_cutoff × live target`. Only one body compaction runs at a time because its level-zero files span the key range.
-- One memtable flush and all remaining buffers: three body buffers, two `meta` buffers and two `fixed` buffers. The latter buffers are each one eighth of `memtable=`.
+- One memtable flush and all remaining buffers: three body buffers, two `meta` buffers and two `fixed` buffers. The latter buffers are each a quarter of `memtable=`. The calculation follows `small_memtable_div=` and the experimental `body_memtables=` when they are set.
 - Current SST bytes for compactions of `meta`, `fixed` and `tag_gen`. Tag metadata varies by object, so a fixed per-object estimate would undercount.
 - Two `queue=` allowances, for queued saves and the batch being written.
-- WAL space of `10 × memtable`. Its configured limit is `4 × memtable`, but preallocation increases allocated space.
-- With tags enabled, two history buffers totalling one quarter of `memtable=`, plus the 16 MiB pending-publication allowance.
+- WAL space of `10 × memtable`. Its configured limit is `4 × memtable`, but preallocation increases allocated space. The allowance is the same with `wal=0`, where the log stays almost empty, so there it is margin.
+- With tags enabled, two history buffers totalling half of `memtable=`, plus the 16 MiB pending-publication allowance.
 
 Deletes, metadata updates and bans continue even when saving stops because they record actions Vinyl has already taken. Ordinary deletion writes about 100 bytes per object; tag-purge acknowledgement does not itself delete all matching objects.
 
-At `memtable=16M,queue=16M`, the settings-only reserve is 264 MiB before compaction allowances, with tags disabled. Hogan’s startup calculation also allows for an empty database and a full cache’s file overhead. It deliberately counts some WAL space more than once to retain margin. See the measurements below for the basis and limits of that estimate.
+At `memtable=16M,queue=16M`, the settings-only reserve is 272 MiB before compaction allowances, with tags disabled. Hogan’s startup calculation also allows for an empty database and a full cache’s file overhead. It deliberately counts some WAL space more than once to retain margin. See the measurements below for the basis and limits of that estimate.
 
 ### Freeing space after deletes
 
@@ -159,7 +159,7 @@ After lowering `disk=`, the filesystem still needs room for one body compaction.
 These observations explain reserve choices. Most predate tags and do not establish capacity under tagged churn or on another device.
 
 - At `disk=2G` and `disk=9G`, measured directory use stayed below 0.75 of the target and directory plus reserve below 0.89. A separate small-target test on tmpfs did not fill the filesystem. Another `disk=2G`, `128M` RAM churn run reached about 0.93 including reserve without stopping saves.
-- The startup minimum was about `1099M` with a `128M` RAM size in untagged tests. `disk=2G` was the smallest tested operating size at that RAM setting that sustained the measured churn. Smaller accepted sizes could still stop saving.
+- The startup minimum was about `1099M` with a `128M` RAM size in untagged tests. It is `1125M` now that the `meta` and `fixed` buffers are a quarter of `memtable=`. `disk=2G` was the smallest tested operating size at that RAM setting that sustained the measured churn. Smaller accepted sizes could still stop saving.
 - Directory use under churn was 1.1–1.5 times live bytes, higher just after fill. A full cache without garbage reached 1.17 times live bytes at `disk=2G`, and 1.20 at `disk=768M` while metadata retained WAL files. The startup estimate uses 1.17 with additional margin; its measurements used roughly 200 KB objects.
 - With `memtable=16M`, WAL allocation reached 152–155 MB while about 68 MB had been written. Empty-database WAL allocation measured 256 KiB, 2 MiB, 64 MiB and 282 MiB at memtables of `64K`, `512K`, `16M` and `256M`, respectively, alongside a 4 MiB preallocated MANIFEST and about 100 KiB of small files.
 - At cutoff `0.25`, largest body compactions in three churn runs were 0.36, 0.41 and 0.544 times live bytes. Other observations were 0.048 at `0.0625`, 0.10–0.15 at `0.1`, 0.02–0.075 at `0.05`, and 0.017 at `0.02`. The earlier observed range at `0.25` began around 0.25.

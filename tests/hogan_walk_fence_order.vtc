@@ -35,7 +35,7 @@ server s2 -repeat 300 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,64M,tags=X-Cache-Tags,walk=on,test_walk_now=${tmpdir}/now,test_walk_gate=${tmpdir}/gate,test_walk_wait=1000,test_write_step=${tmpdir}/step,test_tag_pending_probe=${tmpdir}/probe,test_restore_unclean=1" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,64M,tags=X-Cache-Tags,walk=on,test_walk_now=${tmpdir}/now,test_walk_gate=${tmpdir}/gate,test_walk_wait=1000,test_write_step=${tmpdir}/step,test_tag_pending_probe=${tmpdir}/probe,test_restore_unclean=1,wal=1" \
 	-vcl+backend {
 		import hogan from "${vmodhogan}";
 

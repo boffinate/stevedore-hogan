@@ -19,7 +19,7 @@ vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-pban_lurker_sleep=0.01" \
 	-arg "-pban_lurker_age=0" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,walk=kill,test_walk_now=${tmpdir}/now,test_meta_delay=2000000,test_restore_unclean=1" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,walk=kill,test_walk_now=${tmpdir}/now,test_meta_delay=2000000,test_restore_unclean=1,wal=1" \
 	-vcl+backend {
 		import hogan from "${vmodhogan}";
 

@@ -4,20 +4,22 @@ The RAM size in `-s hogan=hogan,/var/lib/hogan,2G` covers cached bodies and obje
 
 ## RocksDB buffers
 
-RocksDB can use up to three body write buffers of `memtable=` bytes, plus two buffers of one eighth that size for each of `meta` and `fixed`. Add the shared `blockcache=` budget:
+RocksDB can use up to three body write buffers of `memtable=` bytes, plus two buffers of a quarter of that size for each of `meta` and `fixed` (`small_memtable_div=4`), plus two of one eighth for the default column family, which holds ban keys and the purge history's floor. Add the shared `blockcache=` budget:
 
 ```text
-3 × memtable + 2 × memtable/8 + 2 × memtable/8 + blockcache
-= 3.5 × memtable + blockcache
+3 × memtable + 2 × memtable/4 + 2 × memtable/4 + 2 × memtable/8 + blockcache
+= 4.25 × memtable + blockcache
 ```
 
-With `wal=0` the default column family, which holds ban keys and the purge history's floor, adds two more buffers of one eighth of `memtable=`, a quarter of `memtable=` in all; without the log's size limit forcing flushes, the small families also tend to fill their buffers before they flush. With `wal=1` that family keeps RocksDB's 64 MiB buffer size, but flushes forced by the log's size keep it small in practice.
+Without the write-ahead log no flush is forced by the log's size, so each family tends to fill its buffer before it flushes. With `wal=1` the default family is not given those two buffers: it keeps RocksDB's 64 MiB buffer size, and flushes forced by the log's size keep it small in practice, so allow `4 × memtable + blockcache` there.
 
-With default settings and tags disabled, those budgets add up to 912 MiB beside a `2G` RAM size, 128 MiB beside `256M`, and 72 MiB beside `128M` or less. They exclude the writer’s current batch, Vinyl’s memory and allocator overhead.
+With default settings and tags disabled, those budgets add up to 1,104 MiB beside a `2G` RAM size, 152 MiB beside `256M`, and 84 MiB beside `128M` or less. They exclude the writer’s current batch, Vinyl’s memory and allocator overhead.
+
+`small_memtable_div=<d>` changes the buffers of `meta` and `fixed`, and of `tag_gen` with tags, to `memtable/d` each; the default family's stay at one eighth. `small_memtable_div=8` gives `3.75 × memtable + blockcache`. Bloom filter blocks (`read_filter=`) are held in the `blockcache=` budget and add nothing to these figures.
 
 The default memtable is one eighth of the RAM size, with a minimum of `16M` and maximum of `256M`. For example, a `256M` RAM size gets `memtable=32M`. An explicit setting overrides that calculation. Smaller buffers reduce memory but cause more flushes and can increase compaction work.
 
-With tags enabled, the `tag_gen` buffers add up to another quarter of `memtable=`. The purge-history table, temporary trim lists, object registry, pending tag sets and background-walker workspace also use memory outside the RAM size. Pending tags have a fixed 4,096-bucket directory, 32 KiB on 64-bit builds, plus live allocations counted by `g_tag_pending_bytes`. The directory stays allocated when that gauge returns to zero. See [tag storage and memory](disk-tags.md#storage-and-memory).
+With tags enabled, the `tag_gen` buffers add up to another half of `memtable=`, two buffers of a quarter each. The purge-history table, temporary trim lists, object registry, pending tag sets and background-walker workspace also use memory outside the RAM size. Pending tags have a fixed 4,096-bucket directory, 32 KiB on 64-bit builds, plus live allocations counted by `g_tag_pending_bytes`. The directory stays allocated when that gauge returns to zero. See [tag storage and memory](disk-tags.md#storage-and-memory).
 
 The writer’s batch can hold up to `queue=` bytes of copied save records in addition to the queued objects. Budget for both.
 

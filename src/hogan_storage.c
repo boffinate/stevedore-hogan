@@ -41,7 +41,7 @@
  *
  * Arguments: -s name=hogan,<directory>,<ram size>[,key=value...]
  *   memtable=<bytes>	body write buffer, up to three of them; meta and
- *			fixed get an eighth of it each, up to two (default
+ *			fixed get a quarter of it each, up to two (default
  *			an eighth of the RAM size, at least 16M and at most
  *			256M)
  *   blockcache=<bytes>	RocksDB block cache for metadata (default 16M)
@@ -53,12 +53,23 @@
  *			body (default 0). Refused above 0 with disk=
  *   sync=0|1		fsync the WAL on every batch (default 0); needs
  *			wal=1
- *   wal=0|1		write the write-ahead log (default 1). With 0, no
+ *   wal=0|1		write the write-ahead log (default 0). With 0, no
  *			write of the run goes to the log: everything waits
  *			in the memtables for a flush, and a clean stop
  *			flushes every column family before the marker goes
  *			(hogan_stop_flush()). Bodies then reach disk once,
  *			in the blob files, instead of twice
+ *   wal_sync_once=0|1	with wal=0, sync the empty log once at open, after
+ *			which RocksDB no longer syncs the log's directory
+ *			before every flush (default 1 with wal=0, 0 with
+ *			wal=1, where 1 is refused)
+ *   flush_threads=<1-4>
+ *			RocksDB threads that flush memtables (default 2)
+ *   small_memtable_div=<1-64>
+ *			what memtable= is divided by for the write buffers
+ *			of meta, fixed and tag_gen (default 4)
+ *   read_filter=<0-20>	Bloom filter bits per key in table files above the
+ *			last level, 0 for none (default 10)
  *   direct_reads=0|1	open SST and blob files for reading with O_DIRECT,
  *			bypassing the page cache (default 1). Buffered, the
  *			page cache becomes a second cache outside the RAM
@@ -203,9 +214,11 @@
  * hogan_bocdone()).
  *
  * The RAM size covers bodies and object headers only. RocksDB's memtables
- * and block cache come on top: up to 3.5 x memtable + blockcache (912M at
- * 2G with the defaults, 128M at 256M; a quarter memtable more with wal=0,
- * for the default family's buffers), plus the batch being written (up to
+ * and block cache come on top: up to 4.25 x memtable + blockcache (1104M
+ * at 2G with the defaults, 152M at 256M: three body buffers, two of a
+ * quarter memtable each for meta and for fixed, two of an eighth for the
+ * default family, which wal=1 does not give it; tag_gen's two of a quarter
+ * more with tags), plus the batch being written (up to
  * the queue size in body copies) and Vinyl's own memory. A body reload that
  * cannot get room by dropping objects goes over the RAM size (c_overcommit)
  * by about the bodies being delivered; later allocations drop objects to
@@ -332,12 +345,12 @@
 #define HOGAN_HISTORY_MIN	0
 #endif
 /* wal= for a store that does not set it. The build for running the test
- * suite without the write-ahead log (scripts/docker-test.sh,
- * HOGAN_WAL_SUITE=0) defaults to wal=0. */
+ * suite with the write-ahead log (scripts/docker-test.sh,
+ * HOGAN_WAL_SUITE=1) defaults to wal=1. */
 #ifdef HOGAN_WAL_SUITE
 #define HOGAN_WAL_DEFAULT	HOGAN_WAL_SUITE
 #else
-#define HOGAN_WAL_DEFAULT	1
+#define HOGAN_WAL_DEFAULT	0
 #endif
 /* The most tags a pass can find still carried: its table of them then
  * takes 2.2M. A pass that finds more clears nothing. */
@@ -712,15 +725,17 @@ struct hogan_sc {
 	 * remain visible until their atomic save batch commits. */
 	char			*tags_header;
 	unsigned		sst_index;
-	/* Experimental options (docs/experiments.md). 0 is "not set" for each:
-	 * the RocksDB setting behind it is then left alone, so a store that
-	 * names none of them opens exactly as it did before they existed. */
-	/* Bloom filter bits per key for table files above the last level. */
+	/* RocksDB tuning (hogan_tuning_arg()); hogan_init() sets the
+	 * defaults. */
+	/* Bloom filter bits per key for table files above the last level;
+	 * 0 for no filters. */
 	unsigned		read_filter;
 	/* L0 index and filter blocks stay pinned in their table readers. */
 	unsigned		read_pin_l0;
 	/* With wal=0, one sync of the empty log at open. */
 	unsigned		wal_sync_once;
+	/* The store's own options named wal_sync_once=. */
+	unsigned		wal_sync_once_own;
 	/* Flush threads; compactions keep the three that four jobs give. */
 	unsigned		flush_threads;
 	/* What memtable= is divided by for the buffers of meta, fixed and
@@ -728,11 +743,6 @@ struct hogan_sc {
 	unsigned		small_memtable_div;
 	/* Full body memtables waiting for a flush before writes stop. */
 	unsigned		body_memtables;
-#ifdef HOGAN_EXPERIMENT_SUITE
-	/* wal_sync_once came from the suite's defaults, not from the store's
-	 * own options. */
-	unsigned		suite_wal_sync_once;
-#endif
 	unsigned		tag_max_count;
 	size_t			tag_max_bytes;
 	uint64_t		tag_pending_bytes;
@@ -7058,6 +7068,14 @@ hogan_logsz(uint64_t disk)
 	return (l);
 }
 
+/* The size of each write buffer of meta, fixed and tag_gen. */
+static uint64_t
+hogan_small_memtable(const struct hogan_sc *sc)
+{
+
+	return (sc->memtable / sc->small_memtable_div);
+}
+
 /* What an empty database takes, measured: the MANIFEST preallocates 4 MiB;
  * the WAL preallocates 1.1 x the largest write buffer, up to
  * max_total_wal_size (4 x memtable), and the default column family keeps
@@ -7138,13 +7156,11 @@ hogan_db_open(struct hogan_sc *sc)
 	rocksdb_options_set_create_missing_column_families(sc->dbopt, 1);
 	rocksdb_options_increase_parallelism(sc->dbopt, 4);
 	rocksdb_options_set_max_background_jobs(sc->dbopt, 4);
-	if (sc->flush_threads > 0) {
-		/* Setting only one of the two would drop the other to 1
-		 * (GetBGJobLimits()); three compactions is what four jobs give. */
-		rocksdb_options_set_max_background_flushes(sc->dbopt,
-		    (int)sc->flush_threads);
-		rocksdb_options_set_max_background_compactions(sc->dbopt, 3);
-	}
+	/* Setting only one of the two would drop the other to 1
+	 * (GetBGJobLimits()); three compactions is what four jobs give. */
+	rocksdb_options_set_max_background_flushes(sc->dbopt,
+	    (int)sc->flush_threads);
+	rocksdb_options_set_max_background_compactions(sc->dbopt, 3);
 	if (hogan_x("HOGAN_X_BYTES_PER_SYNC", 0) > 0)
 		rocksdb_options_set_bytes_per_sync(sc->dbopt,
 		    (uint64_t)hogan_x("HOGAN_X_BYTES_PER_SYNC", 0));
@@ -7189,8 +7205,7 @@ hogan_db_open(struct hogan_sc *sc)
 		rocksdb_options_set_max_write_buffer_number(sc->defaultopt, 2);
 	}
 
-	small = sc->memtable /
-	    (sc->small_memtable_div > 0 ? sc->small_memtable_div : 8);
+	small = hogan_small_memtable(sc);
 
 	sc->metaopt = rocksdb_options_create_copy(sc->dbopt);
 	rocksdb_options_set_write_buffer_size(sc->metaopt, small);
@@ -7223,7 +7238,7 @@ hogan_db_open(struct hogan_sc *sc)
 	sc->bodyopt = rocksdb_options_create_copy(sc->dbopt);
 	rocksdb_options_set_write_buffer_size(sc->bodyopt, sc->memtable);
 	rocksdb_options_set_max_write_buffer_number(sc->bodyopt,
-	    sc->body_memtables > 0 ? (int)sc->body_memtables : 3);
+	    (int)sc->body_memtables);
 	if (hogan_x("HOGAN_X_BODY_MERGE", 0) > 0)
 		rocksdb_options_set_min_write_buffer_number_to_merge(sc->bodyopt,
 		    (int)hogan_x("HOGAN_X_BODY_MERGE", 0));
@@ -7277,6 +7292,14 @@ hogan_db_open(struct hogan_sc *sc)
 		if (err != NULL)
 			WRONG("hogan: cannot sync the empty log");
 	}
+	/* A store that names none of these runs on the defaults, which the
+	 * command line does not show, and the sync at open leaves no trace
+	 * in RocksDB's OPTIONS file. */
+	fprintf(stderr, "hogan: running with wal=%u wal_sync_once=%u "
+	    "flush_threads=%u small_memtable_div=%u body_memtables=%u "
+	    "read_filter=%u read_pin_l0=%u\n", sc->wal, sc->wal_sync_once,
+	    sc->flush_threads, sc->small_memtable_div, sc->body_memtables,
+	    sc->read_filter, sc->read_pin_l0);
 	sc->cf_default = cfh[0];
 	sc->cf_meta = cfh[1];
 	sc->cf_fixed = cfh[2];
@@ -7591,8 +7614,9 @@ hogan_reserve_job(uint64_t live_target, double cutoff)
 
 /* The part of the reserve that depends only on the settings:
  *  - one memtable flush;
- *  - every memtable that could still be flushed: three body, two meta, two
- *    fixed. The default column family holds only the bans and the id mark;
+ *  - every memtable that could still be flushed: body_memtables= of the
+ *    body family, two of meta and two of fixed at their own size. The
+ *    default column family holds only the bans and the id mark;
  *  - twice queue=: the queue, and the batch the writer is writing, whose
  *    bytes leave the queue before its write returns;
  *  - the WAL: 10 x memtable. max_total_wal_size is 4 x memtable, but
@@ -7602,11 +7626,11 @@ hogan_reserve_job(uint64_t live_target, double cutoff)
  * The WAL already on disk is in the scanned bytes too, so it is counted
  * twice; that is the margin. */
 static uint64_t
-hogan_reserve_fixed(uint64_t memtable, uint64_t q_cap)
+hogan_reserve_fixed(const struct hogan_sc *sc)
 {
 
-	return (memtable + 3 * memtable + 4 * (memtable / 8) + 2 * q_cap +
-	    10 * memtable);
+	return (sc->memtable + sc->body_memtables * sc->memtable +
+	    4 * hogan_small_memtable(sc) + 2 * sc->q_cap + 10 * sc->memtable);
 }
 
 static uint64_t
@@ -7616,7 +7640,7 @@ hogan_tag_reserve_fixed(const struct hogan_sc *sc)
 		return (0);
 	/* The two history buffers, plus publications that can still enter a
 	 * save batch after the last directory scan. */
-	return (2 * (sc->memtable / 8) + sc->tag_pending_limit);
+	return (2 * hogan_small_memtable(sc) + sc->tag_pending_limit);
 }
 
 /* Compactions of meta, fixed and tag_gen: a compaction cannot write more
@@ -7628,7 +7652,7 @@ hogan_reserve(const struct hogan_sc *sc)
 {
 
 	return (hogan_reserve_job(sc->live_target, sc->gc_cutoff) +
-	    hogan_reserve_fixed(sc->memtable, sc->q_cap) +
+	    hogan_reserve_fixed(sc) +
 	    hogan_tag_reserve_fixed(sc) +
 	    hogan_prop(sc, sc->cf_meta, "rocksdb.live-sst-files-size") +
 	    hogan_prop(sc, sc->cf_fixed, "rocksdb.live-sst-files-size") +
@@ -8047,7 +8071,7 @@ hogan_disk_fits(const struct hogan_sc *sc, uint64_t disk, int cutoff_set)
 	    hogan_cutoff_default(sc->memtable, lt);
 	return ((uint64_t)((double)lt * HOGAN_FULL_RATIO) +
 	    hogan_reserve_job(lt, cutoff) +
-	    hogan_reserve_fixed(sc->memtable, sc->q_cap) +
+	    hogan_reserve_fixed(sc) +
 	    hogan_tag_reserve_fixed(sc) +
 	    hogan_disk_floor(sc->memtable) < disk);
 }
@@ -8117,11 +8141,13 @@ hogan_isdigit(char c)
 	return (c >= '0' && c <= '9');
 }
 
-/* The experimental options (docs/experiments.md). Returns 0 when arg is
- * not one of them. Otherwise 1, with *ep set to what is wrong with the
- * value, or to NULL once the value is stored. */
+/* The options that tune RocksDB: four whose defaults were chosen by
+ * measurement, and the experimental body_memtables= and read_pin_l0=
+ * (docs/experiments.md). Returns 0 when arg is not one of them. Otherwise
+ * 1, with *ep set to what is wrong with the value, or to NULL once the
+ * value is stored. */
 static int
-hogan_experiment_arg(struct hogan_sc *sc, const char *arg, const char **ep)
+hogan_tuning_arg(struct hogan_sc *sc, const char *arg, const char **ep)
 {
 	const char *v, *e;
 	unsigned *dst, lo, hi;
@@ -8180,8 +8206,8 @@ hogan_experiment_arg(struct hogan_sc *sc, const char *arg, const char **ep)
 }
 
 #ifdef HOGAN_EXPERIMENT_SUITE
-/* The build for running the test suite with experimental options switched
- * on (scripts/docker-test.sh, HOGAN_EXPERIMENT_SUITE) starts every store
+/* The build for running the test suite with other values of these options
+ * (scripts/docker-test.sh, HOGAN_EXPERIMENT_SUITE) starts every store
  * from that list; the store's own options, read after it, still win. */
 static void
 hogan_experiment_suite(struct hogan_sc *sc, const char *name)
@@ -8193,11 +8219,10 @@ hogan_experiment_suite(struct hogan_sc *sc, const char *name)
 	for (arg = strtok_r(buf, ",", &save); arg != NULL;
 	    arg = strtok_r(NULL, ",", &save)) {
 		e = NULL;
-		if (!hogan_experiment_arg(sc, arg, &e) || e != NULL)
+		if (!hogan_tuning_arg(sc, arg, &e) || e != NULL)
 			ARGV_ERR("(-s%s) HOGAN_EXPERIMENT_SUITE: \"%s\" is not "
-			    "a valid experimental option\n", name, arg);
+			    "a valid tuning option\n", name, arg);
 	}
-	sc->suite_wal_sync_once = sc->wal_sync_once;
 }
 #endif
 
@@ -8223,6 +8248,11 @@ hogan_init(struct stevedore *parent, int ac, char * const *av)
 	sc->direct_reads = 1;
 	sc->direct_writes = 1;
 	sc->wal = HOGAN_WAL_DEFAULT;
+	sc->wal_sync_once = 1;
+	sc->flush_threads = 2;
+	sc->small_memtable_div = 4;
+	sc->body_memtables = 3;
+	sc->read_filter = 10;
 	sc->compact_idle = HOGAN_COMPACT_IDLE;
 	sc->c_gap = HOGAN_COMPACT_GAP;
 	sc->tag_max_count = 512;
@@ -8301,11 +8331,9 @@ hogan_init(struct stevedore *parent, int ac, char * const *av)
 				sc->sst_index = 2;
 			else
 				e = "sst_index must be binary, fixed or partitioned";
-		} else if (hogan_experiment_arg(sc, arg, &e)) {
-#ifdef HOGAN_EXPERIMENT_SUITE
+		} else if (hogan_tuning_arg(sc, arg, &e)) {
 			if (!strncmp(arg, "wal_sync_once=", 14))
-				sc->suite_wal_sync_once = 0;
-#endif
+				sc->wal_sync_once_own = 1;
 		} else if (!strncmp(arg, "tag_history=", 12)) {
 			errno = 0;
 			u = strtoumax(arg + 12, &p, 10);
@@ -8795,17 +8823,16 @@ hogan_init(struct stevedore *parent, int ac, char * const *av)
 	if (sc->sync && !sc->wal)
 		ARGV_ERR("(-s%s) sync=1 needs wal=1: with wal=0 there is no "
 		    "write-ahead log to synchronise\n", parent->name);
-#ifdef HOGAN_EXPERIMENT_SUITE
-	/* Most of the suite's stores keep the log; the suite's default is
-	 * dropped there, where a store's own wal_sync_once=1 is refused. */
-	if (sc->suite_wal_sync_once && sc->wal)
-		sc->wal_sync_once = 0;
-#endif
 	/* With the log in use, every new log file puts RocksDB's directory
 	 * sync back, so one sync at open would last only until the first
-	 * memtable switch. */
-	if (sc->wal_sync_once && sc->wal)
-		ARGV_ERR("(-s%s) wal_sync_once=1 needs wal=0\n", parent->name);
+	 * memtable switch: the default is on with wal=0 only, and a store
+	 * that names both wal=1 and wal_sync_once=1 is refused. */
+	if (sc->wal_sync_once && sc->wal) {
+		if (sc->wal_sync_once_own)
+			ARGV_ERR("(-s%s) wal_sync_once=1 needs wal=0\n",
+			    parent->name);
+		sc->wal_sync_once = 0;
+	}
 	if (sc->tag_readiness_required && sc->tags_header == NULL)
 		ARGV_ERR("(-s%s) readiness=required needs tags=\n", parent->name);
 	if (sc->walk_set && sc->walk != HOGAN_WALK_OFF && sc->tags_header == NULL)
@@ -8887,7 +8914,7 @@ hogan_init(struct stevedore *parent, int ac, char * const *av)
 		    HOGAN_FULL_RATIO,
 		    (uintmax_t)hogan_reserve_job(lt, sc->gc_cutoff),
 		    HOGAN_JOB_FACTOR, sc->gc_cutoff,
-		    (uintmax_t)hogan_reserve_fixed(sc->memtable, sc->q_cap),
+		    (uintmax_t)hogan_reserve_fixed(sc),
 		    (uintmax_t)sc->memtable, (uintmax_t)sc->q_cap,
 		    (uintmax_t)hogan_disk_floor(sc->memtable),
 		    (uintmax_t)((min + (1 << 20) - 1) >> 20));

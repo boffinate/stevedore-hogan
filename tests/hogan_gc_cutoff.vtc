@@ -3,7 +3,7 @@ vtest "hogan: gc_cutoff= and its default, in g_gc_cutoff and in RocksDB's option
 # Without disk= the cutoff stays 0.25. With disk= it defaults to four
 # memtables over the live target (half of disk=), at most 0.1: at the 16M
 # memtable of a 16M RAM size, 64M / 2G = 0.03125 for disk=4G, and
-# 64M / 512M, capped to 0.1, for disk=1G. An explicit gc_cutoff= wins.
+# 64M / 550M, capped to 0.1, for disk=1100M. An explicit gc_cutoff= wins.
 # g_gc_cutoff is the cutoff times 1000, and 0 with blob_gc=0; the body
 # column family's section of the newest OPTIONS file shows what RocksDB
 # was given.
@@ -27,7 +27,7 @@ vinyl v3 -jail "-jnone" -arg "-E${libhogan}" \
 vinyl v3 -expect HOGAN.hogan.g_gc_cutoff == 20
 
 vinyl v4 -jail "-jnone" -arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/h4,16M,disk=1G" -vcl { backend none none; } -start
+	-arg "-shogan=hogan,${tmpdir}/h4,16M,disk=1100M" -vcl { backend none none; } -start
 vinyl v4 -expect HOGAN.hogan.g_gc_cutoff == 100
 
 vinyl v5 -jail "-jnone" -arg "-E${libhogan}" \

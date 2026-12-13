@@ -35,15 +35,17 @@
 #                       .work/hogan-walk-on for on (with -production
 #                       or -asan before -walk for those builds). For
 #                       testing only: the shipped default does not change.
-#   HOGAN_WAL_SUITE     set to 0 to build hogan with wal=0 as the default
+#   HOGAN_WAL_SUITE     set to 1 to build hogan with wal=1 as the default
 #                       for every store that does not set wal=, into
-#                       .work/hogan-nowal (-production or -asan before
-#                       -nowal for those builds, -walk-* after it), and run
-#                       the suite less the tests that need the write-ahead
-#                       log (see WAL_ONLY below). For testing only.
-#   HOGAN_EXPERIMENT_SUITE  comma-separated experimental options
+#                       .work/hogan-wal (-production or -asan before
+#                       -wal for those builds, -walk-* after it), and run
+#                       the suite with the write-ahead log. A test that
+#                       needs the log, or needs to be without it, sets
+#                       wal= itself and runs the same in both suites. For
+#                       testing only.
+#   HOGAN_EXPERIMENT_SUITE  comma-separated RocksDB tuning options
 #                       (docs/experiments.md), for example
-#                       "flush_threads=2,read_filter=10", to build hogan
+#                       "flush_threads=1,read_filter=0", to build hogan
 #                       with them as the defaults of every store, into the
 #                       output directory of the other settings with
 #                       -experiments added. A store's own options still
@@ -130,16 +132,16 @@ else
 	VTC_TIMEOUT=300
 fi
 if [ -n "$HOGAN_WAL_SUITE" ]; then
-	if [ "$HOGAN_WAL_SUITE" != 0 ]; then
-		echo "HOGAN_WAL_SUITE must be 0" >&2
+	if [ "$HOGAN_WAL_SUITE" != 1 ]; then
+		echo "HOGAN_WAL_SUITE must be 1" >&2
 		exit 2
 	fi
 	if [ "$OUT" = /hogan ]; then
-		OUT=$W/hogan-nowal
+		OUT=$W/hogan-wal
 	else
-		OUT=$OUT-nowal
+		OUT=$OUT-wal
 	fi
-	echo "=== wal suite: wal=0 by default"
+	echo "=== wal suite: wal=1 by default"
 fi
 if [ -n "$HOGAN_WALK_SUITE" ]; then
 	case "$HOGAN_WALK_SUITE" in
@@ -275,39 +277,6 @@ if [ "$HOGAN_DEBUG" = 0 ]; then
 		else
 			KEEP="$KEEP $t"
 		fi
-	done
-	TESTS=$KEEP
-fi
-if [ -n "$HOGAN_WAL_SUITE" ]; then
-	# These restore a store after kill -9 with test_restore_unclean=1 to
-	# check what the write-ahead log brought back, where with wal=0
-	# nothing reached disk (hogan_nowal_nolog.vtc), or make the walker
-	# fail to sync the log, which wal=0 never does. hogan_cap_disk_full.vtc
-	# never sees the directory pass its 30 MB mark (29.5 MB with wal=0),
-	# most likely because its filler size counts on the space preallocated
-	# for the log. Tests that set sync=1, which wal=0
-	# refuses, are skipped too. A test that sets wal= runs as written.
-	WAL_ONLY="hogan_ban_export_outage.vtc hogan_ban_export_race.vtc
-	    hogan_cap_disk_full.vtc hogan_walk_fence.vtc
-	    hogan_walk_fence_order.vtc hogan_walk_free_order.vtc
-	    hogan_walk_held.vtc hogan_walk_kill9_kill.vtc
-	    hogan_walk_kill9_retired.vtc hogan_walk_kill9_scanned.vtc
-	    hogan_walk_kill9_started.vtc hogan_walk_kill9_synced.vtc
-	    hogan_walk_kill9_written.vtc hogan_walk_meta_rewrite.vtc
-	    hogan_walk_model.vtc hogan_walk_sync_fail.vtc"
-	KEEP=
-	for t in $TESTS; do
-		skip=
-		for w in $WAL_ONLY; do
-			[ "$t" = "$w" ] && skip=1
-		done
-		if [ -z "$skip" ] && grep -q "wal=" "$t"; then
-			:
-		elif [ -n "$skip" ] || grep -qE "sync=1" "$t"; then
-			echo "=== skipping $t: it needs the write-ahead log"
-			continue
-		fi
-		KEEP="$KEEP $t"
 	done
 	TESTS=$KEEP
 fi

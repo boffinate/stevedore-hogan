@@ -34,20 +34,20 @@ Use these only in disposable test stores. Paths must be absolute paths inside th
 
 The parser in `src/hogan_storage.c` also exposes focused regression hooks: `test_tag_pending_buckets=1` forces hash collisions, `test_tag_pending_probe=/absolute/path` enables pending-lookup probe counters while that file exists, `test_esi_nuke=1` exercises ESI allocation fallback, and `test_unsaved=1M` overrides the unsaved-object keep budget. Use the corresponding fixtures in `tests/` for their setup.
 
-## Without the write-ahead log
+## With the write-ahead log
 
-Set `HOGAN_WAL_SUITE=0` to build Hogan with `wal=0` as the default for every store that does not set `wal=`, and run the suite with it:
+Stores run without the write-ahead log unless they set `wal=1`. Set `HOGAN_WAL_SUITE=1` to build Hogan with `wal=1` as the default for every store that does not set `wal=`, and run the suite with it:
 
 ```sh
-HOGAN_WAL_SUITE=0 scripts/docker-test.sh
-HOGAN_WAL_SUITE=0 HOGAN_DEBUG=0 scripts/docker-test.sh
+HOGAN_WAL_SUITE=1 scripts/docker-test.sh
+HOGAN_WAL_SUITE=1 HOGAN_DEBUG=0 scripts/docker-test.sh
 ```
 
-The build goes to `.work/hogan-nowal`, with `-production` or `-asan` before `-nowal` for those builds. Tests that set `sync=1`, which `wal=0` refuses, are skipped, and so are the tests listed in `WAL_ONLY` in `scripts/docker-test.sh`: those restore a store after `kill -9` with `test_restore_unclean=1` to check what the log brought back, or fail the walker's sync of the log. `hogan_nowal_*.vtc` test `wal=0` itself and run in every suite.
+The build goes to `.work/hogan-wal`, with `-production` or `-asan` before `-wal` for those builds. A test that needs one mode names it and runs the same in both suites. The tests that set `wal=1` restore a store after `kill -9` with `test_restore_unclean=1` to check what the log brought back, fail a sync of the log, set `sync=1`, or, in `hogan_cap_disk_full.vtc`, count on the space preallocated for the log. `hogan_nowal_*.vtc` set `wal=0`.
 
-## Experimental options
+## Other values of the tuning options
 
-Set `HOGAN_EXPERIMENT_SUITE` to a comma-separated list of [experimental options](experiments.md#running-the-test-suite-with-the-options-on) to build Hogan with them as the starting point of every store and run the suite with it. The build goes to the output directory of the other settings with `-experiments` added.
+Set `HOGAN_EXPERIMENT_SUITE` to a comma-separated list of `wal_sync_once=`, `flush_threads=`, `small_memtable_div=`, `read_filter=` and the [experimental options](experiments.md#running-the-test-suite-with-other-values) to build Hogan with them as the starting point of every store and run the suite with it. The build goes to the output directory of the other settings with `-experiments` added.
 
 ## Walker tests
 
@@ -123,7 +123,7 @@ HOGAN_DEBUG=1 HOGAN_WAL_FAULTS=1 scripts/docker-test.sh
 HOGAN_DEBUG=1 HOGAN_ASAN=1 HOGAN_WAL_FAULTS=1 scripts/docker-test.sh
 ```
 
-The helper returns one `EIO` from `fsync` or `fdatasync` only for a WAL descriptor in the fixture’s database directory. Each fixture requires evidence that the fault fired. Production tests cover purge failure, a request held for delivery, restart quarantine and replay. The suite also exercises a real WAL-sync error at the walker’s pre-retirement fence. Debug and ASan tests also fail the loader’s final deletion batch and check that it does not report successful deletion. Ordinary suites explicitly skip these fixtures. These tests exercise write errors; they do not prove hardware power-loss durability.
+The helper returns one `EIO` from `fsync` or `fdatasync` only for a WAL descriptor in the fixture’s database directory. Each fixture requires evidence that the fault fired. Production tests cover purge failure, a request held for delivery, restart quarantine and replay. The suite also exercises a real WAL-sync error at the walker’s pre-retirement fence. Debug and ASan tests also fail the loader’s final deletion batch and check that it does not report successful deletion. The fixtures set `wal=1`. Ordinary suites explicitly skip these fixtures. These tests exercise write errors; they do not prove hardware power-loss durability.
 
 ## Campaign disk guard
 

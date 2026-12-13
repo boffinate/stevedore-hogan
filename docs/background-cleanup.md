@@ -19,7 +19,7 @@ The historical [deployment qualification](qualification.md) ran without this wal
 | `walk=kill` | Remove invalidated objects. Keep all purge-history entries and skip the per-entry history review. |
 | `walk=on` | Remove invalidated objects and retire history entries no object or active fetch needs. This is the default for tagged stores. |
 
-`count`, `kill` and `on` require `tags=`. Purge acknowledgement still uses the normal synchronised history write; it does not wait for a walker pass. Keep the [VCL freshness checks](disk-tags.md#configure-tags) in every mode.
+`count`, `kill` and `on` require `tags=`. Purge acknowledgement still uses the normal history write; it does not wait for a walker pass. Keep the [VCL freshness checks](disk-tags.md#configure-tags) in every mode.
 
 Full cleanup adds history review and durability checks to object removal. In return, it can prevent the history limit from invalidating unrelated older objects. Choose `kill` only if retaining every distinct purge until a capacity trim is acceptable. Full cleanup can still reach that trim when old fetches, readers or storage failures prevent retirement.
 
@@ -44,7 +44,7 @@ An entry is eligible only when all these hold:
 - No fetch that reserved an ID before the purge is still running.
 - It is not the newest generation, which startup uses to validate the saved high-water mark.
 
-The pass takes its saved-record snapshot and examines pending sets under the same ordering lock, so a save moving between them cannot escape both checks. Before retiring entries, it also waits for all writes queued at pass start, including earlier deletes, and synchronises the WAL; with `wal=0` there is no log to synchronise, and the deletes and the removals reach disk together at the clean stop's flush, or the store is emptied. This prevents an old deleted object returning after a crash once its invalidation has been removed. A crash now empties the store at the next start in any case (see [the marker](persistence.md#the-marker)), so this ordering is a second line of defence. A failed synchronisation makes the next start empty the store, because after a failed `fsync` the kernel may have dropped writes that a later one would report as synced.
+The pass takes its saved-record snapshot and examines pending sets under the same ordering lock, so a save moving between them cannot escape both checks. Before retiring entries, it also waits for all writes queued at pass start, including earlier deletes. By default there is no log to synchronise, and the deletes and the removals reach disk together at the clean stop's flush, or the store is emptied; with `wal=1` the pass synchronises the WAL at this point. This prevents an old deleted object returning after a crash once its invalidation has been removed. A crash now empties the store at the next start in any case (see [the marker](persistence.md#the-marker)), so this ordering is a second line of defence. With `wal=1`, a failed synchronisation makes the next start empty the store, because after a failed `fsync` the kernel may have dropped writes that a later one would report as synced.
 
 History removals are written before they are applied in RAM. They do not require their own WAL synchronisation: losing a removal in a crash restores an unnecessary purge entry, which is safe. A scan error, malformed record, tracking-limit overflow, uncertain history, stopped or failing writer, failed synchronisation or failed removal write prevents further retirement. A stopped pass keeps any removals it already completed.
 
