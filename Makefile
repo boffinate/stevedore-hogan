@@ -103,6 +103,14 @@ ifeq ($(HOGAN_WAL_SUITE),0)
 DEBUG_DEFS	+= -DHOGAN_WAL_SUITE=0
 endif
 
+# HOGAN_EXPERIMENT_SUITE=<options> builds hogan for running the test suite
+# with those experimental options (docs/experiments.md), comma-separated,
+# as the defaults of every store. For testing only; see
+# scripts/docker-test.sh.
+ifneq ($(HOGAN_EXPERIMENT_SUITE),)
+DEBUG_DEFS	+= -DHOGAN_EXPERIMENT_SUITE='"$(HOGAN_EXPERIMENT_SUITE)"'
+endif
+
 # NOT_IN_A_VMOD: hogan links into vinyld like a built-in stevedore and
 # needs the same view of the private headers (VSC_main.h for worker stats).
 ALL_CFLAGS	:= $(CFLAGS) $(DEBUG_DEFS) -std=gnu11 -fPIC -pthread \

@@ -43,6 +43,10 @@ HOGAN_WAL_SUITE=0 HOGAN_DEBUG=0 scripts/docker-test.sh
 
 The build goes to `.work/hogan-nowal`, with `-production` or `-asan` before `-nowal` for those builds. Tests that set `sync=1`, which `wal=0` refuses, are skipped, and so are the tests listed in `WAL_ONLY` in `scripts/docker-test.sh`: those restore a store after `kill -9` with `test_restore_unclean=1` to check what the log brought back, or fail the walker's sync of the log. `hogan_nowal_*.vtc` test `wal=0` itself and run in every suite.
 
+## Experimental options
+
+Set `HOGAN_EXPERIMENT_SUITE` to a comma-separated list of [experimental options](experiments.md#running-the-test-suite-with-the-options-on) to build Hogan with them as the starting point of every store and run the suite with it. The build goes to the output directory of the other settings with `-experiments` added.
+
 ## Walker tests
 
 The normal tagged-store default is `walk=on`. Set `HOGAN_WALK_SUITE` to `off`, `count`, `kill` or `on` to override that default across the suite and exercise different cleanup modes:

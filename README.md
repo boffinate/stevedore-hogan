@@ -77,6 +77,8 @@ Sizes accept a byte count or a binary suffix: `16777216` and `16M` both mean 16 
 | `queue=<size>` | Smaller of `64M` and RAM size ÷ 8 | Limit on pending save-record bytes, for example `queue=32M`. Completed fetches wait when the queue is full. With `disk=`, this also limits the largest object saved. |
 | `linger=<microseconds>` | `1000` | Maximum wait to collect a fuller write batch. `linger=1000` means 1 ms; `linger=0` disables the wait. Range: `0`–`1000000`. |
 
+The parser also accepts experimental options (`wal_sync_once=`, `flush_threads=`, `small_memtable_div=`, `body_memtables=`, `read_filter=`, `read_pin_l0=`). They are for measurements only, are off unless set, and may change or go; see [experimental switches](docs/experiments.md).
+
 On a filesystem without direct I/O support, set both `direct_reads=0,direct_writes=0`. Hogan refuses incompatible `disk=` settings and reports the minimum disk target its reserve calculation allows. That minimum is a startup check, not a recommended operating size.
 
 ## Documentation and help

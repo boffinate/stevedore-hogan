@@ -1,0 +1,117 @@
+vtest "hogan: experimental options are checked, reach RocksDB, and keep a clean restart"
+
+# Values that make no sense are refused at start, as is wal_sync_once=1
+# on a store that keeps the write-ahead log.
+shell {
+	check() {
+		if out=$(timeout 20 vinyld -F -n ${tmpdir}/bad -a 127.0.0.1:0 \
+		    -b none -E ${libhogan} \
+		    -s "hogan=hogan,${tmpdir}/bad.db,16M,$1" 2>&1); then
+			echo "accepted: $1" >&2
+			exit 1
+		fi
+		if ! echo "$out" | grep -qF "$2"; then
+			echo "$1: expected \"$2\", got: $out" >&2
+			exit 1
+		fi
+	}
+	check flush_threads=0 "flush_threads must be 1 to 4"
+	check flush_threads=5 "flush_threads must be 1 to 4"
+	check flush_threads=two "flush_threads must be 1 to 4"
+	check flush_threads= "flush_threads must be 1 to 4"
+	check small_memtable_div=0 "small_memtable_div must be 1 to 64"
+	check small_memtable_div=65 "small_memtable_div must be 1 to 64"
+	check body_memtables=1 "body_memtables must be 2 to 8"
+	check body_memtables=9 "body_memtables must be 2 to 8"
+	check read_filter=21 "read_filter must be 0 to 20"
+	check read_filter=-1 "read_filter must be 0 to 20"
+	check read_filter=10M "read_filter must be 0 to 20"
+	check read_pin_l0=2 "read_pin_l0 must be 0 or 1"
+	check wal_sync_once=2 "wal_sync_once must be 0 or 1"
+	check wal=1,wal_sync_once=1 "wal_sync_once=1 needs wal=0"
+	check wal_sync_once=1,wal=1 "wal_sync_once=1 needs wal=0"
+}
+
+server s1 {
+	rxreq
+	txresp -body "kept"
+} -start
+
+# Values other than the ones the experiment suite build starts from, so
+# that this also shows a store's own options winning over those.
+vinyl v1 -jail "-jnone" -arg "-E${libhogan}" \
+    -arg "-shogan=hogan,${tmpdir}/h1,16M,memtable=16M,sst_index=fixed,wal=0,sync=0,wal_sync_once=1,flush_threads=3,small_memtable_div=2,body_memtables=4,read_filter=12,read_pin_l0=1" \
+    -vcl+backend { sub vcl_backend_response { set beresp.ttl = 1h; } } -start
+client c1 -connect ${v1_sock} {
+	txreq -url /kept
+	rxresp
+	expect resp.body == "kept"
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vinyl v1 -stop
+
+shell {
+	python3 -c '
+import configparser, glob
+p = configparser.ConfigParser()
+p.read(sorted(glob.glob("${tmpdir}/h1/OPTIONS-*"))[-1])
+q = chr(34)
+db = p["DBOptions"]
+assert db["max_background_flushes"] == "3", db["max_background_flushes"]
+assert db["max_background_compactions"] == "3", db["max_background_compactions"]
+cf = lambda n: p["CFOptions " + q + n + q]
+tb = lambda n: p["TableOptions/BlockBasedTable " + q + n + q]
+assert cf("body")["max_write_buffer_number"] == "4"
+assert cf("body")["write_buffer_size"] == str(16 << 20)
+for n in ("meta", "fixed", "tag_gen"):
+    assert cf(n)["write_buffer_size"] == str(8 << 20), (n, cf(n)["write_buffer_size"])
+    assert cf(n)["max_write_buffer_number"] == "2"
+# The default family keeps the buffer wal=0 gives it.
+assert cf("default")["write_buffer_size"] == str(2 << 20), cf("default")["write_buffer_size"]
+for n in ("default", "meta", "fixed", "body", "tag_gen"):
+    assert cf(n)["optimize_filters_for_hits"] == "true", n
+    # A filter policy made through the C API prints no bits per key.
+    assert tb(n)["filter_policy"] == "bloomfilter", (n, tb(n)["filter_policy"])
+    assert tb(n)["pin_l0_filter_and_index_blocks_in_cache"] == "true", n
+'
+}
+
+# The same store again: the sync at open meets a log that exists, and the
+# clean stop above lost nothing.
+vinyl v2 -jail "-jnone" -arg "-E${libhogan}" \
+    -arg "-shogan=hogan,${tmpdir}/h1,16M,memtable=16M,sst_index=fixed,wal=0,sync=0,wal_sync_once=1,flush_threads=3,small_memtable_div=2,body_memtables=4,read_filter=12,read_pin_l0=1" \
+    -vcl+backend { sub vcl_backend_response { set beresp.ttl = 1h; } } -start
+vinyl v2 -expect HOGAN.hogan.c_restored == 1
+client c2 -connect ${v2_sock} {
+	txreq -url /kept
+	rxresp
+	expect resp.body == "kept"
+} -run
+vinyl v2 -expect MAIN.backend_req == 0
+vinyl v2 -stop
+
+# Each switch spelled as off, with the log on.
+vinyl v3 -jail "-jnone" -arg "-E${libhogan}" \
+    -arg "-shogan=hogan,${tmpdir}/h3,16M,memtable=16M,wal=1,wal_sync_once=0,read_filter=0,read_pin_l0=0,flush_threads=1,small_memtable_div=8,body_memtables=3" \
+    -vcl { backend none none; } -start
+vinyl v3 -stop
+
+shell {
+	python3 -c '
+import configparser, glob
+p = configparser.ConfigParser()
+p.read(sorted(glob.glob("${tmpdir}/h3/OPTIONS-*"))[-1])
+q = chr(34)
+db = p["DBOptions"]
+assert db["max_background_flushes"] == "1" and db["max_background_compactions"] == "3"
+cf = lambda n: p["CFOptions " + q + n + q]
+tb = lambda n: p["TableOptions/BlockBasedTable " + q + n + q]
+assert cf("body")["max_write_buffer_number"] == "3"
+for n in ("meta", "fixed", "tag_gen"):
+    assert cf(n)["write_buffer_size"] == str(2 << 20), (n, cf(n)["write_buffer_size"])
+for n in ("default", "meta", "fixed", "body", "tag_gen"):
+    assert cf(n)["optimize_filters_for_hits"] == "false", n
+    assert tb(n)["filter_policy"] == "nullptr", (n, tb(n)["filter_policy"])
+    assert tb(n)["pin_l0_filter_and_index_blocks_in_cache"] == "false", n
+'
+}

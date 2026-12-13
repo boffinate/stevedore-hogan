@@ -41,6 +41,15 @@
 #                       -nowal for those builds, -walk-* after it), and run
 #                       the suite less the tests that need the write-ahead
 #                       log (see WAL_ONLY below). For testing only.
+#   HOGAN_EXPERIMENT_SUITE  comma-separated experimental options
+#                       (docs/experiments.md), for example
+#                       "flush_threads=2,read_filter=10", to build hogan
+#                       with them as the defaults of every store, into the
+#                       output directory of the other settings with
+#                       -experiments added. A store's own options still
+#                       win, and wal_sync_once=1 applies only to stores
+#                       that run with wal=0. For testing only.
+#   HOGAN_CONTAINER     name for the test container (default: Docker's)
 #   HOGAN_REBUILD_VINYL set to 1 to discard the cached Vinyl build
 #   HOGAN_IMAGE         image to use (default: see scripts/docker-image.sh)
 #   HOGAN_SHELL         set to 1 to get a shell in the container instead
@@ -86,7 +95,7 @@ if [ "${HOGAN_SHELL:-0}" = 1 ]; then
 	    -v "$HOGAN_DIR:/hogan" -w /hogan "$IMAGE" bash
 fi
 
-exec docker run --rm \
+exec docker run --rm ${HOGAN_CONTAINER:+--name "$HOGAN_CONTAINER"} \
     --label ai.ephemeral=true \
     -v "$HOGAN_DIR:/hogan" \
     -w /hogan \
@@ -100,6 +109,7 @@ exec docker run --rm \
     -e HOGAN_WAL_FAULTS="${HOGAN_WAL_FAULTS:-0}" \
     -e HOGAN_WALK_SUITE="${HOGAN_WALK_SUITE:-}" \
     -e HOGAN_WAL_SUITE="${HOGAN_WAL_SUITE:-}" \
+    -e HOGAN_EXPERIMENT_SUITE="${HOGAN_EXPERIMENT_SUITE:-}" \
     -e HOGAN_DEBUG="${HOGAN_DEBUG:-1}" \
     -e HOGAN_REBUILD_VINYL="${HOGAN_REBUILD_VINYL:-0}" \
     "$IMAGE" sh -eu -c '
@@ -154,6 +164,15 @@ if [ -n "$HOGAN_WALK_SUITE" ]; then
 	fi
 fi
 
+if [ -n "$HOGAN_EXPERIMENT_SUITE" ]; then
+	if [ "$OUT" = /hogan ]; then
+		OUT=$W/hogan-experiments
+	else
+		OUT=$OUT-experiments
+	fi
+	echo "=== experiment suite: $HOGAN_EXPERIMENT_SUITE by default"
+fi
+
 SRC=$W/vinyl-src$SFX
 BLD=$W/vinyl-build$SFX
 PFX=$W/vinyl-prefix$SFX
@@ -197,12 +216,15 @@ if [ -n "$HOGAN_CFLAGS" ]; then
 	make -B -C /hogan VINYLSRC="$SRC" VINYLBUILD="$BLD" O="$OUT" \
 	    ROCKSDB="$ROCKSDB" HOGAN_DEBUG="$HOGAN_DEBUG" \
 	    HOGAN_WALK_SUITE="$HOGAN_WALK_SUITE" \
-	    HOGAN_WAL_SUITE="$HOGAN_WAL_SUITE" CFLAGS="$HOGAN_CFLAGS"
+	    HOGAN_WAL_SUITE="$HOGAN_WAL_SUITE" \
+	    HOGAN_EXPERIMENT_SUITE="$HOGAN_EXPERIMENT_SUITE" \
+	    CFLAGS="$HOGAN_CFLAGS"
 else
 	make -B -C /hogan VINYLSRC="$SRC" VINYLBUILD="$BLD" O="$OUT" \
 	    ROCKSDB="$ROCKSDB" HOGAN_DEBUG="$HOGAN_DEBUG" \
 	    HOGAN_WALK_SUITE="$HOGAN_WALK_SUITE" \
-	    HOGAN_WAL_SUITE="$HOGAN_WAL_SUITE"
+	    HOGAN_WAL_SUITE="$HOGAN_WAL_SUITE" \
+	    HOGAN_EXPERIMENT_SUITE="$HOGAN_EXPERIMENT_SUITE"
 fi
 
 if [ "$HOGAN_ASAN" = 1 ]; then

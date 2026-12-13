@@ -687,6 +687,27 @@ struct hogan_sc {
 	 * remain visible until their atomic save batch commits. */
 	char			*tags_header;
 	unsigned		sst_index;
+	/* Experimental options (docs/experiments.md). 0 is "not set" for each:
+	 * the RocksDB setting behind it is then left alone, so a store that
+	 * names none of them opens exactly as it did before they existed. */
+	/* Bloom filter bits per key for table files above the last level. */
+	unsigned		read_filter;
+	/* L0 index and filter blocks stay pinned in their table readers. */
+	unsigned		read_pin_l0;
+	/* With wal=0, one sync of the empty log at open. */
+	unsigned		wal_sync_once;
+	/* Flush threads; compactions keep the three that four jobs give. */
+	unsigned		flush_threads;
+	/* What memtable= is divided by for the buffers of meta, fixed and
+	 * tag_gen. */
+	unsigned		small_memtable_div;
+	/* Full body memtables waiting for a flush before writes stop. */
+	unsigned		body_memtables;
+#ifdef HOGAN_EXPERIMENT_SUITE
+	/* wal_sync_once came from the suite's defaults, not from the store's
+	 * own options. */
+	unsigned		suite_wal_sync_once;
+#endif
 	unsigned		tag_max_count;
 	size_t			tag_max_bytes;
 	uint64_t		tag_pending_bytes;
@@ -6895,6 +6916,22 @@ hogan_disk_floor(uint64_t memtable)
 	return ((4 << 20) + wal + (256 << 10));
 }
 
+extern char **environ;
+
+/* Experimental: RocksDB settings no storage option reaches, read from
+ * HOGAN_X_* in the environment (docs/experiments.md). Unset or empty
+ * leaves the setting as it is. The values are not checked. */
+static long
+hogan_x(const char *name, long dflt)
+{
+	const char *v;
+
+	v = getenv(name);
+	if (v == NULL || *v == '\0')
+		return (dflt);
+	return (strtol(v, NULL, 0));
+}
+
 static void
 hogan_db_open(struct hogan_sc *sc)
 {
@@ -6906,9 +6943,10 @@ hogan_db_open(struct hogan_sc *sc)
 	const char *k, *v;
 	size_t kl, vl;
 	char *err = NULL, mkey[8];
+	char **xe;
 	uint64_t mark = 0, history_floor = 0, history_max = 0;
 	int have_floor = 0, have_high = 0;
-	size_t logsz;
+	size_t logsz, small;
 	unsigned u;
 	int i;
 
@@ -6920,16 +6958,41 @@ hogan_db_open(struct hogan_sc *sc)
 	if (sc->sst_index == 2)
 		rocksdb_block_based_options_set_index_type(sc->bbto,
 		    rocksdb_block_based_table_index_type_two_level_index_search);
+	if (sc->read_filter > 0)
+		rocksdb_block_based_options_set_filter_policy(sc->bbto,
+		    rocksdb_filterpolicy_create_bloom_full(sc->read_filter));
+	if (sc->read_pin_l0)
+		rocksdb_block_based_options_set_pin_l0_filter_and_index_blocks_in_cache(
+		    sc->bbto, 1);
 
 	sc->dbopt = rocksdb_options_create();
 	rocksdb_options_set_create_if_missing(sc->dbopt, 1);
 	rocksdb_options_set_create_missing_column_families(sc->dbopt, 1);
 	rocksdb_options_increase_parallelism(sc->dbopt, 4);
 	rocksdb_options_set_max_background_jobs(sc->dbopt, 4);
-	rocksdb_options_set_enable_pipelined_write(sc->dbopt, 1);
+	if (sc->flush_threads > 0) {
+		/* Setting only one of the two would drop the other to 1
+		 * (GetBGJobLimits()); three compactions is what four jobs give. */
+		rocksdb_options_set_max_background_flushes(sc->dbopt,
+		    (int)sc->flush_threads);
+		rocksdb_options_set_max_background_compactions(sc->dbopt, 3);
+	}
+	if (hogan_x("HOGAN_X_BYTES_PER_SYNC", 0) > 0)
+		rocksdb_options_set_bytes_per_sync(sc->dbopt,
+		    (uint64_t)hogan_x("HOGAN_X_BYTES_PER_SYNC", 0));
+	if (hogan_x("HOGAN_X_FILE_BUFFER", 0) > 0)
+		rocksdb_options_set_writable_file_max_buffer_size(sc->dbopt,
+		    (uint64_t)hogan_x("HOGAN_X_FILE_BUFFER", 0));
+	rocksdb_options_set_enable_pipelined_write(sc->dbopt,
+	    (unsigned char)hogan_x("HOGAN_X_PIPELINED", 1));
 	rocksdb_options_set_max_total_wal_size(sc->dbopt, 4 * sc->memtable);
 	rocksdb_options_set_max_open_files(sc->dbopt, sc->max_open_files);
 	rocksdb_options_set_block_based_table_factory(sc->dbopt, sc->bbto);
+	/* Most reads of a live object find its key in the last level, so a
+	 * filter there would only cost RAM. The filters that matter are those
+	 * of the newer files, which hold a small share of the keys. */
+	if (sc->read_filter > 0)
+		rocksdb_options_set_optimize_filters_for_hits(sc->dbopt, 1);
 	/* DB-wide: rocksdb_open_column_families() takes it from dbopt. Set
 	 * before meta and body are copied so their options agree. */
 	rocksdb_options_set_use_direct_reads(sc->dbopt,
@@ -6958,12 +7021,15 @@ hogan_db_open(struct hogan_sc *sc)
 		rocksdb_options_set_max_write_buffer_number(sc->defaultopt, 2);
 	}
 
+	small = sc->memtable /
+	    (sc->small_memtable_div > 0 ? sc->small_memtable_div : 8);
+
 	sc->metaopt = rocksdb_options_create_copy(sc->dbopt);
-	rocksdb_options_set_write_buffer_size(sc->metaopt, sc->memtable / 8);
+	rocksdb_options_set_write_buffer_size(sc->metaopt, small);
 	rocksdb_options_set_max_write_buffer_number(sc->metaopt, 2);
 
 	sc->fixedopt = rocksdb_options_create_copy(sc->dbopt);
-	rocksdb_options_set_write_buffer_size(sc->fixedopt, sc->memtable / 8);
+	rocksdb_options_set_write_buffer_size(sc->fixedopt, small);
 	rocksdb_options_set_max_write_buffer_number(sc->fixedopt, 2);
 	if (sc->sst_index == 1) {
 		rocksdb_block_based_table_options_t *fixed_bbto;
@@ -6975,6 +7041,12 @@ hogan_db_open(struct hogan_sc *sc)
 		rocksdb_block_based_options_set_cache_index_and_filter_blocks(fixed_bbto, 1);
 		rocksdb_block_based_options_set_index_type(fixed_bbto,
 		    rocksdb_block_based_table_index_type_two_level_index_search);
+		if (sc->read_filter > 0)
+			rocksdb_block_based_options_set_filter_policy(fixed_bbto,
+			    rocksdb_filterpolicy_create_bloom_full(sc->read_filter));
+		if (sc->read_pin_l0)
+			rocksdb_block_based_options_set_pin_l0_filter_and_index_blocks_in_cache(
+			    fixed_bbto, 1);
 		sc->fixedcfopt = rocksdb_options_create_copy(sc->fixedopt);
 		rocksdb_options_set_block_based_table_factory(sc->fixedcfopt, fixed_bbto);
 		rocksdb_block_based_options_destroy(fixed_bbto);
@@ -6982,10 +7054,24 @@ hogan_db_open(struct hogan_sc *sc)
 
 	sc->bodyopt = rocksdb_options_create_copy(sc->dbopt);
 	rocksdb_options_set_write_buffer_size(sc->bodyopt, sc->memtable);
-	rocksdb_options_set_max_write_buffer_number(sc->bodyopt, 3);
+	rocksdb_options_set_max_write_buffer_number(sc->bodyopt,
+	    sc->body_memtables > 0 ? (int)sc->body_memtables : 3);
+	if (hogan_x("HOGAN_X_BODY_MERGE", 0) > 0)
+		rocksdb_options_set_min_write_buffer_number_to_merge(sc->bodyopt,
+		    (int)hogan_x("HOGAN_X_BODY_MERGE", 0));
+	if (hogan_x("HOGAN_X_BODY_TARGET_FILE", 0) > 0)
+		rocksdb_options_set_target_file_size_base(sc->bodyopt,
+		    (uint64_t)hogan_x("HOGAN_X_BODY_TARGET_FILE", 0));
+	if (hogan_x("HOGAN_X_BODY_L0_TRIGGER", 0) > 0)
+		rocksdb_options_set_level0_file_num_compaction_trigger(
+		    sc->bodyopt, (int)hogan_x("HOGAN_X_BODY_L0_TRIGGER", 0));
+	if (hogan_x("HOGAN_X_BLOB_FILE_BUFFER", 0) > 0)
+		rocksdb_options_set_blob_file_writable_file_max_buffer_size(
+		    sc->bodyopt, (uint64_t)hogan_x("HOGAN_X_BLOB_FILE_BUFFER", 0));
 	rocksdb_options_set_enable_blob_files(sc->bodyopt, 1);
 	rocksdb_options_set_min_blob_size(sc->bodyopt, sc->min_blob);
-	rocksdb_options_set_blob_file_size(sc->bodyopt, 256 << 20);
+	rocksdb_options_set_blob_file_size(sc->bodyopt,
+	    (uint64_t)hogan_x("HOGAN_X_BLOB_FILE_SIZE", 256 << 20));
 	rocksdb_options_set_blob_compression_type(sc->bodyopt,
 	    rocksdb_no_compression);
 	rocksdb_options_set_enable_blob_gc(sc->bodyopt,
@@ -7007,6 +7093,21 @@ hogan_db_open(struct hogan_sc *sc)
 	if (err != NULL) {
 		hogan_open_error(sc, err);
 		WRONG("hogan: cannot open RocksDB");
+	}
+	/* The command line shows the experimental options; the environment
+	 * is in no evidence unless it is logged. */
+	for (xe = environ; *xe != NULL; xe++)
+		if (!strncmp(*xe, "HOGAN_X_", 8))
+			fprintf(stderr, "hogan: experimental setting %s\n", *xe);
+	if (sc->wal_sync_once) {
+		/* RocksDB fsyncs the log directory before every flush until one
+		 * sync of the current log has marked it synced
+		 * (DBImpl::SyncWalImpl(), DBImpl::MarkLogsSynced()); with wal=0
+		 * nothing else ever does, and the log never rolls. */
+		AZ(sc->wal);
+		rocksdb_flush_wal(sc->db, 1, &err);
+		if (err != NULL)
+			WRONG("hogan: cannot sync the empty log");
 	}
 	sc->cf_default = cfh[0];
 	sc->cf_meta = cfh[1];
@@ -7840,6 +7941,90 @@ hogan_isdigit(char c)
 	return (c >= '0' && c <= '9');
 }
 
+/* The experimental options (docs/experiments.md). Returns 0 when arg is
+ * not one of them. Otherwise 1, with *ep set to what is wrong with the
+ * value, or to NULL once the value is stored. */
+static int
+hogan_experiment_arg(struct hogan_sc *sc, const char *arg, const char **ep)
+{
+	const char *v, *e;
+	unsigned *dst, lo, hi;
+	unsigned long lu;
+	char *p;
+
+	if (!strncmp(arg, "read_filter=", 12)) {
+		v = arg + 12;
+		dst = &sc->read_filter;
+		lo = 0;
+		hi = 20;
+		e = "read_filter must be 0 to 20 (Bloom filter bits per key)";
+	} else if (!strncmp(arg, "read_pin_l0=", 12)) {
+		v = arg + 12;
+		dst = &sc->read_pin_l0;
+		lo = 0;
+		hi = 1;
+		e = "read_pin_l0 must be 0 or 1";
+	} else if (!strncmp(arg, "wal_sync_once=", 14)) {
+		v = arg + 14;
+		dst = &sc->wal_sync_once;
+		lo = 0;
+		hi = 1;
+		e = "wal_sync_once must be 0 or 1";
+	} else if (!strncmp(arg, "flush_threads=", 14)) {
+		v = arg + 14;
+		dst = &sc->flush_threads;
+		lo = 1;
+		hi = 4;
+		e = "flush_threads must be 1 to 4";
+	} else if (!strncmp(arg, "small_memtable_div=", 19)) {
+		v = arg + 19;
+		dst = &sc->small_memtable_div;
+		lo = 1;
+		hi = 64;
+		e = "small_memtable_div must be 1 to 64";
+	} else if (!strncmp(arg, "body_memtables=", 15)) {
+		/* RocksDB raises 1 to 2 itself; each one more is another
+		 * memtable= of RAM outside the RAM size. */
+		v = arg + 15;
+		dst = &sc->body_memtables;
+		lo = 2;
+		hi = 8;
+		e = "body_memtables must be 2 to 8";
+	} else
+		return (0);
+	errno = 0;
+	lu = strtoul(v, &p, 10);
+	if (errno == 0 && hogan_isdigit(v[0]) && *p == '\0' && lu >= lo &&
+	    lu <= hi) {
+		*dst = (unsigned)lu;
+		e = NULL;
+	}
+	*ep = e;
+	return (1);
+}
+
+#ifdef HOGAN_EXPERIMENT_SUITE
+/* The build for running the test suite with experimental options switched
+ * on (scripts/docker-test.sh, HOGAN_EXPERIMENT_SUITE) starts every store
+ * from that list; the store's own options, read after it, still win. */
+static void
+hogan_experiment_suite(struct hogan_sc *sc, const char *name)
+{
+	char buf[256], *arg, *save;
+	const char *e;
+
+	bprintf(buf, "%s", HOGAN_EXPERIMENT_SUITE);
+	for (arg = strtok_r(buf, ",", &save); arg != NULL;
+	    arg = strtok_r(NULL, ",", &save)) {
+		e = NULL;
+		if (!hogan_experiment_arg(sc, arg, &e) || e != NULL)
+			ARGV_ERR("(-s%s) HOGAN_EXPERIMENT_SUITE: \"%s\" is not "
+			    "a valid experimental option\n", name, arg);
+	}
+	sc->suite_wal_sync_once = sc->wal_sync_once;
+}
+#endif
+
 static void v_matchproto_(storage_init_f)
 hogan_init(struct stevedore *parent, int ac, char * const *av)
 {
@@ -7893,6 +8078,9 @@ hogan_init(struct stevedore *parent, int ac, char * const *av)
 		    av[1]);
 	sc->mem_max = u;
 
+#ifdef HOGAN_EXPERIMENT_SUITE
+	hogan_experiment_suite(sc, parent->name);
+#endif
 	for (i = 2; i < ac; i++) {
 		arg = av[i];
 		if (!strncmp(arg, "memtable=", 9)) {
@@ -7936,6 +8124,11 @@ hogan_init(struct stevedore *parent, int ac, char * const *av)
 				sc->sst_index = 2;
 			else
 				e = "sst_index must be binary, fixed or partitioned";
+		} else if (hogan_experiment_arg(sc, arg, &e)) {
+#ifdef HOGAN_EXPERIMENT_SUITE
+			if (!strncmp(arg, "wal_sync_once=", 14))
+				sc->suite_wal_sync_once = 0;
+#endif
 		} else if (!strncmp(arg, "tag_history=", 12)) {
 			errno = 0;
 			u = strtoumax(arg + 12, &p, 10);
@@ -8410,6 +8603,17 @@ hogan_init(struct stevedore *parent, int ac, char * const *av)
 	if (sc->sync && !sc->wal)
 		ARGV_ERR("(-s%s) sync=1 needs wal=1: with wal=0 there is no "
 		    "write-ahead log to synchronise\n", parent->name);
+#ifdef HOGAN_EXPERIMENT_SUITE
+	/* Most of the suite's stores keep the log; the suite's default is
+	 * dropped there, where a store's own wal_sync_once=1 is refused. */
+	if (sc->suite_wal_sync_once && sc->wal)
+		sc->wal_sync_once = 0;
+#endif
+	/* With the log in use, every new log file puts RocksDB's directory
+	 * sync back, so one sync at open would last only until the first
+	 * memtable switch. */
+	if (sc->wal_sync_once && sc->wal)
+		ARGV_ERR("(-s%s) wal_sync_once=1 needs wal=0\n", parent->name);
 	if (sc->tag_readiness_required && sc->tags_header == NULL)
 		ARGV_ERR("(-s%s) readiness=required needs tags=\n", parent->name);
 	if (sc->walk_set && sc->walk != HOGAN_WALK_OFF && sc->tags_header == NULL)

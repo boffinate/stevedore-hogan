@@ -17,6 +17,7 @@ Start with the [project README](../README.md) for an introduction, a launch exam
 
 - [Storage format](storage-format.md): records, object IDs, restoration and format compatibility.
 - [Testing and fault injection](testing.md): debug switches and WAL error fixtures.
+- [Experimental switches](experiments.md): unsupported storage options and environment variables for measuring write-path and read-path changes.
 - [Checking a stopped database](cleanup-verifier.md): compare stored objects and purge history with an independent record of expected contents.
 
 ## Test and benchmark records
