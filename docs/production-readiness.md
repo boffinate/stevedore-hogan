@@ -4,7 +4,7 @@ A tagged cache can miss invalidations while it is stopped. It can also encounter
 
 Use it when an application relies on [tag invalidation](disk-tags.md) for freshness. Hogan provides durable purge acknowledgements and a local readiness check. Your application or controller must retain invalidations, deliver them to every serving node and coordinate recovery with origin changes.
 
-A named single-store laboratory profile passed [qualification tests](qualification.md). That establishes the recorded component behaviour, not readiness of an arbitrary application deployment. Tags remain experimental outside that profile.
+Tags remain experimental. Validate freshness, recovery, capacity and latency with your application and storage settings before deployment. Regression tests do not establish a production capacity or latency guarantee.
 
 ## Freshness and caller responsibilities
 
@@ -24,7 +24,7 @@ Enable startup quarantine on the tagged store:
 -s hogan=hogan,/var/lib/hogan,512M,tags=X-Cache-Tags,readiness=required
 ```
 
-This is a readiness example, not a complete capacity configuration. See [sizing](memory.md) and the [measured profile](qualification.md#tested-profile).
+This is a readiness example, not a complete capacity configuration. See [memory sizing](memory.md) and [storage limits](storage-limits.md).
 
 Each new Vinyl child gets a unique 128-bit *incarnation*, identifying that particular child process, and starts with `g_tag_startup_unready=1`. Cached delivery, fetch reservations and reusable publication remain blocked. Purges are still accepted so a controller can replay them during restoration.
 
@@ -82,8 +82,8 @@ See [monitoring](monitoring.md) and [stopped-store auditing](cleanup-verifier.md
 
 ## Upgrades, rollback and rollout
 
-Pin Hogan, its VMOD, Vinyl, RocksDB and the serving VCL together. The supported deployment profile uses one persistent Hogan store per child and `sst_index=fixed`. Record effective storage options, including `walk=`, tag limits, process-memory allowance, disk reserve and filesystem/device assumptions for your own profile. The historical qualification ran without the walker (`walk=off`) and with the write-ahead log synchronised on every batch (`sync=1`, which now needs `wal=1` beside it); its results do not qualify the new default cleanup behaviour or the default of running without the log. See [background cleanup](background-cleanup.md) before enabling a different profile.
+Pin Hogan, its VMOD, Vinyl, RocksDB and the serving VCL together. Use one persistent Hogan store per child. Record storage options, tag limits, process-memory allowance, disk reserve and filesystem assumptions for your deployment. Test the selected `walk=` and `wal=` settings explicitly; results from another configuration do not establish their behavior. See [background cleanup](background-cleanup.md) and [persistence](persistence.md).
 
 For an upgrade, interrupted handoff, snapshot restore or rollback, preserve acknowledged invalidations or start empty and refill from the authoritative origin. Never serve a snapshot predating a purge without replay. Rehearse origin refill load, disk-space needs, node removal and bypass before rollout. See [format compatibility](storage-format.md#compatibility).
 
-Process-crash tests do not establish power-loss durability. Run storage-loss tests only on a disposable device or VM. The [qualification record](qualification.md) distinguishes the tested software write-loss model from physical SSD power-loss assumptions.
+Process-crash tests do not establish physical power-loss behavior. Validate your filesystem and device assumptions separately.

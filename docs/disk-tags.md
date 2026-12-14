@@ -138,4 +138,4 @@ The disk reserve includes tag-history write buffers, pending-publication space a
 | `reconcile(store, incarnation)` | In a separately loaded control VCL’s `vcl_init`, clear startup quarantine for that child after external replay or an empty rebuild. It cannot clear an ambiguous-write block. |
 | `object_id()` | In `vcl_hit` or `vcl_deliver`, get the selected Hogan object’s decimal ID, or null outside Hogan. Useful for audits; it proves a reservation, not a completed save. |
 
-See [implementation validation](tag-validation.md), [benchmark results](generational-tags-acceptance.md) and [lookup performance](generational-tags-hit-cost.md) for the evidence and its limits.
+See [testing and fault injection](testing.md) for regression tests and failure fixtures, and [deployment and recovery](production-readiness.md) for application responsibilities.

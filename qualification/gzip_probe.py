@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""Eight-key gzip handoff probe for the frozen Hogan production tuple.
-
-Run inside the frozen production image. It is evidence collection, not a
-BlobDB-compression experiment.
-"""
+"""Check gzip delivery and stored bytes for eight keys inside Docker."""
 import argparse
 import gzip
 import hashlib

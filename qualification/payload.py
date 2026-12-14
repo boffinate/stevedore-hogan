@@ -1,4 +1,4 @@
-"""Deterministic compressed bodies for the 3M qualification handoff probe."""
+"""Deterministic compressed bodies for the gzip handoff probe."""
 
 import gzip
 import hashlib

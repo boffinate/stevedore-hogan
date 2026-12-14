@@ -8,7 +8,7 @@ The default is `walk=on` with `tags=`, and `walk=off` without tags. Append the o
 -s hogan=hogan,/var/lib/hogan,2G,tags=X-Cache-Tags,walk=on
 ```
 
-The historical [deployment qualification](qualification.md) ran without this walker. Its measurements do not establish the performance or capacity of the new cleanup modes.
+Measure cleanup throughput, memory use and foreground latency with your workload before choosing a mode or capacity target.
 
 ## Choose a mode
 

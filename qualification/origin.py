@@ -1,8 +1,4 @@
-"""Base classes for the qualification drivers' test origins.
-
-The measurements behind each setting are in the workspace record
-investigations/20261208-hogan-origin-refill-delay/report.md.
-"""
+"""Base classes for test origins used by the gzip probe."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
