@@ -4,7 +4,7 @@ Hogan is a persistent storage backend (a *stevedore*) for [Vinyl Cache](https://
 
 Use Hogan when you want a cache larger than RAM and want to reuse cached content after a restart. The RAM size controls the memory used for cached bodies and headers; RocksDB buffers, object bookkeeping and Vinyl itself need additional memory.
 
-Hogan also supports optional tag-based invalidation: an origin can label responses with tags such as `product-123`, and a purge invalidates every older object with that tag, including objects on disk. Tags are experimental and disabled by default. See [tag invalidation](docs/disk-tags.md) for setup and [deployment and recovery](docs/production-readiness.md) before relying on it for freshness.
+Hogan also supports optional tag-based invalidation: an origin can label responses with tags such as `product-123`, and a purge invalidates every older object with that tag, including objects on disk. Tags are extensively tested and disabled by default. See [enabling tags](#enable-tags) for the requirements and [tag invalidation](docs/disk-tags.md) for the complete setup.
 
 ## Build
 
@@ -48,6 +48,19 @@ Call `hogan.stale()` after any changes to `resp.status`, `ETag` or `Last-Modifie
 
 Two more calls protect the store around a restart. `hogan.stopping()` lets the VCL close client connections once a stop has begun, without which a stop under traffic is killed after 60 seconds and the store is emptied. `hogan.purged()` makes a URL purge hold when it arrives while the store is still loading. See [stopping a cache that is in use](docs/persistence.md#stopping-a-cache-that-is-in-use) and [URL purges during restoration](docs/persistence.md#url-purges-during-restoration).
 
+## Enable tags
+
+Tags require an origin header and VCL integration, so each store enables them explicitly:
+
+1. Use the matching patched Vinyl, Hogan extension and Hogan VMOD from the [Docker build](docs/building.md).
+2. Choose a response header, such as `X-Cache-Tags`, have the origin populate it, and add `tags=X-Cache-Tags` to the store options. Preserve that header in the stored response.
+3. Import the Hogan VMOD. Call `hogan.begin_fetch("hogan")` in `vcl_backend_fetch` before origin access, and `hogan.stale()` in both `vcl_hit` and `vcl_deliver`. Keep the `vcl_backend_refresh` disk-read check shown above. Use your store name in place of `"hogan"`.
+4. Configure an authorised purge route that calls `hogan.invalidate(store, tag)`. Acknowledge a purge only when the call succeeds. For production recovery, use `readiness=required` with a controller that retains invalidations, replays them and confirms readiness for each new child, following [deployment and recovery](docs/production-readiness.md).
+
+Setting `tags=` alone is insufficient: tagged responses without a successful fetch reservation cannot be reused. The [complete VCL example](docs/disk-tags.md#configure-tags) shows the required calls and a restricted purge route.
+
+Enabling tags on an existing database clears cached objects before restoration, so plan for a refill from the origin. Tag history, pending memberships and background cleanup also need resources beyond the configured cache RAM size; see [tag storage and memory](docs/disk-tags.md#storage-and-memory).
+
 ## Options
 
 Append comma-separated options after the RAM size, for example:
@@ -67,7 +80,7 @@ Sizes accept a byte count or a binary suffix: `16777216` and `16M` both mean 16 
 | `tags=<header>` | Disabled | Read invalidation tags from this response header, for example `tags=X-Cache-Tags`. Requires the [tag VCL setup](docs/disk-tags.md#configure-tags). |
 | `tag_history=<count>` | Object cap, or `1048576` if no cap | Maximum distinct purged tags remembered, for example `tag_history=2000000`. Trimming a full history also invalidates unrelated older objects. Memory grows with the history retained. See [history limits](docs/disk-tags.md#history-limits). |
 | `readiness=legacy\|required` | `legacy` | With `required`, a tagged store cannot serve cached content after startup until a trusted controller confirms recovery. Requires `tags=` and the [recovery procedure](docs/production-readiness.md). |
-| `walk=off\|count\|kill\|on` | `kill` with tags; `off` without | Background cleanup after purges. `kill` removes invalidated objects; `on` also removes purge-history entries no object needs. `count` reports what a pass finds without changing the store. All active modes require `tags=`. See [background cleanup](docs/background-cleanup.md). |
+| `walk=off\|count\|kill\|on` | `on` with tags; `off` without | Background cleanup after purges. `kill` removes invalidated objects; `on` also removes purge-history entries no object needs. `count` reports what a pass finds without changing the store. All active modes require `tags=`. See [background cleanup](docs/background-cleanup.md). |
 | `sync=0\|1` | `0` | `1` synchronises the write-ahead log on every ordinary write batch. It needs `wal=1`: with the default `wal=0` there is no log to synchronise, and `sync=1` without `wal=1` is refused at start. Saves still wait in a memory queue first. A crash empties the store either way, so `1` buys nothing a restart can use. See [durability](docs/persistence.md). |
 | `wal=0\|1` | `0` | `0` writes nothing of the run to RocksDB's write-ahead log, tag purges included: everything waits in the memtables, and a clean stop flushes them before it removes the marker. Bodies reach the disk once instead of twice. `1` writes everything to the log first, and tag purges synchronise it before reporting success. See [the write-ahead log](docs/persistence.md#the-write-ahead-log). |
 | `wal_sync_once=0\|1` | `1` with `wal=0` | `1` synchronises the empty write-ahead log once when the store opens. RocksDB otherwise synchronises the log's directory before every memtable flush, for as long as the log has never been synchronised. Has no use with `wal=1`, where it is off and `1` is refused. |
@@ -83,7 +96,7 @@ Sizes accept a byte count or a binary suffix: `16777216` and `16M` both mean 16 
 | `queue=<size>` | Smaller of `64M` and RAM size ÷ 8 | Limit on pending save-record bytes, for example `queue=32M`. Completed fetches wait when the queue is full. With `disk=`, this also limits the largest object saved. |
 | `linger=<microseconds>` | `1000` | Maximum wait to collect a fuller write batch. `linger=1000` means 1 ms; `linger=0` disables the wait. Range: `0`–`1000000`. |
 
-The parser also accepts two experimental options, `body_memtables=` and `read_pin_l0=`. They are for measurements only, are off unless set, and may change or go; see [experimental switches](docs/experiments.md), which also explains the defaults of `wal=`, `wal_sync_once=`, `flush_threads=`, `small_memtable_div=` and `read_filter=`.
+The parser also accepts two experimental options, `body_memtables=` and `read_pin_l0=`. They are for measurements only and may change or go. Their defaults are `3` and `0`, respectively; see [experimental switches](docs/experiments.md), which also explains the defaults of `wal=`, `wal_sync_once=`, `flush_threads=`, `small_memtable_div=` and `read_filter=`.
 
 On a filesystem without direct I/O support, set both `direct_reads=0,direct_writes=0`. Hogan refuses incompatible `disk=` settings and reports the minimum disk target its reserve calculation allows. That minimum is a startup check, not a recommended operating size.
 

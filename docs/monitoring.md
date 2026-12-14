@@ -6,7 +6,7 @@ Hogan exposes counters as `HOGAN.<store-name>.*`. The full definitions live in `
 
 | Signal | Meaning |
 |---|---|
-| `g_queue_items`, `g_queue_bytes` | Pending records and queued save-record bytes, including body, headers and metadata. Items include the batch being written; bytes leave the queue when the writer takes that batch. |
+| `g_queue_items`, `g_queue_bytes` | Pending records and queued save-record bytes, including body, headers and metadata. Items include the batch being written; bytes leave the queue after the writer copies the saves into its batch, before the database write. |
 | `c_queue_wait` | Completed fetches that waited for queue space. |
 | `c_batch`, `c_batch_full`, `c_linger_timeout`, `c_linger_cut` | Batches and how their collection wait ended. |
 | `c_cancel`, `c_copy_wait` | Saves cancelled before writing, including tagged objects expired or invalidated during copying; frees that waited while the writer copied an object. |
@@ -21,7 +21,8 @@ Hogan exposes counters as `HOGAN.<store-name>.*`. The full definitions live in `
 
 | Signal | Meaning |
 |---|---|
-| `g_stub`, `g_ondisk` | Objects held only as stubs; all saved objects. Stubs are included in `g_ondisk`. |
+| `g_stub`, `g_ondisk` | Objects held only as stubs; saved objects whose bodies are only on disk, including those with resident headers. Stubs are included in `g_ondisk`. |
+| `g_resident` | Saved objects whose bodies are resident in RAM. Together with `g_ondisk`, this counts the saved-object population. |
 | `c_attr_evict`, `c_attr_reload`, `c_attr_reload_body` | Whole-object RAM evictions, stub reloads and reloads that included the body. The latter also count in `c_reload`. |
 | `c_overcommit`, `g_overcommit_bytes`, `c_reclaim` | Reloads beyond the RAM target, current excess bytes and writer reclamation passes. |
 | `c_placeholder`, `c_body_read_fail`, `c_reload_fail` | Failed header reloads turned into placeholders; failed body-only reloads; total reload failures. The first two also count in the total. |

@@ -2,9 +2,9 @@
 
 A tagged cache can miss invalidations while it is stopped. It can also encounter a write error without knowing whether the purge reached disk. This guide explains how to keep that cache out of service until it is safe to reuse its saved objects.
 
-Use it when an application relies on [tag invalidation](disk-tags.md) for freshness. Hogan provides durable purge acknowledgements and a local readiness check. Your application or controller must retain invalidations, deliver them to every serving node and coordinate recovery with origin changes.
+Use it when an application relies on [tag invalidation](disk-tags.md) for freshness. Hogan provides purge acknowledgements and a local readiness check. With the default `wal=0`, acknowledged history reaches disk at a flush or clean stop; any other stop makes the next start empty the store. With `wal=1`, each purge synchronises its history to the WAL before acknowledgement. Your application or controller must retain invalidations, deliver them to every serving node and coordinate recovery with origin changes.
 
-Tags remain experimental. Validate freshness, recovery, capacity and latency with your application and storage settings before deployment. Regression tests do not establish a production capacity or latency guarantee.
+Tags are extensively tested and disabled by default; see the [requirements for enabling tags](disk-tags.md#requirements-for-enabling-tags). Validate freshness, recovery, capacity and latency with your application and storage settings before deployment. Regression tests do not establish a production capacity or latency guarantee.
 
 ## Freshness and caller responsibilities
 

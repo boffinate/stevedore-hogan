@@ -411,7 +411,7 @@ def main():
     parser.add_argument('--walk', choices=WALK_MODES, default='off',
                         help='the strongest walk= setting any run of the store used '
                              '(default off, the strictest; a store with tags= and no '
-                             'walk= runs kill)')
+                             'walk= runs on)')
     args = parser.parse_args()
     if not args.describe and (args.ledger is None or not args.store_id):
         parser.error('--ledger and --store-id are required for an audit')

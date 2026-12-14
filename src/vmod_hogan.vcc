@@ -12,11 +12,16 @@ operation; a tagged response without a valid reservation cannot be reused.
 $Function BOOL invalidate(STRING store, STRING tag)
 
 Synchronously invalidate one exact, case-sensitive tag in the named store.
-Return true after the generation and any history floor change are WAL-synced
-and published. Purges can run during restoration. Final delivery decisions must
-call stale(); a response already being transmitted can finish. Return false on
-invalid arguments, admission refusal, exhausted IDs or failure. An ambiguous
-RocksDB error refuses further purges until reopening reconciles durable history.
+Return true after the generation and any history floor change are written
+and published. With the default wal=0 they reach disk at a flush or clean
+stop; any other stop makes the next start empty the store. With wal=1 they
+are WAL-synced before acknowledgement. Purges can run during restoration.
+Final delivery decisions must call stale(); a response already being
+transmitted can finish. Return false on invalid arguments, admission
+refusal, exhausted IDs or failure. An ambiguous
+RocksDB error fences cached service and further purges until the database
+reopens. The caller must retain the failed invalidation and reconcile it
+before returning the child to service.
 
 $Function BOOL ready(STRING store)
 
@@ -48,8 +53,8 @@ $Function BOOL stale()
 
 Return true when the current object is stale under the published history,
 its copied 304 publication was rejected, it is the placeholder left by a
-failed read, or its body could not be read back from disk. Call at the start
-of both vcl_hit and vcl_deliver, and restart when it returns true. The read
+failed read, or its body could not be read back from disk. Call in both
+vcl_hit and vcl_deliver, and restart when it returns true. The read
 failure cases apply to stores without tags as well. A delivery reads the
 object after vcl_hit, so the call in vcl_deliver is the one that catches
 them; the call in vcl_hit catches a read that failed during lookup.

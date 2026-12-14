@@ -21,11 +21,11 @@ The default memtable is one eighth of the RAM size, with a minimum of `16M` and 
 
 With tags enabled, the `tag_gen` buffers add up to another half of `memtable=`, two buffers of a quarter each. The purge-history table, temporary trim lists, object registry, pending tag sets and background-walker workspace also use memory outside the RAM size. Pending tags have a fixed 4,096-bucket directory, 32 KiB on 64-bit builds, plus live allocations counted by `g_tag_pending_bytes`. The directory stays allocated when that gauge returns to zero. See [tag storage and memory](disk-tags.md#storage-and-memory).
 
-The writer’s batch can hold up to `queue=` bytes of copied save records in addition to the queued objects. Budget for both.
+The writer’s batch can hold up to `queue=` bytes of copied save records in addition to the queued objects. Without `disk=`, a single save larger than `queue=` is allowed into an empty queue and can also make the batch exceed that size. Budget for both queued objects and copied records, including this exception.
 
 ## Purge history memory
 
-A tagged store’s history table starts at 1,024 slots of 24 bytes, or 24 KiB. It doubles before becoming more than three quarters full, up to the size needed for `tag_history=` entries. At the default limit of 1,048,576 entries, the largest table has 1,398,102 slots and uses about 33.6 MB. This allocation follows actual retained history rather than reserving the maximum at startup.
+A tagged store’s history table normally starts at 1,024 slots of 24 bytes, or 24 KiB; a small `tag_history=` limit reduces that initial size. It doubles before becoming more than three quarters full, up to the size needed for `tag_history=` entries. At the default limit of 1,048,576 entries, the largest table has 1,398,102 slots and uses about 33.6 MB. This allocation follows actual retained history rather than reserving the maximum at startup.
 
 With `walk=on`, the walker rebuilds the table smaller when occupancy falls below one eighth. It chooses a size at most one quarter full, so subsequent growth and shrinkage need a substantial change in population. Restart loads a table sized for the history then retained. `walk=kill` does not retire history or shrink it during operation.
 

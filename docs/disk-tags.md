@@ -2,7 +2,19 @@
 
 Tags let an origin group related cached responses. For example, a product page and its category listing can both carry `X-Cache-Tags: product-123`. Purging `product-123` makes older matching objects unusable, whether their bodies are in RAM or on disk. The next request fetches a fresh response from the origin. Tagged stores also remove invalidated objects in the background by default (`walk=on`).
 
-This feature is experimental and disabled by default. It needs the matching Hogan VMOD, patched Vinyl and VCL calls below. For a service that must remain fresh across restarts or missed purges, also use the [deployment and recovery procedure](production-readiness.md). A tag purge does not immediately free disk space.
+Tags are extensively tested and disabled by default. Coverage includes fetch and delivery races, origin 304 responses, restart recovery, storage failures and purge-history cleanup; see [testing and fault injection](testing.md). A tag purge does not immediately free disk space.
+
+## Requirements for enabling tags
+
+Each tagged store needs:
+
+- The matching patched Vinyl, Hogan extension and Hogan VMOD from the [Docker harness](building.md).
+- A chosen origin response header and the matching `tags=<header>` storage option. Preserve the header in the stored response so Hogan can read its tags.
+- VCL calls to reserve each fetch before origin access and check freshness at both hit selection and delivery. Setting `tags=` alone does not provide this integration; tagged responses without a successful reservation cannot be reused.
+- An authorised purge route that reports success only when `hogan.invalidate()` succeeds. Retain failed invalidations for retry or reconciliation.
+- For production recovery, `readiness=required` and a controller that retains invalidations, replays them and confirms readiness for each new child. Follow the [deployment and recovery procedure](production-readiness.md) to protect retained content across restarts and missed purges.
+
+Enabling tags on an existing database clears cached objects before restoration. Plan for that origin refill and for the additional [tag memory and cleanup work](#storage-and-memory). The configuration below shows the storage option, origin header and VCL calls together.
 
 ## Configure tags
 
@@ -14,7 +26,7 @@ vinyld -f /etc/vinyl/default.vcl \
     -s hogan=hogan,/var/lib/hogan,2G,tags=X-Cache-Tags
 ```
 
-The following VCL shows the tag calls and a purge route restricted to loopback callers. Merge the subroutines into your own VCL and adapt the access control to your deployment. It uses the default `readiness=legacy` for local experimentation; production recovery needs [required readiness](production-readiness.md#startup-and-replay).
+The following VCL shows the tag calls and a purge route restricted to loopback callers. Merge the subroutines into your own VCL and adapt the access control to your deployment. This basic example uses the default `readiness=legacy`; production recovery needs [required readiness](production-readiness.md#startup-and-replay) and its additional serving VCL checks.
 
 ```vcl
 import hogan from "/opt/hogan/lib/libvmod_hogan.so";

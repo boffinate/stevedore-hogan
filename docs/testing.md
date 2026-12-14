@@ -9,7 +9,7 @@ Use these only in disposable test stores. Paths must be absolute paths inside th
 | Option | Default | Behaviour |
 |---|---|---|
 | `test_read_fail=<n>` | off | the *n*th RocksDB read of a reload, counted from 1, fails as if RocksDB had returned an error. |
-| `test_tag_gen_gate=<path>` | off | hold the generation writer after it has published its conservative view but before sync while the file exists. |
+| `test_tag_gen_gate=<path>` | off | hold the generation writer after it has published its conservative view but before the history write while the file exists. With `wal=1`, this also precedes the WAL sync. |
 | `test_tag_gen_fail=<path>` | off | fail a generation batch before the RocksDB write, without publishing history. |
 | `test_tag_gen_ambiguous=<path>` | off | while `<path>` exists, report an ambiguous outcome after RocksDB accepts the batch; while `<path>.before` exists, report the same error without committing. Both fence cached service. |
 | `test_tag_save_fail=<path>` | off | while the file exists, fail tagged saves after their primary records and ID reservation enter the batch, exercising rollback. |
@@ -104,7 +104,7 @@ All switches below require a debug build. The defaults describe ordinary builds;
 | `test_walk_backlog=<count>` | `4096` | Pause removals above this writer-queue or expiry-inbox length; range 1–4,096. Requires `walk=kill` or `walk=on`. |
 | `test_walk_kill_id=<path>` | Disabled | Also try to kill up to sixteen decimal object IDs listed one per line. Requires `walk=kill` or `walk=on`. |
 | `test_walk_wait=<milliseconds>` | `30000` | Total pause and fence-wait allowance; range 1–30,000. Requires an active walker. |
-| `test_walk_sync_fail=<path>` | Disabled | While the file exists, fail the pre-retirement WAL sync without performing it. Requires `walk=on`. |
+| `test_walk_sync_fail=<path>` | Disabled | While the file exists, fail the pre-retirement WAL sync without performing it. Requires `walk=on`; the fault takes effect only with `wal=1`. |
 | `test_walk_retire_fail=<path>` | Disabled | While the file exists, fail the history-removal write without performing it. Requires `walk=on`. |
 | `test_stale_gate=<path>` | Disabled | Hold `stale()` after taking an object reference but before reading history; `<path>.held` signals the wait. |
 | `test_free_gate=<path>` | Disabled | Hold final free after queueing record deletion but before releasing pending tags; `<path>.held` signals the wait. |

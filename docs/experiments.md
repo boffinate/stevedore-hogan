@@ -1,6 +1,6 @@
 # Experimental switches
 
-Two storage options and a set of environment variables exist so that one build can be measured with and without a change. They are not part of Hogan's supported options: any of them may change its name, its meaning or disappear, and they are not qualified for production use. Each is off unless set.
+Two storage options and a set of environment variables exist so that one build can be measured with and without a change. They are not part of Hogan's supported options: any of them may change its name, its meaning or disappear, and they are not qualified for production use. Unset storage options use the defaults below; unset environment variables leave the corresponding RocksDB settings unchanged.
 
 Prefer the storage options to the environment variables. The options appear in the `vinyld` command line, which benchmark harnesses record; the environment does not.
 
@@ -43,7 +43,7 @@ These reach RocksDB settings that no storage option covers. Hogan reads them fro
 
 ## Running the test suite with other values
 
-`HOGAN_EXPERIMENT_SUITE` builds Hogan with a list of these options, and of the four tuning options above, as the starting point of every store, and runs the suite with it. For example, the earlier values:
+`HOGAN_EXPERIMENT_SUITE` accepts `body_memtables=`, `read_pin_l0=`, `wal_sync_once=`, `flush_threads=`, `small_memtable_div=` and `read_filter=`. It builds Hogan with that list as the starting point of every store and runs the suite with it. Use `HOGAN_WAL_SUITE=1` separately to change the `wal=` default. For example, the earlier values:
 
 ```sh
 HOGAN_EXPERIMENT_SUITE=wal_sync_once=0,flush_threads=1,small_memtable_div=8,read_filter=0 scripts/docker-test.sh

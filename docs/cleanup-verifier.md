@@ -50,7 +50,7 @@ Provide the complete retained purge history and independently expected floor and
 
 ## Auditing a store that used background cleanup
 
-Tell the verifier the strongest `walk=` mode the store used at any time covered by the ledger, not merely its setting at shutdown. Use `--walk off`, `--walk count`, `--walk kill` or `--walk on`; Python test helpers pass `walk=` to `audit()`. A tagged store with no explicit setting now uses `kill`.
+Tell the verifier the strongest `walk=` mode the store used at any time covered by the ledger, not merely its setting at shutdown. Use `--walk off`, `--walk count`, `--walk kill` or `--walk on`; Python test helpers pass `walk=` to `audit()`. A tagged store with no explicit setting uses `on`.
 
 The verifier defaults to `off`, which requires every object and history entry described above. Forgetting the flag therefore makes the check stricter. `count` follows the same rules because it changes nothing. The JSON report records the chosen mode.
 
@@ -68,7 +68,7 @@ With `--walk on`, a ledger history entry may also be absent, provided:
 
 ```sh
 python3 -I tools/hogan_cleanup_verify.py /data/store.db \
-    --store-id node-a/rebuild-42 --ledger /evidence/ledger.jsonl --walk kill
+    --store-id node-a/rebuild-42 --ledger /evidence/ledger.jsonl --walk on
 ```
 
 This example audits the default tagged-store cleanup mode. Adjust `--walk` for the store’s actual history.
