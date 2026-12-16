@@ -447,7 +447,10 @@ struct hogan_rec {
 	uint64_t		id;
 	struct objcore		*oc;		/* HR_SAVE */
 	int			copied;		/* HR_SAVE, writer only */
-	uint64_t		qbytes;		/* HR_SAVE, in q_bytes */
+	/* HR_SAVE: its share of q_bytes until the writer has copied it,
+	 * then the charge of the records written. HR_DELETE: the charge of
+	 * the records deleted, for rec_bytes. */
+	uint64_t		qbytes;
 	/* HR_META: in the record, so an update is one allocation. */
 	struct hogan_meta	meta;
 	/* HR_BANS: Vinyl's exported list, and the bound of the ban+ keys it
@@ -549,7 +552,10 @@ struct hogan_obj {
 	 * hogan_allocobj() until its save is queued, then the size of its
 	 * records, and 0 once it will not be saved or no longer counts. The
 	 * caps need it to take an object off again when it is nuked or
-	 * freed, and a stub has nothing else to work it out from. With
+	 * freed, and a stub has nothing else to work it out from. A saved
+	 * object that no longer counts keeps the size of its records, which
+	 * its delete takes off rec_bytes: a nuked object's records stay on
+	 * disk until it is freed. With
 	 * REFUSED or UNSAVED, which keep it out of the live bytes, it is the
 	 * object's share of the unsaved bytes instead. Under q_mtx once the
 	 * object is visible. */
@@ -622,6 +628,24 @@ struct hogan_sc {
 	uint64_t		cap_disk;
 	uint64_t		live_target;	/* cap_disk x HOGAN_FILL */
 	uint64_t		too_big;
+	/* Atomic. The objects with records on disk and the sum of their
+	 * hogan_fixed_charge(): what the loader restored, plus each save and
+	 * less each delete once the writer has written it. A clean stop
+	 * writes them to HOGAN_CLOSED, for the next start to skip the
+	 * capacity scan when they fit. */
+	uint64_t		rec_objects;
+	uint64_t		rec_bytes;
+	/* What hogan_store_open() and hogan_db_open() made of HOGAN_CLOSED:
+	 * one of these, and the figures when it is usable. */
+	unsigned		closed_state;
+#define HOGAN_CLOSED_NONE	0	/* no file */
+#define HOGAN_CLOSED_OK		1
+#define HOGAN_CLOSED_BAD	2	/* unreadable */
+#define HOGAN_CLOSED_UNCLEAN	3	/* the marker was there */
+#define HOGAN_CLOSED_CHANGED	4	/* the store was written after it */
+	uint64_t		closed_seq;
+	uint64_t		closed_objects;
+	uint64_t		closed_bytes;
 	/* Atomic. The blocks of the database directory at the last scan,
 	 * the batch bytes written since that scan started, and the reserve.
 	 * The gauges thread sets the first and the last, and takes what it
@@ -2855,6 +2879,20 @@ hogan_charge_locked(struct hogan_sc *sc, struct hogan_obj *ho, uint64_t bytes)
 	ho->charged = bytes;
 }
 
+/* Call with q_mtx held, for a save the writer has copied: the charge
+ * becomes the size of the records written, which the object's delete takes
+ * off rec_bytes again. */
+static void
+hogan_charge_saved_locked(struct hogan_sc *sc, struct hogan_obj *ho,
+    uint64_t bytes)
+{
+
+	if (hogan_flags(ho) & HO_F_UNCOUNTED)
+		ho->charged = bytes;
+	else
+		hogan_charge_locked(sc, ho, bytes);
+}
+
 /* Call with q_mtx held. An object not saved is uncounted already, but a
  * nuke still leaves it waiting for the expiry thread, so it goes into
  * g_nuked_pending as well. */
@@ -2869,7 +2907,10 @@ hogan_uncount_locked(struct hogan_sc *sc, struct hogan_obj *ho, int nuked)
 	}
 	if (flags & HO_F_UNCOUNTED)
 		return;
-	hogan_charge_locked(sc, ho, 0);
+	if (ho->qstate == HQ_SAVED)
+		HSTAT_SUB(sc, g_live_bytes, ho->charged);
+	else
+		hogan_charge_locked(sc, ho, 0);
 	hogan_flag_set(ho, HO_F_UNCOUNTED);
 	HSTAT_SUB(sc, g_objects, 1);
 }
@@ -3035,11 +3076,12 @@ hogan_wake(struct hogan_sc *sc, int wake)
  * evicted. Returns the body length. With nothing added, it returns
  * HOGAN_SAVE_CANCELLED for an object expired or killed while its save
  * waited, whose records must not be written once OEV_EXPIRE has marked it,
- * which is no failure, and -1 when the save failed. */
+ * which is no failure, and -1 when the save failed. Sets *charge to the
+ * hogan_fixed_charge() of what it added. */
 #define HOGAN_SAVE_CANCELLED	(-2)
 static int64_t
 hogan_batch_save(struct hogan_sc *sc, rocksdb_writebatch_t *wb,
-    struct objcore *oc)
+    struct objcore *oc, uint64_t *charge)
 {
 	struct hogan_obj *ho;
 	struct object *o;
@@ -3201,6 +3243,7 @@ hogan_batch_save(struct hogan_sc *sc, rocksdb_writebatch_t *wb,
 	if (lens != lens_s)
 		free(lens);
 	free(packed);
+	*charge = hogan_fixed_charge(&fixed, flens[0] + flens[1] + flens[2]);
 	return ((int64_t)body_len);
 }
 
@@ -3404,6 +3447,7 @@ hogan_writer(void *priv)
 	unsigned ncancel;
 	int onlymeta;
 	uint64_t seq, saved_bytes, queued_bytes, prior_mark, fence, bans_bound;
+	uint64_t charge, saved_charge, deleted_charge;
 	uint64_t tag_saved[HOGAN_BATCH];
 	unsigned ntag_saved;
 #ifdef HOGAN_DEBUG
@@ -3487,6 +3531,7 @@ hogan_writer(void *priv)
 		bans_bound = 0;
 		ntag_saved = 0;
 		saved_bytes = queued_bytes = fence = 0;
+		saved_charge = deleted_charge = 0;
 		VTAILQ_FOREACH(r, &batch, list) {
 			CHECK_OBJ_NOTNULL(r, HOGAN_REC_MAGIC);
 			switch (r->kind) {
@@ -3495,7 +3540,7 @@ hogan_writer(void *priv)
 				queued_bytes += r->qbytes;
 				rocksdb_writebatch_set_save_point(wb);
 				prior_mark = sc->id_mark;
-				len = hogan_batch_save(sc, wb, r->oc);
+				len = hogan_batch_save(sc, wb, r->oc, &charge);
 				savepoint_error = NULL;
 				if (len < 0) {
 					rocksdb_writebatch_rollback_to_save_point(wb,
@@ -3519,6 +3564,8 @@ hogan_writer(void *priv)
 				} else {
 					saved_bytes += (uint64_t)len;
 					nsave++;
+					r->qbytes = charge;
+					saved_charge += charge;
 				}
 				break;
 			case HR_META:
@@ -3531,6 +3578,7 @@ hogan_writer(void *priv)
 			case HR_DELETE:
 				hogan_wb_delete(sc, wb, r->id);
 				ndel++;
+				deleted_charge += r->qbytes;
 				break;
 			case HR_BANS:
 				if (hogan_bans_take(sc, r)) {
@@ -3579,6 +3627,8 @@ hogan_writer(void *priv)
 			ho->qstate = r->copied ? HQ_SAVED : HQ_NONE;
 			if (!r->copied)
 				hogan_charge_locked(sc, ho, 0);
+			else
+				hogan_charge_saved_locked(sc, ho, r->qbytes);
 		}
 		assert(sc->q_bytes >= queued_bytes);
 		sc->q_bytes -= queued_bytes;
@@ -3655,6 +3705,11 @@ hogan_writer(void *priv)
 		if (ndel > 0)
 			__atomic_add_fetch(&sc->del_seq, ndel,
 			    __ATOMIC_RELAXED);
+		/* Modulo 2^64: a batch can delete more than it saves. */
+		(void)__atomic_add_fetch(&sc->rec_objects, (uint64_t)nsave - ndel,
+		    __ATOMIC_RELAXED);
+		(void)__atomic_add_fetch(&sc->rec_bytes,
+		    saved_charge - deleted_charge, __ATOMIC_RELAXED);
 		HSTAT_ADD(sc, c_persist, nsave);
 		HSTAT_ADD(sc, c_persist_bytes, saved_bytes);
 		HSTAT_ADD(sc, c_meta_update, nmeta);
@@ -5109,7 +5164,9 @@ hogan_bocdone(struct worker *wrk, struct objcore *oc, struct boc *boc)
  * the expiry thread runs on after STV_warn(), so every free that reaches
  * us is a real one. Skipping the delete would let a purged object come
  * back after a restart. A cancelled save never reached a batch, so it
- * needs no delete. */
+ * needs no delete. A delete made here after the writer has stopped leaves
+ * the object in rec_objects and rec_bytes: figures too high only cost the
+ * next start a capacity scan. */
 static void
 hogan_free_delete(struct hogan_sc *sc, const struct hogan_obj *ho, int saved)
 {
@@ -5133,6 +5190,7 @@ hogan_free_delete(struct hogan_sc *sc, const struct hogan_obj *ho, int saved)
 	AN(r);
 	r->kind = HR_DELETE;
 	r->id = ho->id;
+	r->qbytes = ho->charged;
 	if (!hogan_enqueue(sc, r, NULL)) {
 		FREE_OBJ(r);
 		hogan_db_delete(sc, ho->id);
@@ -6612,6 +6670,8 @@ hogan_restore_one(struct worker *wrk, struct hogan_sc *sc, uint64_t id,
 	HSTAT_ADD(sc, g_stub, 1);
 	HSTAT_ADD(sc, g_objects, 1);
 	HSTAT_ADD(sc, g_live_bytes, ho->charged);
+	(void)__atomic_add_fetch(&sc->rec_objects, 1, __ATOMIC_RELAXED);
+	(void)__atomic_add_fetch(&sc->rec_bytes, ho->charged, __ATOMIC_RELAXED);
 	oc->refcnt++;
 	HSH_Insert(wrk, f.digest, oc, ban);
 	AN(oc->ban);
@@ -6619,6 +6679,59 @@ hogan_restore_one(struct worker *wrk, struct hogan_sc *sc, uint64_t id,
 	(void)HSH_DerefObjCore(wrk, &oc);
 	wrk->stats->n_object++;
 	return (1);
+}
+
+/* What became of the capacity scan, in g_restore_scan. */
+#define HOGAN_SCAN_OFF		0	/* no objects= or disk= */
+#define HOGAN_SCAN_SKIP		1
+#define HOGAN_SCAN_NONE		2	/* ran: no figures */
+#define HOGAN_SCAN_BAD		3	/* ran: figures not usable */
+#define HOGAN_SCAN_OVER		4	/* ran: figures over a limit */
+
+/* The scan is skipped only when the figures of the clean stop that left
+ * this store (HOGAN_CLOSED) are within the limits of this start. They are
+ * at least what the scan would count, so the scan would cut nothing. Says
+ * why in why. */
+static unsigned
+hogan_load_scan_why(const struct hogan_sc *sc, char *why, size_t len)
+{
+	const char *s = NULL;
+	unsigned r;
+
+	if (sc->cap_objects == 0 && sc->cap_disk == 0) {
+		s = "off: no objects= or disk=";
+		r = HOGAN_SCAN_OFF;
+	} else if (sc->closed_state == HOGAN_CLOSED_NONE) {
+		s = "ran: no figures from a clean stop";
+		r = HOGAN_SCAN_NONE;
+	} else if (sc->closed_state == HOGAN_CLOSED_BAD) {
+		s = "ran: the figures of the last stop are unreadable";
+		r = HOGAN_SCAN_BAD;
+	} else if (sc->closed_state == HOGAN_CLOSED_UNCLEAN) {
+		s = "ran: the last stop was not clean";
+		r = HOGAN_SCAN_BAD;
+	} else if (sc->closed_state == HOGAN_CLOSED_CHANGED) {
+		s = "ran: the store was written after the figures of the "
+		    "last clean stop";
+		r = HOGAN_SCAN_BAD;
+	} else {
+		assert(sc->closed_state == HOGAN_CLOSED_OK);
+		r = (sc->cap_objects > 0 &&
+		    sc->closed_objects > sc->cap_objects) ||
+		    (sc->cap_disk > 0 && sc->closed_bytes > sc->live_target) ?
+		    HOGAN_SCAN_OVER : HOGAN_SCAN_SKIP;
+		AN(snprintf(why, len, "%s: at most %ju objects and %ju bytes "
+		    "at the last clean stop, %s objects=%ju and a live target "
+		    "of %ju bytes for disk=%ju (0 is off)",
+		    r == HOGAN_SCAN_SKIP ? "skipped" :
+		    "ran", (uintmax_t)sc->closed_objects,
+		    (uintmax_t)sc->closed_bytes, r == HOGAN_SCAN_SKIP ?
+		    "within" : "over", (uintmax_t)sc->cap_objects,
+		    (uintmax_t)sc->live_target, (uintmax_t)sc->cap_disk) > 0);
+	}
+	if (s != NULL)
+		AN(snprintf(why, len, "%s", s) > 0);
+	return (r);
 }
 
 static void *
@@ -6637,7 +6750,8 @@ hogan_loader(struct worker *wrk, void *priv)
 	unsigned ndeleted = 0;
 	int have_f, cleared = 0, delete_failed = 0, scan_failed = 0;
 	int m, one;
-	char ckey[8];
+	unsigned scan;
+	char ckey[8], why[256];
 
 	CHECK_OBJ_NOTNULL(wrk, WORKER_MAGIC);
 	CAST_OBJ_NOTNULL(sc, priv, HOGAN_SC_MAGIC);
@@ -6649,7 +6763,11 @@ hogan_loader(struct worker *wrk, void *priv)
 	/* The oldest go in one range delete per column family, rather than
 	 * being restored and nuked one by one. From 0, so that records with
 	 * no meta record below the first one go too. */
-	cut = hogan_load_cut(sc, t_now, &capped);
+	scan = hogan_load_scan_why(sc, why, sizeof why);
+	sc->stats->g_restore_scan = scan;
+	cut = capped = 0;
+	if (scan != HOGAN_SCAN_OFF && scan != HOGAN_SCAN_SKIP)
+		cut = hogan_load_cut(sc, t_now, &capped);
 	if (sc->tag_load_failed) {
 		rocksdb_writebatch_destroy(delete_wb);
 		goto loader_done;
@@ -6801,9 +6919,10 @@ loader_done:
 	if (t_scanned == 0)
 		t_scanned = t_end;
 	fprintf(stderr, "hogan: restored %ju objects (%ju moved to the newest "
-	    "ban), skipped %ju, in %.3f s: %.3f s cap scan, %.3f s loading\n",
-	    (uintmax_t)restored, (uintmax_t)moved, (uintmax_t)skipped,
-	    t_end - t_start, t_scanned - t_start, t_end - t_scanned);
+	    "ban), skipped %ju, in %.3f s: %.3f s cap scan, %.3f s loading; "
+	    "cap scan %s\n", (uintmax_t)restored, (uintmax_t)moved,
+	    (uintmax_t)skipped, t_end - t_start, t_scanned - t_start,
+	    t_end - t_scanned, why);
 	return (NULL);
 }
 
@@ -6986,6 +7105,123 @@ hogan_marker_remove(struct hogan_sc *sc)
 	else
 		fprintf(stderr, "hogan: stopped cleanly; the next start "
 		    "restores the store\n");
+}
+
+/*--------------------------------------------------------------------
+ * HOGAN_CLOSED: what a clean stop left on disk, for the next start to skip
+ * the capacity scan when it fits objects= and disk=. It holds rec_objects
+ * and rec_bytes, which are at least what the scan would count: the scan
+ * counts objects that have a fixed record, and those are written only by
+ * saves and removed only by deletes, each of which the writer counts once
+ * it is written (see hogan_free_delete() for the rest). It also holds
+ * RocksDB's latest sequence number, which every write of a later run
+ * moves on, so the figures are used only for the store they describe.
+ *
+ * Written only after a clean stop's last write and flush, while the marker
+ * is still there: a crash before the marker goes empties the store, file
+ * and all. A start removes it before its first write, although the
+ * sequence number would turn it away anyway. Figures that are missing,
+ * unreadable or turned away only cost the scan.
+ */
+#define HOGAN_CLOSED		"hogan.closed"
+#define HOGAN_CLOSED_NEW	"hogan.closed.new"
+#define HOGAN_CLOSED_FMT	\
+	"hogan store stopped cleanly; sequence %ju; objects %ju; bytes %ju\n"
+
+/* Reads one number and the text after it, which must follow at once. */
+static int
+hogan_closed_num(const char **pp, uint64_t *u, const char *after)
+{
+	const char *p = *pp;
+	char *end;
+	uintmax_t v;
+
+	if (*p < '0' || *p > '9')
+		return (0);
+	errno = 0;
+	v = strtoumax(p, &end, 10);
+	if (errno != 0 || strncmp(end, after, strlen(after)))
+		return (0);
+	*u = v;
+	*pp = end + strlen(after);
+	return (1);
+}
+
+/* In hogan_store_open(), when the marker was not there. */
+static void
+hogan_closed_read(struct hogan_sc *sc)
+{
+	static const char head[] = "hogan store stopped cleanly; sequence ";
+	char buf[160];
+	const char *p;
+	ssize_t n;
+	int fd;
+
+	fd = openat(sc->dir_fd, HOGAN_CLOSED, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) {
+		sc->closed_state = errno == ENOENT ? HOGAN_CLOSED_NONE :
+		    HOGAN_CLOSED_BAD;
+		return;
+	}
+	n = read(fd, buf, sizeof buf - 1);
+	AZ(close(fd));
+	sc->closed_state = HOGAN_CLOSED_BAD;
+	if (n <= 0)
+		return;
+	buf[n] = '\0';
+	if ((size_t)n != strlen(buf) || strncmp(buf, head, sizeof head - 1))
+		return;
+	p = buf + sizeof head - 1;
+	if (hogan_closed_num(&p, &sc->closed_seq, "; objects ") &&
+	    hogan_closed_num(&p, &sc->closed_objects, "; bytes ") &&
+	    hogan_closed_num(&p, &sc->closed_bytes, "\n") && *p == '\0')
+		sc->closed_state = HOGAN_CLOSED_OK;
+}
+
+/* hogan_close(), after the last write of the run and before the marker
+ * goes. A file that cannot be written leaves none, or one an earlier run
+ * left after its start failed to remove it, which the sequence number
+ * turns away. */
+static void
+hogan_closed_write(struct hogan_sc *sc)
+{
+	char buf[160];
+	ssize_t w;
+	int fd, l, e = 0, unclean;
+
+	PTOK(pthread_mutex_lock(&sc->marker_mtx));
+	unclean = sc->unclean;
+	PTOK(pthread_mutex_unlock(&sc->marker_mtx));
+	if (unclean)
+		return;
+	l = snprintf(buf, sizeof buf, HOGAN_CLOSED_FMT,
+	    (uintmax_t)rocksdb_get_latest_sequence_number(sc->db),
+	    (uintmax_t)__atomic_load_n(&sc->rec_objects, __ATOMIC_RELAXED),
+	    (uintmax_t)__atomic_load_n(&sc->rec_bytes, __ATOMIC_RELAXED));
+	assert(l > 0 && (size_t)l < sizeof buf);
+	fd = openat(sc->dir_fd, HOGAN_CLOSED_NEW,
+	    O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+	if (fd < 0)
+		e = errno;
+	else {
+		errno = 0;
+		w = write(fd, buf, (size_t)l);
+		if (w != l)
+			e = errno != 0 ? errno : EIO;
+		else if (fsync(fd) != 0)
+			e = errno;
+		if (close(fd) != 0 && e == 0)
+			e = errno;
+		if (e == 0 && renameat(sc->dir_fd, HOGAN_CLOSED_NEW, sc->dir_fd,
+		    HOGAN_CLOSED) != 0)
+			e = errno;
+		if (e == 0 && fsync(sc->dir_fd) != 0)
+			e = errno;
+	}
+	if (e != 0)
+		fprintf(stderr, "hogan: writing %s/%s: %s; the next start with "
+		    "objects= or disk= runs the capacity scan\n", sc->path,
+		    HOGAN_CLOSED, strerror(e));
 }
 
 static int
@@ -7180,6 +7416,7 @@ hogan_store_open(struct hogan_sc *sc)
 	vtim_mono t0;
 	uint64_t below;
 	unsigned n;
+	int marker;
 
 	sc->dir_fd = open(sc->path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 	if (sc->dir_fd < 0) {
@@ -7195,7 +7432,15 @@ hogan_store_open(struct hogan_sc *sc)
 		WRONG("hogan: the database directory is in use");
 	}
 	PTOK(pthread_mutex_init(&sc->marker_mtx, NULL));
-	if (hogan_marker_read(sc, &below)
+	marker = hogan_marker_read(sc, &below);
+	if (marker)
+		sc->closed_state = HOGAN_CLOSED_UNCLEAN;
+	else
+		hogan_closed_read(sc);
+	if (unlinkat(sc->dir_fd, HOGAN_CLOSED, 0) != 0 && errno != ENOENT)
+		fprintf(stderr, "hogan: removing %s/%s: %s\n", sc->path,
+		    HOGAN_CLOSED, strerror(errno));
+	if (marker
 #ifdef HOGAN_DEBUG
 	    && !sc->test_restore_unclean
 #endif
@@ -7595,6 +7840,10 @@ hogan_db_open(struct hogan_sc *sc)
 	sc->obj_cfs[0] = sc->cf_meta;
 	sc->obj_cfs[1] = sc->cf_fixed;
 	sc->obj_cfs[2] = sc->cf_body;
+	/* Before this run's first write. */
+	if (sc->closed_state == HOGAN_CLOSED_OK &&
+	    rocksdb_get_latest_sequence_number(sc->db) != sc->closed_seq)
+		sc->closed_state = HOGAN_CLOSED_CHANGED;
 
 	sc->wopt = rocksdb_writeoptions_create();
 	rocksdb_writeoptions_set_sync(sc->wopt, sc->sync);
@@ -9499,6 +9748,7 @@ hogan_close(const struct stevedore *st, int warn)
 	if (i)
 		hogan_unclean(sc, "a ban is on disk neither by its key nor in "
 		    "an export");
+	hogan_closed_write(sc);
 	/* The database stays open: Vinyl may still free objects, and the
 	 * process exits next. Those frees write synchronously, so the
 	 * marker can go now. */

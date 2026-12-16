@@ -30,9 +30,9 @@ The `default` family also holds Vinyl’s bans and `id_mark`. `id_mark` is a dur
 
 Restoration happens only after a clean stop. A start that finds the file `hogan.open` in the directory empties the store instead: see [the marker](persistence.md#the-marker). The rest of this section describes a start after a clean stop. Restoration runs inside Vinyl's opening of the store and ends before the child answers the manager; see [restart](persistence.md#restart).
 
-The loader reads `meta` and `fixed` side by side and restores each usable object as a stub. It does not read bodies. With `objects=` or `disk=`, a preliminary newest-first scan selects records that fit before ordinary restoration begins.
+The loader reads `meta` and `fixed` side by side and restores each usable object as a stub. It does not read bodies. With `objects=` or `disk=`, a preliminary newest-first scan selects records that fit before ordinary restoration begins, unless the last clean stop recorded a store that fits (see [skipping the capacity scan](persistence.md#skipping-the-capacity-scan)).
 
-The restore log reports object and skip counts, total time, and two intervals: the capacity scan and loading. `c_restored`, `c_restore_skip` and `c_restore_newest` become final when `g_loaded` becomes 1. This flag also becomes 1 for an empty store; it means the loader ended, not that it succeeded. Loader metadata updates may still be queued afterward.
+The restore log reports object and skip counts, total time, and two intervals: the capacity scan and loading. It ends with whether the scan ran and why; `g_restore_scan` gives the same as a number. `c_restored`, `c_restore_skip` and `c_restore_newest` become final when `g_loaded` becomes 1. This flag also becomes 1 for an empty store; it means the loader ended, not that it succeeded. Loader metadata updates may still be queued afterward.
 
 ### Ban references
 

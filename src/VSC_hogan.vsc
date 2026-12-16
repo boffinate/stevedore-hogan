@@ -443,6 +443,20 @@
 	be writing the loader's metadata updates; wait for g_queue_items to
 	reach 0 as well before relying on them being on disk.
 
+.. vinyl_vsc:: g_restore_scan
+	:type:	gauge
+	:level:	info
+	:oneliner:	What became of the capacity scan at startup
+
+	Set before the loader restores anything. 0: no objects= or disk=,
+	so there is no scan. 1: skipped, because the figures the last clean
+	stop recorded in hogan.closed fit both limits. 2: ran, because there
+	were no figures, as at a first start. 3: ran, because the figures
+	could not be used: unreadable, the last stop was not clean, or the
+	store was written after them. 4: ran, because a figure is over
+	objects= or the live bytes disk= allows. The restore log line gives
+	the same reason, with the figures.
+
 .. vinyl_vsc:: g_unclean_wipe
 	:type:	gauge
 	:level:	info
