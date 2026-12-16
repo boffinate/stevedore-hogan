@@ -56,7 +56,7 @@ Tags require an origin header and VCL integration, so each store enables them ex
 
 1. Use a Hogan extension and Hogan VMOD built for the Vinyl that loads them, from the [Docker build](docs/building.md).
 2. Choose a response header, such as `X-Cache-Tags`, have the origin populate it, and add `tags=X-Cache-Tags` to the store options. Preserve that header in the stored response.
-3. Import the Hogan VMOD. Call `hogan.begin_fetch("hogan")` in `vcl_backend_fetch` before origin access, and `hogan.stale()` in both `vcl_hit` and `vcl_deliver`. Keep the `vcl_backend_refresh` disk-read check shown above. Use your store name in place of `"hogan"`.
+3. Import the Hogan VMOD. Call `hogan.begin_fetch("hogan")` in `vcl_backend_fetch` before origin access, and `hogan.stale()` in both `vcl_hit` and `vcl_deliver`. Pass a request on its last restart, as the complete example does, so that repeated purges cannot leave it without restarts. Keep the `vcl_backend_refresh` disk-read check shown above. Use your store name in place of `"hogan"`.
 4. Configure an authorised purge route that calls `hogan.invalidate(store, tag)`. Acknowledge a purge only when the call succeeds. For production recovery, use `readiness=required` with a controller that retains invalidations, replays them and confirms readiness for each new child, following [deployment and recovery](docs/production-readiness.md).
 
 Setting `tags=` alone is insufficient: tagged responses without a successful fetch reservation cannot be reused. The [complete VCL example](docs/disk-tags.md#configure-tags) shows the required calls and a restricted purge route.

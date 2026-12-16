@@ -5480,6 +5480,35 @@ hogan_oc_expire(struct worker *wrk, void *priv, struct objcore *oc,
  * EXP_Insert() inserts it, expiry lets go before the waiters are woken.
  *
  * Lock order: hogan_rej_mtx, then oh->mtx. Never taken under tag_order_mtx.
+ *
+ * A request told so restarts, which uses one of its max_restarts, and one
+ * that sits through more rejected fetches in a row than that is answered
+ * with a 503. The documented VCL therefore passes on its last restart.
+ *
+ * Vinyl's lookup filter would spare a waiter the restart. While req->vcf
+ * is set, hsh_rush_match() refuses the object handed over, and
+ * HSH_Lookup() drops it and looks again, skipping the dying one: the
+ * waiter fetches or waits anew without a restart. To use it:
+ *  - Add a VMOD function, for vcl_recv or vcl_hash, that allocates a
+ *    struct vcf on the request's workspace and sets req->vcf, as
+ *    vmod_debug's catflap() does. Vinyl clears req->vcf after every
+ *    lookup, so the VCL must call it on every pass, restarts included,
+ *    and the documented VCL gains a required call.
+ *  - Its callback need only return VCF_DEFAULT: a set req->vcf is the
+ *    whole effect. It runs under oh->mtx, so it can neither judge an
+ *    object nor take hogan_rej_mtx.
+ *  - Decide what the requests waiting for a tagged response in Transient
+ *    get. That response is killed, not rejected, and they share it. With
+ *    the filter each would fetch in turn: the lookup skips a dying object
+ *    before it asks the filter.
+ *  - Measure it under load. Every woken waiter then takes oh->mtx for a
+ *    lookup of its own, the queueing that Vinyl's hand-over avoids.
+ *  - Keep the list and stale()'s use of it. The request that made a
+ *    rejected fetch, and a lookup that found the object before it was
+ *    judged, do not come through the hand-over.
+ * cache_int.h calls the filter "deliberately undocumented, use at your
+ * peril", and setting req->vcf writes a field of Vinyl's request, so it
+ * wants agreeing before it is built.
  */
 
 struct hogan_rej {

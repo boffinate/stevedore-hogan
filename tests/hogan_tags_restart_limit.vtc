@@ -1,0 +1,221 @@
+vtest "hogan: a request on its last restart is passed, not answered 503"
+
+# Every request that a rejected response reaches restarts: the one that
+# made the fetch, and the one that waited for it and was handed the
+# response. With max_restarts=2, two requests for one URL sit through
+# fetches that a purge of their tag crosses, one fetching and one waiting
+# each time.
+#
+# v1 has the tag calls alone. The third rejected fetch leaves both requests
+# without a restart, and Vinyl answers them 503.
+#
+# v2 passes a request on its last restart, as the documented VCL does.
+# After two rejected fetches both requests go to the origin and are
+# answered from there, also when a purge arrives during the pass. A later
+# request is fetched and cached as usual.
+
+barrier b_ready cond 2 -cyclic
+barrier b_release cond 2 -cyclic
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	barrier b_ready sync
+	barrier b_release sync
+	txresp -hdr "Connection: close" -hdr "X-Cache-Tags: foo" \
+	    -hdr "X-Gen: 1" -body "gen-1"
+	accept
+	rxreq
+	expect req.url == "/a"
+	barrier b_ready sync
+	barrier b_release sync
+	txresp -hdr "Connection: close" -hdr "X-Cache-Tags: foo" \
+	    -hdr "X-Gen: 2" -body "gen-2"
+	accept
+	rxreq
+	expect req.url == "/a"
+	barrier b_ready sync
+	barrier b_release sync
+	txresp -hdr "Connection: close" -hdr "X-Cache-Tags: foo" \
+	    -hdr "X-Gen: 3" -body "gen-3"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan1.db,16M,tags=X-Cache-Tags" \
+	-arg "-pmax_restarts=2" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.url == "/invalidate") {
+				if (hogan.invalidate("hogan", "foo")) {
+					return (synth(200));
+				}
+				return (synth(500));
+			}
+		}
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+	} -start
+
+client cpurge1 {
+	txreq -url "/invalidate"
+	rxresp
+	expect resp.status == 200
+}
+
+client c1a {
+	txreq -url "/a"
+	rxresp
+	expect resp.status == 503
+} -start
+barrier b_ready sync
+client c1b {
+	txreq -url "/a"
+	rxresp
+	expect resp.status == 503
+} -start
+vinyl v1 -expect MAIN.busy_sleep == 1
+client cpurge1 -run
+barrier b_release sync
+
+barrier b_ready sync
+vinyl v1 -expect MAIN.busy_sleep == 2
+client cpurge1 -run
+barrier b_release sync
+
+barrier b_ready sync
+vinyl v1 -expect MAIN.busy_sleep == 3
+client cpurge1 -run
+barrier b_release sync
+
+client c1a -wait
+client c1b -wait
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 3
+vinyl v1 -expect MAIN.backend_fail == 0
+vinyl v1 -expect MAIN.s_pass == 0
+vinyl v1 -expect HOGAN.hogan.c_tag_reject == 3
+
+server s2 {
+	rxreq
+	expect req.url == "/a"
+	barrier b_ready sync
+	barrier b_release sync
+	txresp -hdr "Connection: close" -hdr "X-Cache-Tags: foo" \
+	    -hdr "X-Gen: 1" -body "gen-1"
+	accept
+	rxreq
+	expect req.url == "/a"
+	barrier b_ready sync
+	barrier b_release sync
+	txresp -hdr "Connection: close" -hdr "X-Cache-Tags: foo" \
+	    -hdr "X-Gen: 2" -body "gen-2"
+	accept
+	# The two passes, each on a connection of its own.
+	rxreq
+	expect req.url == "/a"
+	barrier b_ready sync
+	barrier b_release sync
+	txresp -hdr "Connection: close" -hdr "X-Cache-Tags: foo" \
+	    -hdr "X-Gen: 3" -body "gen-3"
+	accept
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "Connection: close" -hdr "X-Cache-Tags: foo" \
+	    -hdr "X-Gen: 4" -body "gen-4"
+	accept
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: foo" -hdr "X-Gen: 5" -body "gen-5"
+} -start
+
+vinyl v2 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan2.db,16M,tags=X-Cache-Tags" \
+	-arg "-pmax_restarts=2" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.url == "/invalidate") {
+				if (hogan.invalidate("hogan", "foo")) {
+					return (synth(200));
+				}
+				return (synth(500));
+			}
+			if (req.restarts == 2) {
+				return (pass);
+			}
+		}
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver {
+			if (hogan.stale()) { return (restart); }
+			set resp.http.X-Restarts = req.restarts;
+		}
+		sub vcl_backend_fetch {
+			set bereq.backend = s2;
+			hogan.begin_fetch("hogan");
+		}
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+	} -start
+
+client cpurge2 -connect ${v2_sock} {
+	txreq -url "/invalidate"
+	rxresp
+	expect resp.status == 200
+}
+
+client c2a -connect ${v2_sock} {
+	txreq -url "/a"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Gen ~ "^[34]$"
+	expect resp.http.X-Restarts == "2"
+} -start
+barrier b_ready sync
+client c2b -connect ${v2_sock} {
+	txreq -url "/a"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Gen ~ "^[34]$"
+	expect resp.http.X-Restarts == "2"
+} -start
+vinyl v2 -expect MAIN.busy_sleep == 1
+client cpurge2 -run
+barrier b_release sync
+
+barrier b_ready sync
+vinyl v2 -expect MAIN.busy_sleep == 2
+client cpurge2 -run
+barrier b_release sync
+
+# The first pass is at the origin. A purge now changes nothing for it.
+barrier b_ready sync
+client cpurge2 -run
+barrier b_release sync
+
+client c2a -wait
+client c2b -wait
+vinyl v2 -expect MAIN.backend_req == 4
+vinyl v2 -expect MAIN.s_pass == 2
+vinyl v2 -expect MAIN.busy_sleep == 2
+vinyl v2 -expect HOGAN.hogan.c_tag_reject == 2
+
+client c2after -connect ${v2_sock} {
+	txreq -url "/a"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Gen == "5"
+	expect resp.http.X-Restarts == "0"
+	txreq -url "/a"
+	rxresp
+	expect resp.http.X-Gen == "5"
+	expect resp.http.X-Restarts == "0"
+} -run
+server s2 -wait
+vinyl v2 -expect MAIN.backend_req == 5
+vinyl v2 -expect MAIN.s_pass == 2

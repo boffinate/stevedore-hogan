@@ -60,6 +60,13 @@ failure cases apply to stores without tags as well. A delivery reads the
 object after vcl_hit, so the call in vcl_deliver is the one that catches
 them; the call in vcl_hit catches a read that failed during lookup.
 
+Each restart uses one of the request's max_restarts, and Vinyl answers a
+request that has none left with a 503. A response is rejected when a purge
+of one of its tags arrives during its fetch, so purges that keep arriving
+faster than the origin answers can use them up. Pass a request on its last
+restart, with a check of req.restarts against max_restarts in vcl_recv: its
+response comes from the origin and is not cached.
+
 In vcl_deliver, an object whose headers alone are in RAM has its body read
 back here, before any header is sent, unless the response sends no body
 (HEAD, a status without a body, length 0, or a request that will be answered

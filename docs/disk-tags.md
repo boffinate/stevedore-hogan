@@ -46,6 +46,10 @@ sub vcl_recv {
         }
         return (synth(200, "Tag purge complete"));
     }
+    # The last attempt: 4 is the default max_restarts.
+    if (req.restarts == 4) {
+        return (pass);
+    }
 }
 
 sub vcl_backend_fetch {
@@ -74,6 +78,10 @@ X-Cache-Tags: product-123, catalogue
 Then send an authorised request to the cache with method `PURGE` and header `X-Purge-Tag: product-123`. The store argument, `"hogan"`, must match the name before `=` in `-s`. Each call invalidates one exact tag in one store. There is no multi-store or soft-purge operation.
 
 Keep the calls in both `vcl_hit` and `vcl_deliver`: an object selected before a purge may still be waiting to deliver afterward. In `vcl_deliver`, call `stale()` after changes to `resp.status`, `ETag` or `Last-Modified`. It also reads a body still on disk so a read failure can restart before headers are sent. The `vcl_backend_refresh` call checks that an old body reused after an origin 304 is readable; it does not check tags there. See [read failures](memory.md#read-failures).
+
+Every request that a rejected response reaches restarts: the request that started the fetch, in `vcl_deliver`, and each request that was waiting for that fetch, in `vcl_hit`. A restart uses one of the request's `max_restarts`, four by default, and Vinyl answers a request that needs a fifth with a 503. A response is rejected when a purge of one of its tags arrives while it is being fetched. So a request would get that 503 if purges of its tags kept arriving faster than the origin answers, across five fetches of the same URL in a row.
+
+The `req.restarts == 4` check in `vcl_recv` prevents it: a request on its last restart is passed to the origin, and its response is delivered without being cached. Keep the number equal to `max_restarts`, and put the check after your purge route and any readiness guard. A purge that arrives during that one fetch is not applied to its response, as for any passed request.
 
 Enabling tags on an existing database, changing the tag-header name, or re-enabling tags after disabling them clears cached objects before restoration. Hogan records the configuration change and retains its object-ID high-water mark. Objects saved under the old configuration cannot safely be assumed to have the new tags.
 
