@@ -39,11 +39,14 @@ shell {
 # The suite built with HOGAN_WAL_SUITE=1 has wal=1 as its default, and
 # HOGAN_EXPERIMENT_SUITE changes the others, so the bare store is checked
 # only in a build with neither.
+# -j none, as the vinyl instances below have: where a vinyl user exists, as
+# after installing Vinyl's packages, the cache process would run as that
+# user and could not open a store inside the test's private directory.
 shell {
 	n=0
 	running() {
 		n=$((n + 1))
-		timeout 30 vinyld -F -n ${tmpdir}/run$n -a 127.0.0.1:0 \
+		timeout 30 vinyld -j none -F -n ${tmpdir}/run$n -a 127.0.0.1:0 \
 		    -b none -E ${libhogan} \
 		    -s "hogan=hogan,${tmpdir}/run$n.db,16M$1" \
 		    > ${tmpdir}/run$n.out 2>&1 &

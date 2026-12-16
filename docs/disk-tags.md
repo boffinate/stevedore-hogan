@@ -8,7 +8,7 @@ Tags are extensively tested and disabled by default. Coverage includes fetch and
 
 Each tagged store needs:
 
-- The matching patched Vinyl, Hogan extension and Hogan VMOD from the [Docker harness](building.md).
+- A Hogan extension and Hogan VMOD built for the Vinyl that loads them, from the [Docker harness](building.md).
 - A chosen origin response header and the matching `tags=<header>` storage option. Preserve the header in the stored response so Hogan can read its tags.
 - VCL calls to reserve each fetch before origin access and check freshness at both hit selection and delivery. Setting `tags=` alone does not provide this integration; tagged responses without a successful reservation cannot be reused.
 - An authorised purge route that reports success only when `hogan.invalidate()` succeeds. Retain failed invalidations for retry or reconciliation.

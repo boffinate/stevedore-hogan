@@ -8,7 +8,7 @@ Hogan also supports optional tag-based invalidation: an origin can label respons
 
 ## Build
 
-Hogan builds as a Vinyl extension, `libhogan.so`, with a companion VCL module, `libvmod_hogan.so`. It needs the exact Vinyl revision and patches used by the build; an arbitrary installed Vinyl is not sufficient.
+Hogan builds as a Vinyl extension, `libhogan.so`, with a companion VCL module, `libvmod_hogan.so`. It runs on unmodified Vinyl, including one installed from binary packages, and needs no patches to it. It must be built against the source of the exact Vinyl that loads it: Vinyl does not install the storage headers Hogan uses, and does not check an extension's version when it loads one.
 
 Build and test inside Docker. The harness currently needs a prepared Vinyl source directory and a local base image; follow [building and testing](docs/building.md) to prepare them. Once prepared, run:
 
@@ -54,7 +54,7 @@ A start restores the whole store before the child answers Vinyl's manager. Vinyl
 
 Tags require an origin header and VCL integration, so each store enables them explicitly:
 
-1. Use the matching patched Vinyl, Hogan extension and Hogan VMOD from the [Docker build](docs/building.md).
+1. Use a Hogan extension and Hogan VMOD built for the Vinyl that loads them, from the [Docker build](docs/building.md).
 2. Choose a response header, such as `X-Cache-Tags`, have the origin populate it, and add `tags=X-Cache-Tags` to the store options. Preserve that header in the stored response.
 3. Import the Hogan VMOD. Call `hogan.begin_fetch("hogan")` in `vcl_backend_fetch` before origin access, and `hogan.stale()` in both `vcl_hit` and `vcl_deliver`. Keep the `vcl_backend_refresh` disk-read check shown above. Use your store name in place of `"hogan"`.
 4. Configure an authorised purge route that calls `hogan.invalidate(store, tag)`. Acknowledge a purge only when the call succeeds. For production recovery, use `readiness=required` with a controller that retains invalidations, replays them and confirms readiness for each new child, following [deployment and recovery](docs/production-readiness.md).

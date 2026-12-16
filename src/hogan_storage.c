@@ -5551,9 +5551,7 @@ hogan_reject_has(const struct objcore *oc)
  * Nothing drops the entries still held at the stop. A rejected object
  * either has no stub or was killed before its fetch ended, and so was
  * never saved: there is no record on disk to delete, and the references
- * only keep memory the exiting child gives back anyway. Dropping them
- * regardless would let a request still running then deliver one: Vinyl
- * does not wait for requests before closing the stores. */
+ * only keep memory the exiting child gives back anyway. */
 static void
 hogan_reject_drop(struct worker *wrk)
 {
@@ -9364,8 +9362,9 @@ hogan_close(const struct stevedore *st, int warn)
 	/* Vinyl calls this twice: from STV_warn() with warn=1 once it has
 	 * stopped accepting connections and the ban lurker has stopped,
 	 * though requests already running go on, and from STV_close() with
-	 * warn=0 after the expiry thread has stopped. Joining on both crashed
-	 * in pthread_join. */
+	 * warn=0 after VCL_Shutdown() has waited for those requests and the
+	 * expiry thread has stopped. Joining on both crashed in
+	 * pthread_join. */
 	CAST_OBJ_NOTNULL(sc, st->priv, HOGAN_SC_MAGIC);
 	if (warn) {
 		/* No new saves. Deletes and metadata updates still queue:

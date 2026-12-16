@@ -1,6 +1,6 @@
 # Building and testing
 
-Build and test Hogan inside Docker on Linux or through OrbStack. Do not use a host-local autotools build for verification. Hogan uses private Vinyl storage headers, so build it against the exact Vinyl source and build tree that will load it.
+Build and test Hogan inside Docker on Linux or through OrbStack. Do not use a host-local autotools build for verification. Hogan runs on unmodified Vinyl and needs no patches to it. It uses private Vinyl storage headers, which Vinyl does not install, and Vinyl does not check an extension's version when it loads one, so build Hogan against the source of the exact Vinyl that will load it. That Vinyl can be one installed from [binary packages](#run-against-packaged-vinyl).
 
 ## Prepare the Docker environment
 
@@ -9,7 +9,7 @@ Run the commands below from the Hogan repository root. You need Docker, Git and 
 The harness currently expects two inputs that it does not create itself:
 
 1. A local image named `vinyl-cache-ubuntu-build:latest`. The workspace uses the recipe in the separate [libvmod-cachetag repository](https://github.com/boffinate/libvmod-cachetag), at `docker/vinyl-cache-ubuntu-build.Dockerfile`.
-2. A clean Vinyl source tree at `.work/vinyl-8b4fcbe36`, matching `VINYL_COMMIT` in `scripts/docker-test.sh`. Use unpatched source: the harness copies it and applies every patch in `patches/vinyl/`, currently `0001-hash-reject-dying-rushed-objects.patch` and `0002-object-publication-rejection-flag.patch`.
+2. A clean Vinyl source tree at `.work/vinyl-8b4fcbe36`, matching `VINYL_COMMIT` in `scripts/docker-test.sh`. The harness copies it and builds it as it is. The harness prints whether the Vinyl it built is unpatched; it applies patches only if someone has put them in `patches/vinyl/`, and Hogan refuses to compile against a tree that still has the publication event it once needed.
 
 With a sibling `libvmod-cachetag/` checkout, build the base image:
 
@@ -49,7 +49,7 @@ The first command builds production Hogan and runs eligible VTCs from `tests/`. 
 | Debug | Repository root | `.work/vinyl-prefix/` |
 | ASan | `.work/hogan-asan/` | `.work/vinyl-prefix-asan/` |
 
-Each output contains `libhogan.so` and `libvmod_hogan.so`. Keep the libraries together and use the Vinyl binary built with them. The harness isolates Hogan outputs by build mode and caches Vinyl builds under `.work/`.
+Each output contains `libhogan.so` and `libvmod_hogan.so`. Keep the libraries together and load them only into the Vinyl whose source they were built against. The harness isolates Hogan outputs by build mode and caches Vinyl builds under `.work/`.
 
 To run selected tests or change parallelism:
 
@@ -86,6 +86,25 @@ HOGAN_VMOD_DIR=/hogan/.work/hogan-production \
 The arguments are RAM size, prefilled objects, duration in seconds, requested purges per second and mode. For historical comparability, `hogan` mode explicitly uses `walk=off` unless the RAM argument includes `walk=`, for example `256M,walk=kill`. The script otherwise defaults to the debug library at `/hogan/libhogan.so`. A short local run checks behaviour; use the [additional test tools](../qualification/README.md) for gzip, pressure and recovery checks.
 
 For a fetch-start comparison, set `HOGAN_LOAD_MISS_READS=1` so each reader requests a fresh URL, and `HOGAN_LOAD_WRITERS=0` to remove the separate insertion stream. `HOGAN_LOAD_READERS` defaults to 12 and `HOGAN_LOAD_WRITERS` to 2. With `hogan` mode, `HOGAN_LOAD_PURGE_TAG_PREFIX=unused-` makes each purge use a distinct unrelated tag instead of `site`. Reader traffic is closed-loop: a faster cache receives more requests, so compare throughput as well as latency and actual purge completion rate.
+
+## Run against packaged Vinyl
+
+```sh
+scripts/docker-test-packaged.sh
+HOGAN_DEBUG=0 scripts/docker-test-packaged.sh
+```
+
+This runs the same VTCs with `vinyld`, `vinyltest` and Vinyl's own VMODs installed from the Vinyl Cache package repository into a stock Debian 13 image, built from `docker/packaged.Dockerfile`. Only Hogan is compiled. The release and its tarball checksum are set at the top of the script; `VINYL_VERSION`, `VINYL_RELEASE` and `VINYL_SHA256` select another.
+
+The packages do not contain the storage headers, so the script unpacks the release tarball the packages were built from, configures it with the package's configure arguments and builds it for the headers `make` generates. Nothing from that tree is installed or run. The script stops if the tree's `vmod_abi.h` differs from the one `vinyl-cache-dev` installs. Its caches are under `.work/packaged/`, including a RocksDB compiled by that image's compiler.
+
+Installing the packages creates a `vinyl` user, and a `vinyld` started as root, as the package's service starts it, runs the cache process as that user. Hogan creates a missing store directory as root, which the cache process then cannot open: the start fails with `hogan: open(<directory>): Permission denied`. Create the directory first and give it to that user:
+
+```sh
+install -d -o vinyl -g vinyl /var/lib/hogan
+```
+
+The tests avoid this by running every `vinyld` with `-j none`. A run of the whole suite therefore ends with `scripts/packaged-jail-restart.sh`: it creates the directory as above, fills a tagged store under the default jail, stops `vinyld` with SIGTERM, starts it again with the origin gone, and expects every object served from the store.
 
 ## Install and load
 
