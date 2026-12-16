@@ -2644,11 +2644,12 @@ hogan_meta_check(const char *val, size_t len, struct hogan_meta *m)
 	return (HRC_OK);
 }
 
-/* Returns the Vary bytes inside val, or NULL if the record is unusable. */
+/* Returns the Vary bytes inside val, or NULL if the record is unusable, and
+ * the tag digests in *digests and *n. */
 static const uint8_t *
-hogan_fixed_check(const char *val, size_t len, struct hogan_fixed *f)
+hogan_fixed_parse(const char *val, size_t len, struct hogan_fixed *f,
+    const struct hg_digest **digests, unsigned *n)
 {
-	unsigned ntags;
 
 	if (len < sizeof *f)
 		return (NULL);
@@ -2656,8 +2657,8 @@ hogan_fixed_check(const char *val, size_t len, struct hogan_fixed *f)
 	if (f->magic != HOGAN_FIXED_MAGIC || f->version != HOGAN_FORMAT_VERSION ||
 	    len < sizeof *f + f->vary_len ||
 	    hg_packed_decode((const uint8_t *)val + sizeof *f + f->vary_len,
-	    len - sizeof *f - f->vary_len, NULL, &ntags) != 0 ||
-	    (f->flags & ~1U) != 0 || ((f->flags & 1) != (ntags != 0)))
+	    len - sizeof *f - f->vary_len, digests, n) != 0 ||
+	    (f->flags & ~1U) != 0 || ((f->flags & 1) != (*n != 0)))
 		return (NULL);
 	return ((const uint8_t *)val + sizeof *f);
 }
@@ -2666,12 +2667,19 @@ static int
 hogan_fixed_tags(const char *val, size_t len, struct hogan_fixed *f,
     const struct hg_digest **digests, unsigned *n)
 {
-	const uint8_t *vary = hogan_fixed_check(val, len, f);
 
-	if (vary == NULL)
-		return (-1);
-	return (hg_packed_decode(vary + f->vary_len,
-	    len - sizeof *f - f->vary_len, digests, n));
+	return (hogan_fixed_parse(val, len, f, digests, n) == NULL ? -1 : 0);
+}
+
+/* What a saved object counts in g_live_bytes and against disk=, from its
+ * fixed record of len bytes: the restore and the capacity scan must agree
+ * on it. */
+static uint64_t
+hogan_fixed_charge(const struct hogan_fixed *f, size_t len)
+{
+
+	return (hogan_rec_bytes(vbe64dec(f->fa_len), f->vary_len, f->attr_len) +
+	    len - sizeof *f - f->vary_len - 4);
 }
 
 /* What the 304 source check needs of the source object, copied while
@@ -6355,24 +6363,71 @@ hogan_load_iter_ok(struct hogan_sc *sc, rocksdb_iterator_t *it,
 	return (0);
 }
 
+/* Whether the loader restores the object with these records: m is NULL when
+ * its meta record is unusable, fv when it has no fixed record. Returns the
+ * Vary bytes in fv, with the fixed record in *f, its tag count in *ntags
+ * and the ban to attach the object to in *ban, or NULL to drop the object.
+ * The capacity scan asks the same question with the same t_now, so that it
+ * gives room only to objects that will be restored. The answer cannot
+ * change between the scan and the load: no purge can reach the store
+ * before the child answers the manager, and Vinyl's hold on the ban list
+ * keeps every ban BAN_FindBan() finds. Were a purge to come in between,
+ * it would only turn objects the scan counted into ones the loader drops,
+ * which wastes their room but never goes over a cap.
+ *
+ * A saved ban that is missing is never replaced by another: it may have
+ * been retired, which would be safe, or lost with its tests, which would
+ * not. A body record that cannot be read shows at the first use, as a
+ * placeholder, rather than here. */
+static const uint8_t *
+hogan_load_usable(struct hogan_sc *sc, uint64_t id, const struct hogan_meta *m,
+    const char *fv, size_t fvl, vtim_real t_now, struct hogan_fixed *f,
+    unsigned *ntags, struct ban **ban)
+{
+	const struct hg_digest *digests;
+	const uint8_t *vary;
+	int stale;
+
+	*ban = NULL;
+	if (m == NULL || fv == NULL || EXP_WHEN(m) < t_now)
+		return (NULL);
+	vary = hogan_fixed_parse(fv, fvl, f, &digests, ntags);
+	if (vary == NULL)
+		return (NULL);
+	PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
+	stale = hogan_tag_digests_stale_locked(sc, id, digests, *ntags);
+	PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
+	if (stale)
+		return (NULL);
+	*ban = BAN_FindBan(m->ban_t);
+	if (*ban == NULL)
+		return (NULL);
+	return (vary);
+}
+
 /* With a cap lower than what is on disk, find the oldest id to keep: walk
- * meta and fixed newest first, counting live objects and their bytes,
- * until one more would go over objects= or the live target. Ids are given
- * out when an object is created, so this keeps the newest created, which
- * is close to the newest saved; LRU order does not survive a restart.
- * Returns 0 to keep everything, and sets *dropped to the live objects
- * below the id returned. */
+ * meta and fixed newest first, counting the objects the loader would
+ * restore and their bytes, until one more would go over objects= or the
+ * live target. Ids are given out when an object is created, so this keeps
+ * the newest created, which is close to the newest saved; LRU order does
+ * not survive a restart. Returns 0 to keep everything, and sets *dropped
+ * to the objects below the id returned that had not expired. Those are
+ * judged on their meta record alone, so the count can include some the
+ * loader would have dropped anyway: reading their fixed records only for
+ * a counter would make the scan longer. */
 static uint64_t
 hogan_load_cut(struct hogan_sc *sc, vtim_real t_now, uint64_t *dropped)
 {
 	rocksdb_iterator_t *it = NULL, *fit = NULL;
 	struct hogan_meta m;
 	struct hogan_fixed f;
+	struct ban *ban;
 	enum hogan_rec_check chk;
 	const char *v, *fv;
 	size_t vl, fvl;
 	char key[8];
 	uint64_t id, fid = 0, n = 0, bytes = 0, cut = 0;
+	unsigned ntags;
 	int have_f;
 
 	*dropped = 0;
@@ -6407,11 +6462,11 @@ hogan_load_cut(struct hogan_sc *sc, vtim_real t_now, uint64_t *dropped)
 		if (!have_f || fid != id)
 			continue;
 		fv = rocksdb_iter_value(fit, &fvl);
-		if (hogan_fixed_check(fv, fvl, &f) == NULL)
+		if (hogan_load_usable(sc, id, &m, fv, fvl, t_now, &f, &ntags,
+		    &ban) == NULL)
 			continue;
 		n++;
-		bytes += hogan_rec_bytes(vbe64dec(f.fa_len), f.vary_len,
-		    f.attr_len) + fvl - sizeof f - f.vary_len - 4;
+		bytes += hogan_fixed_charge(&f, fvl);
 		if ((sc->cap_objects > 0 && n > sc->cap_objects) ||
 		    (sc->cap_disk > 0 && bytes > sc->live_target)) {
 			cut = id + 1;
@@ -6474,35 +6529,17 @@ hogan_restore_one(struct worker *wrk, struct hogan_sc *sc, uint64_t id,
 	struct hogan_obj *ho;
 	struct hogan_rec *r = NULL;
 	struct objcore *oc;
-	struct ban *ban = NULL;
-	const uint8_t *vary = NULL;
-	const struct hg_digest *digests;
+	struct ban *ban;
+	const uint8_t *vary;
 	vtim_real ban_t;
 	uint16_t vary_id = 0;
-	unsigned ntags = 0;
+	unsigned ntags;
 
 	*moved = 0;
-	memset(&f, 0, sizeof f);
-	if (fv != NULL) {
-		vary = hogan_fixed_check(fv, fvl, &f);
-		if (vary != NULL && hogan_fixed_tags(fv, fvl, &f, &digests,
-		    &ntags) != 0)
-			vary = NULL;
-	}
-	if (vary != NULL) {
-		PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
-		if (hogan_tag_digests_stale_locked(sc, id, digests, ntags))
-			vary = NULL;
-		PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
-	}
-	if (m != NULL && vary != NULL && EXP_WHEN(m) >= t_now)
-		ban = BAN_FindBan(m->ban_t);
-	/* A body record that cannot be read shows at the first use, as a
-	 * placeholder, rather than here. A saved ban that is missing is never
-	 * replaced by another: it may have been retired, which would be safe,
-	 * or lost with its tests, which would not. */
-	if (ban == NULL)
+	vary = hogan_load_usable(sc, id, m, fv, fvl, t_now, &f, &ntags, &ban);
+	if (vary == NULL)
 		return (0);
+	AN(ban);
 	ban_t = m->ban_t;
 
 	/* When every ban newer than the saved one is completed, nothing is
@@ -6560,8 +6597,7 @@ hogan_restore_one(struct worker *wrk, struct hogan_sc *sc, uint64_t id,
 	if (ntags != 0)
 		hogan_flag_set(ho, HO_F_TAGGED);
 	ho->qstate = HQ_SAVED;
-	ho->charged = hogan_rec_bytes(vbe64dec(f.fa_len), f.vary_len,
-	    f.attr_len) + fvl - sizeof f - f.vary_len - 4;
+	ho->charged = hogan_fixed_charge(&f, fvl);
 	oc->stobj->priv2 = (uintptr_t)ho;
 	EXP_COPY(oc, m);
 	/* Not yet visible to events, so no meta stripe needed. With the ban

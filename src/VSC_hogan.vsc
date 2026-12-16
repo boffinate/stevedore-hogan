@@ -747,7 +747,11 @@
 	:level:	info
 	:oneliner:	Objects dropped at startup to fit the caps
 
-	The oldest, by creation, of the live objects on disk.
+	The oldest, by creation, of the unexpired objects on disk. They are
+	judged on their metadata alone, so this can include objects that
+	would not have been restored anyway: those carrying a tag purged
+	since the save, tied to a ban that no longer exists, or with an
+	unreadable record.
 
 .. vinyl_vsc:: g_tag_pending_bytes
 	:type:	gauge
