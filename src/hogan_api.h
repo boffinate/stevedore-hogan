@@ -14,6 +14,4 @@ int hogan_tag_ready(const char *);
 const char *hogan_tag_incarnation(const char *);
 int hogan_tag_reconcile(const char *, const char *);
 int hogan_stopping(const char *);
-int hogan_load_purged(const struct vrt_ctx *, const char *, const void *,
-    size_t);
 #endif

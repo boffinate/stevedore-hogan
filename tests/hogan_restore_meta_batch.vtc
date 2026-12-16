@@ -5,20 +5,23 @@ vtest "hogan: restore updates share large batches, saves stay in ordinary ones"
 # batch of metadata updates only, and B is HOGAN_BATCH, the limit for any
 # other batch.
 #
-# 2M objects are saved, then the cache restarts with the loader held after
-# the first object. Once that object's update is written, batch writes are
-# held too, and one new object is fetched: its save is the batch held at
-# the gate, the only record queued. The loader is let go and queues 2M - 1
-# updates, which the cap of 2M lets through without waiting, and then 300
-# new objects are fetched, so the queue holds 2M - 1 updates followed by
-# 300 saves when the gate opens. The writer must then make exactly
+# 2M objects are saved, then the cache restarts with batch writes held at
+# test_write_gate and the loader held after the first object at
+# test_load_gate. The writer takes that object's update alone, the only
+# record queued, and holds it at the write gate. The store is restored
+# before the child answers the manager, so a script in the background
+# waits for both gates to hold and then lets the loader go. It queues 2M - 1
+# updates, which the cap of 2M lets through without waiting, the child
+# starts, and BAN_Compile() queues the start's ban list. Then 300 new
+# objects are fetched, so the queue holds 2M - 1 updates, the ban list and
+# 300 saves when the write gate opens. The writer must then make exactly
 #
-#   1 (the held save) + 2 (M updates, then M - 1 that stop at the first
-#   save) + ceil(300 / B) (the saves)
+#   1 (the held update) + 2 (M updates, then M - 1 that stop at the ban
+#   list) + ceil(301 / B) (the ban list and the saves)
 #
-# batches. A batch of updates limited to B, one that went on past a save,
-# or one larger than M changes that count; the last two also trip the
-# writer's own assertions.
+# batches. A batch of updates limited to B, one that went on past another
+# record, or one larger than M changes that count; the last two also trip
+# the writer's own assertions.
 
 shell {exec 2>/dev/null; yes 01234567 | tr -d '\n' | head -c 64 > ${tmpdir}/body.bin}
 
@@ -81,42 +84,36 @@ shell -exit 0 -expect " 0 errors" {
 shell {sh ${testdir}/hogan_stat.sh ${v1_name} c_persist $(cat ${tmpdir}/n)}
 
 vinyl v1 -stop
-shell {touch ${tmpdir}/lgate}
+shell {touch ${tmpdir}/lgate ${tmpdir}/wgate}
+shell {
+	(
+		for i in $(seq 600); do
+			test -f ${tmpdir}/lgate.held && test -f ${tmpdir}/wgate.held &&
+			    break
+			sleep 0.1
+		done
+		vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_queue_items \
+		    -f HOGAN.hogan.c_meta_update -f HOGAN.hogan.g_loaded |
+		    awk '{print $1, $2}' > ${tmpdir}/during
+		rm ${tmpdir}/lgate
+	) </dev/null >/dev/null 2>&1 &
+}
 vinyl v1 -start
 vinyl v1 -cliok "param.set vsl_mask none"
 
-# The loader holds after queueing the first object's update; let that and
-# the start's ban list reach the disk.
-shell {
-	for i in $(seq 300); do
-		test -f ${tmpdir}/lgate.held && exit 0
-		sleep 0.1
-	done
-	exit 1
-}
-vinyl v1 -expect HOGAN.hogan.c_meta_update == 1
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.g_loaded == 0
+# While the loader held, the writer held its first update and nothing
+# else was queued.
+shell -expect "HOGAN.hogan.g_queue_items 1" {cat ${tmpdir}/during}
+shell -expect "HOGAN.hogan.c_meta_update 0" {cat ${tmpdir}/during}
+shell -expect "HOGAN.hogan.g_loaded 0" {cat ${tmpdir}/during}
 
-# One save, alone in the batch held at the gate.
-shell {touch ${tmpdir}/wgate}
-shell -exit 0 {python3 -I ${tmpdir}/get.py ${v1_addr} ${v1_port} h 1}
-shell {
-	for i in $(seq 300); do
-		test -f ${tmpdir}/wgate.held && exit 0
-		sleep 0.1
-	done
-	exit 1
-}
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 1
-
-shell {rm ${tmpdir}/lgate}
-shell {sh ${testdir}/hogan_stat.sh ${v1_name} c_restored $(cat ${tmpdir}/n)}
 vinyl v1 -expect HOGAN.hogan.g_loaded == 1
-shell {sh ${testdir}/hogan_stat.sh ${v1_name} g_queue_items $(cat ${tmpdir}/n)}
+shell {sh ${testdir}/hogan_stat.sh ${v1_name} c_restored $(cat ${tmpdir}/n)}
+# The held update, the 2M - 1 behind it and the ban list.
+shell {sh ${testdir}/hogan_stat.sh ${v1_name} g_queue_items $(($(cat ${tmpdir}/n) + 1))}
 
 shell -exit 0 {python3 -I ${tmpdir}/get.py ${v1_addr} ${v1_port} s 300}
-shell {sh ${testdir}/hogan_stat.sh ${v1_name} g_queue_items $(($(cat ${tmpdir}/n) + 300))}
+shell {sh ${testdir}/hogan_stat.sh ${v1_name} g_queue_items $(($(cat ${tmpdir}/n) + 301))}
 
 shell {
 	vinylstat -n ${v1_name} -1 -f HOGAN.hogan.c_batch |
@@ -125,12 +122,12 @@ shell {
 shell {rm ${tmpdir}/wgate}
 
 vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.c_persist == 301
+vinyl v1 -expect HOGAN.hogan.c_persist == 300
 vinyl v1 -expect HOGAN.hogan.c_persist_fail == 0
 shell {sh ${testdir}/hogan_stat.sh ${v1_name} c_meta_update $(cat ${tmpdir}/n)}
 shell {
 	b=$(cat ${tmpdir}/b)
-	want=$(($(cat ${tmpdir}/batches) + 1 + 2 + (300 + b - 1) / b))
+	want=$(($(cat ${tmpdir}/batches) + 1 + 2 + (301 + b - 1) / b))
 	sh ${testdir}/hogan_stat.sh ${v1_name} c_batch $want
 }
 

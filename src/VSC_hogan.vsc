@@ -410,8 +410,7 @@
 	:level:	info
 	:oneliner:	Saved objects not restored at startup
 
-	Expired, unreadable, tied to a ban that no longer exists, purged by
-	URL before the loader reached them (c_restore_purged), or written
+	Expired, unreadable, tied to a ban that no longer exists, or written
 	in another on-disk format. A database in another format is cleared
 	whole, and every record in it counts here.
 
@@ -429,43 +428,6 @@
 	update naming it. They are part of c_restored, and their updates
 	are counted in c_meta_update once written.
 
-.. vinyl_vsc:: c_restore_purged
-	:type:	counter
-	:level:	info
-	:oneliner:	Saved objects not restored because their URL was purged during a load
-
-	The loader found the record after purged() had remembered its hash,
-	in this run or in one whose load a stop cut short. Counted when the
-	record is found, during the load, and also in c_restore_skip once the
-	loader has ended.
-
-.. vinyl_vsc:: c_load_purge
-	:type:	counter
-	:level:	info
-	:oneliner:	URL purges remembered for the loader
-
-	Hashes purged() added, or raised to cover this run's records, while
-	the load was unfinished. A purge of a hash already remembered does
-	not count again.
-
-.. vinyl_vsc:: c_load_purge_full
-	:type:	counter
-	:level:	info
-	:oneliner:	URL purges the store could not remember
-
-	purged() returned false because as many hashes as it may hold were
-	remembered already, or the entry could not be allocated or written.
-	The purger has to send the purge again.
-
-.. vinyl_vsc:: g_load_purges
-	:type:	gauge
-	:level:	info
-	:oneliner:	URL purges remembered for the loader now
-
-	0 once a load has run to its end: the table is freed then. After a
-	stop that cut the load short it keeps its value until the child
-	exits.
-
 .. vinyl_vsc:: g_loaded
 	:type:	gauge
 	:level:	info
@@ -473,11 +435,12 @@
 
 	0 from the start, and set once the loader has ended, after
 	c_restored, c_restore_skip and c_restore_newest hold their final
-	values, including for a store with nothing to restore. It says the
-	loader ended, not that it succeeded: a load cut short by a read
-	failure or by stopping also sets it. The writer may still be writing
-	the loader's metadata updates; wait for g_queue_items to reach 0 as
-	well before relying on them being on disk.
+	values, including for a store with nothing to restore. The loader
+	ends before the child answers the manager, so it is 1 by the time
+	the child serves. It says the loader ended, not that it succeeded: a
+	load cut short by a read failure also sets it. The writer may still
+	be writing the loader's metadata updates; wait for g_queue_items to
+	reach 0 as well before relying on them being on disk.
 
 .. vinyl_vsc:: g_unclean_wipe
 	:type:	gauge

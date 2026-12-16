@@ -1,0 +1,95 @@
+vtest "hogan: purges made straight after a start hold after the next restart"
+
+# The store is restored before the child answers the manager, so a purge
+# made as soon as the start has returned finds every restored object in
+# place. A URL purge of /a and a tag purge of /b's tag are the first
+# requests after a restart; after another restart both must still hold,
+# while /c is still a hit.
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: ta" -hdr "X-Gen: 1" -body "a-1"
+	rxreq
+	expect req.url == "/b"
+	txresp -hdr "X-Cache-Tags: tb" -hdr "X-Gen: 1" -body "b-1"
+	rxreq
+	expect req.url == "/c"
+	txresp -hdr "X-Cache-Tags: tc" -hdr "X-Gen: 1" -body "c-1"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags" \
+	-vcl+backend {
+	import hogan from "${vmodhogan}";
+
+	sub vcl_recv {
+		if (req.method == "PURGE") {
+			return (purge);
+		}
+		if (req.url == "/invalidate") {
+			if (hogan.invalidate("hogan", req.http.X-Tag)) {
+				return (synth(200));
+			}
+			return (synth(503));
+		}
+	}
+	sub vcl_hit { if (hogan.stale()) { return (restart); } }
+	sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+	sub vcl_backend_response { set beresp.ttl = 1h; }
+} -start
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	txreq -url "/b"
+	rxresp
+	txreq -url "/c"
+	rxresp
+} -run
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_persist == 3
+vinyl v1 -stop
+
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.c_restored == 3
+client c1 {
+	txreq -req PURGE -url "/a"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/invalidate" -hdr "X-Tag: tb"
+	rxresp
+	expect resp.status == 200
+} -run
+vinyl v1 -expect MAIN.n_purges == 1
+vinyl v1 -expect MAIN.n_obj_purged == 1
+vinyl v1 -expect MAIN.backend_req == 0
+vinyl v1 -stop
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: ta" -hdr "X-Gen: 2" -body "a-2"
+	rxreq
+	expect req.url == "/b"
+	txresp -hdr "X-Cache-Tags: tb" -hdr "X-Gen: 2" -body "b-2"
+} -start
+
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 0
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "a-2"
+	txreq -url "/b"
+	rxresp
+	expect resp.body == "b-2"
+	txreq -url "/c"
+	rxresp
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.body == "c-1"
+} -run
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 2

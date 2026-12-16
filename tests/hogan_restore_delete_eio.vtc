@@ -93,15 +93,37 @@ vinyl v1 -stop
 
 # The saved keep object is visited first. Its move to the newest ban proves
 # that the loader has committed the metadata rewrite before the gate releases
-# the three stale foo records into one delete batch.
+# the three stale foo records into one delete batch. The store is restored
+# before the child answers the manager, so a script in the background arms
+# the fault and opens the gate.
 shell {touch ${tmpdir}/load-gate}
+shell {
+	(
+		i=0
+		while test ! -f ${tmpdir}/load-gate.held && test $i -lt 100; do
+			sleep 0.1
+			i=$((i + 1))
+		done
+		test -f ${tmpdir}/load-gate.held && echo held > ${tmpdir}/during
+		i=0
+		while test $i -lt 100; do
+			q=$(vinylstat -n ${v1_name} -1 \
+			    -f HOGAN.hogan.g_queue_items | awk '{print $2}')
+			u=$(vinylstat -n ${v1_name} -1 \
+			    -f HOGAN.hogan.c_meta_update | awk '{print $2}')
+			test "$q" = 0 && test "$u" -ge 1 && break
+			sleep 0.1
+			i=$((i + 1))
+		done
+		echo "queue $q meta $u" >> ${tmpdir}/during
+		printf '%s\n%s\n' '${tmpdir}/hogan.db/' \
+		    '${tmpdir}/restore-delete-eio-fired' >"$HOGAN_WAL_FAULT_CONTROL"
+		rm ${tmpdir}/load-gate
+	) </dev/null >/dev/null 2>&1 &
+}
 vinyl v1 -start
-shell {i=0; while test ! -f ${tmpdir}/load-gate.held && test $i -lt 100; do sleep 0.1; i=$((i + 1)); done; test -f ${tmpdir}/load-gate.held}
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.c_meta_update >= 1
-shell {printf '%s\n%s\n' '${tmpdir}/hogan.db/' '${tmpdir}/restore-delete-eio-fired' >"$HOGAN_WAL_FAULT_CONTROL"}
-shell {rm ${tmpdir}/load-gate}
-shell {i=0; while test ! -f ${tmpdir}/restore-delete-eio-fired && test $i -lt 100; do sleep 0.1; i=$((i + 1)); done; test -f ${tmpdir}/restore-delete-eio-fired; test ! -e "$HOGAN_WAL_FAULT_CONTROL"}
+shell {cat ${tmpdir}/during; grep -q '^held$' ${tmpdir}/during; grep -q '^queue 0 meta [1-9]' ${tmpdir}/during}
+shell {test -f ${tmpdir}/restore-delete-eio-fired; test ! -e "$HOGAN_WAL_FAULT_CONTROL"}
 
 vinyl v1 -expect HOGAN.hogan.c_persist_fail == 3
 vinyl v1 -expect HOGAN.hogan.c_delete == 0

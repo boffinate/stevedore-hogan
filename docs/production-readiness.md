@@ -26,7 +26,7 @@ Enable startup quarantine on the tagged store:
 
 This is a readiness example, not a complete capacity configuration. See [memory sizing](memory.md) and [storage limits](storage-limits.md).
 
-Each new Vinyl child gets a unique 128-bit *incarnation*, identifying that particular child process, and starts with `g_tag_startup_unready=1`. Cached delivery, fetch reservations and reusable publication remain blocked. Purges are still accepted so a controller can replay them during restoration.
+Each new Vinyl child gets a unique 128-bit *incarnation*, identifying that particular child process, and starts with `g_tag_startup_unready=1`. Cached delivery, fetch reservations and reusable publication remain blocked. Purges are still accepted so a controller can replay them before it reconciles the child.
 
 A trusted controller must complete this sequence:
 
@@ -53,7 +53,7 @@ The tested diagnostic VCL restarts when its final check sees unreadiness; its re
 
 A stop keeps the store only if it ends cleanly, and it cannot end while clients keep sending on open connections. Take the child out of rotation first, let the VCL close the remaining connections with `hogan.stopping()`, then stop it, and check for the clean-stop line in the log: the steps are in [stopping a cache that is in use](persistence.md#stopping-a-cache-that-is-in-use).
 
-After the start, the child serves while it loads. If URLs can be purged in that time, the VCL must pass them to `hogan.purged()`, or the loader restores the purged copies: see [URL purges during restoration](persistence.md#url-purges-during-restoration). A purger that receives a 503 from that VCL must send the purge again.
+A start restores the whole store before the child answers the manager, and Vinyl listens on the client ports only after that: connections are refused until the restore has ended, and every purge the child accepts reaches the restored objects. Health checks see the node as down meanwhile. Set `startup_timeout` above the longest restore you expect: a start that takes longer than the larger of `startup_timeout` and `cli_timeout` is killed, and the next start empties the store. Hogan logs a line asking for `startup_timeout` to be raised once a start has taken more than half of that limit. See [restart](persistence.md#restart).
 
 ## Recovering from an uncertain write
 
@@ -74,9 +74,10 @@ Reopening alone does not reconcile the caller’s intent. Recovery needs a bound
 - `g_unclean=1`: the next start empties the store. Plan for the origin refill. `g_unclean_wipe=1` after a start means it has happened.
 - A rise in `g_tag_history_floor`: expect older unrelated objects to refetch. Compare externally recorded history with the store; floor and high-water gauges cannot detect every missing generation.
 - Directory bytes plus `g_disk_reserve` approaching `disk=`, low filesystem space or save refusals: reduce pressure before history and recovery run out of room. Distinguish invalidated objects from reclaimed physical bytes.
-- Loader completion or failure: wait for `g_loaded=1` before reading final restore counts, then check logs, persistence failures and expected inventory. The flag means the loader ended, not that it succeeded. `c_restore_skip` does not prove deletion committed.
+- Loader completion or failure: `g_loaded=1` once the child answers; check logs, persistence failures and expected inventory before trusting the restored contents. The flag means the loader ended, not that it succeeded. `c_restore_skip` does not prove deletion committed.
+- The log line `hogan: opening the store took ...`: the restore used more than half of the time the manager allows a start. Raise `startup_timeout` before the store grows further.
 
-Full object restoration need not delay serving if the history/replay handoff already proves safety. A controller that chooses to wait for restoration must also require a successful scan, no persistence failures and the expected inventory. A failed loader deletion may have committed despite its error; keep the child quarantined and recover on a healthy reopened or empty store.
+Object restoration always ends before the child serves. A controller that wants to trust the restored contents must also require a successful scan, no persistence failures and the expected inventory. A failed loader deletion may have committed despite its error; keep the child quarantined and recover on a healthy reopened or empty store.
 
 See [monitoring](monitoring.md) and [stopped-store auditing](cleanup-verifier.md) for the signals and their limits. Forced compaction is not proof that recovery succeeded.
 

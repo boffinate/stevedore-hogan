@@ -20,9 +20,7 @@ Use these only in disposable test stores. Paths must be absolute paths inside th
 | `test_ban_fail=<path>` | off | while the file exists, the key of every new ban fails to be written, as if RocksDB had returned an error. Vinyl then exports its whole ban list. |
 | `test_export_delay=<µs>` | off | sleep this long at the start of every ban list export, after Vinyl has taken its snapshot of the list. |
 | `test_meta_delay=<µs>` | off | sleep this long in a TTL or ban event that changes the saved metadata, between its first check and the second one it makes before queueing. |
-| `test_load_gate=<path>` | off | while the file exists, the loader waits before each saved object after the first. `<path>.held` is created when it starts waiting. An orderly stop releases this test wait. |
-| `test_load_purge_gate=<path>` | off | while the file exists, the loader waits between checking an object against the remembered URL purges and inserting it. `<path>.held` is created when it starts waiting. An orderly stop releases this test wait. |
-| `test_load_purge_max=<n>` | 65536 | how many purged URLs `hogan.purged()` remembers while a load is unfinished. |
+| `test_load_gate=<path>` | off | while the file exists, the loader waits before each saved object after the first. `<path>.held` is created when it starts waiting. The child does not answer the manager meanwhile, so vtest's `vinyl -start` does not return; a test acts from a script started in the background before it. Held past the manager's limit, the start is killed. |
 | `test_save_gate=<path>` | off | while the file exists, the writer's copy of a new object waits between reading the object's ban and taking its metadata lock. `<path>.held` is created when a copy starts waiting. |
 | `test_nofile=<n>` | off | set the open file limit to *n* (at least 64) instead of raising it. |
 | `test_write_gate=<path>` | off | while the file exists, every batch write waits before it is made, so the queue fills. `<path>.held` is created when a write starts waiting. |

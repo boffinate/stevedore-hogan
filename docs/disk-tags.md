@@ -126,7 +126,7 @@ By default, `walk=on` [background cleanup](background-cleanup.md#retiring-purge-
 
 The RAM table starts at 24 KiB and grows with its contents, up to about 32 bytes per configured entry at the limit. At the default limit, that is about 33.6 MB. `walk=on` can shrink an underused table; restart also sizes it to the retained history. See [history memory](memory.md#purge-history-memory) for temporary allocations and rebuild costs.
 
-On open, Hogan validates history and advances its ID allocator beyond all saved IDs, purge generations and the floor. Corrupt history prevents opening the store. The loader removes stale object records without reading bodies. History loads before fetch reservations or purges are admitted, so purges can run during object restoration.
+On open, Hogan validates history and advances its ID allocator beyond all saved IDs, purge generations and the floor. Corrupt history prevents opening the store. The loader removes stale object records without reading bodies. History loads before the loader runs, and the whole store is restored before the child accepts a request or a purge.
 
 ## Storage and memory
 

@@ -9,7 +9,7 @@ Run the commands below from the Hogan repository root. You need Docker, Git and 
 The harness currently expects two inputs that it does not create itself:
 
 1. A local image named `vinyl-cache-ubuntu-build:latest`. The workspace uses the recipe in the separate [libvmod-cachetag repository](https://github.com/boffinate/libvmod-cachetag), at `docker/vinyl-cache-ubuntu-build.Dockerfile`.
-2. A clean Vinyl source tree at `.work/vinyl-8b4fcbe36`, matching `VINYL_COMMIT` in `scripts/docker-test.sh`. Use unpatched source: the harness copies it and applies every patch in `patches/vinyl/`.
+2. A clean Vinyl source tree at `.work/vinyl-8b4fcbe36`, matching `VINYL_COMMIT` in `scripts/docker-test.sh`. Use unpatched source: the harness copies it and applies every patch in `patches/vinyl/`, currently `0001-hash-reject-dying-rushed-objects.patch` and `0002-object-publication-rejection-flag.patch`.
 
 With a sibling `libvmod-cachetag/` checkout, build the base image:
 
