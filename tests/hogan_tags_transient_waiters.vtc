@@ -1,0 +1,149 @@
+vtest "hogan: waiters given a rejected Transient object after its expiry all refetch"
+
+# A 1.8 MB response too big to save goes to Transient, and a purge of its
+# tag crosses its fetch. hogan rejects it at OEV_INSERT, which kills it, so
+# EXP_Insert() sends OEV_EXPIRE and drops expiry's reference before Vinyl
+# wakes any waiter. With rush_exponent=2 only two waiters get the object
+# from the fetch; each passes it on to two more as it takes its hit. Every
+# waiter then sleeps in vcl_hit before it asks stale(), well after the
+# expiry. All must still be told the object was rejected, and get what the
+# origin sends after the purge. hogan lets go of the object once no
+# request holds it.
+
+barrier b_ready cond 2
+barrier b_release cond 2
+
+server s1 {
+	rxreq
+	expect req.url == "/big"
+	barrier b_ready sync
+	barrier b_release sync
+	txresp -hdr "Connection: close" -hdr "X-Cache-Tags: foo" \
+	    -hdr "X-Gen: 1" -bodylen 1800000
+	accept
+	rxreq
+	expect req.url == "/big"
+	txresp -hdr "X-Cache-Tags: foo" -hdr "X-Gen: 2" -body "gen-2"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=128M,memtable=256K,queue=256K,tags=X-Cache-Tags" \
+	-arg "-prush_exponent=2" \
+	-cliok "param.set debug +syncvsl,+waitinglist" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+		import vtc;
+
+		sub vcl_hit {
+			if (req.restarts == 0) {
+				vtc.sleep(0.5s);
+			}
+			if (hogan.stale()) { return (restart); }
+		}
+		sub vcl_deliver {
+			if (hogan.stale()) { return (restart); }
+			set resp.http.X-Restarts = req.restarts;
+		}
+
+		sub vcl_recv {
+			if (req.url == "/invalidate") {
+				if (hogan.invalidate("hogan", "foo")) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch {
+			hogan.begin_fetch("hogan");
+		}
+		sub vcl_backend_response {
+			set beresp.ttl = 1h;
+		}
+	} -start
+
+client coriginator {
+	txreq -url "/big"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Gen == "2"
+	expect resp.http.X-Restarts == "1"
+} -start
+
+barrier b_ready sync
+
+logexpect l1 -v v1 -q Debug -g raw {
+	loop 6 {
+		expect * * Debug "on waiting list"
+	}
+} -start
+
+client cw1 {
+	txreq -url "/big"
+	rxresp
+	expect resp.http.X-Gen == "2"
+	expect resp.http.X-Restarts == "1"
+} -start
+client cw2 {
+	txreq -url "/big"
+	rxresp
+	expect resp.http.X-Gen == "2"
+	expect resp.http.X-Restarts == "1"
+} -start
+client cw3 {
+	txreq -url "/big"
+	rxresp
+	expect resp.http.X-Gen == "2"
+	expect resp.http.X-Restarts == "1"
+} -start
+client cw4 {
+	txreq -url "/big"
+	rxresp
+	expect resp.http.X-Gen == "2"
+	expect resp.http.X-Restarts == "1"
+} -start
+client cw5 {
+	txreq -url "/big"
+	rxresp
+	expect resp.http.X-Gen == "2"
+	expect resp.http.X-Restarts == "1"
+} -start
+client cw6 {
+	txreq -url "/big"
+	rxresp
+	expect resp.http.X-Gen == "2"
+	expect resp.http.X-Restarts == "1"
+} -start
+
+logexpect l1 -wait
+
+client cpurge {
+	txreq -url "/invalidate"
+	rxresp
+	expect resp.status == 200
+} -run
+
+barrier b_release sync
+
+client coriginator -wait
+client cw1 -wait
+client cw2 -wait
+client cw3 -wait
+client cw4 -wait
+client cw5 -wait
+client cw6 -wait
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 2
+vinyl v1 -expect HOGAN.hogan.c_too_big == 1
+vinyl v1 -expect HOGAN.hogan.c_tag_reject == 1
+
+client cafter {
+	loop 10 {
+		txreq -url "/big"
+		rxresp
+		expect resp.http.X-Gen == "2"
+		delay 0.2
+	}
+} -run
+vinyl v1 -expect HOGAN.hogan.g_tag_reject_held == 0
+vinyl v1 -expect MAIN.backend_req == 2

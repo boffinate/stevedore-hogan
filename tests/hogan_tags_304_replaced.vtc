@@ -1,0 +1,89 @@
+vtest "hogan: a hit on a 304 copy while its fetch ends does not reject it"
+
+# A revalidation's copy goes to malloc, so hogan judges it by its source in
+# A. Once the copy is complete, Vinyl kills the source it replaces, and only
+# then leaves the fetch's task and lets go of the fetch. A client that asks
+# again straight after its first response finds the copy in that moment.
+# test_fetch_end_gate holds the fetch there. The source is dying because it
+# was replaced, not because anything removed it, so the hit must be served
+# from the copy: no restart, no rejection and no third origin request.
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr {ETag: "a"} -body "old"
+	rxreq
+	expect req.url == "/a"
+	expect req.http.If-None-Match == {"a"}
+	txresp -status 304 -nolen
+	rxreq
+	txresp -body "refetched"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-smalloc=malloc,16M" \
+	-arg "-sA=hogan,${tmpdir}/a.db,16M,tags=X-Cache-Tags,test_fetch_end_gate=${tmpdir}/fetch_end" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_backend_fetch { hogan.begin_fetch("A"); }
+		sub vcl_backend_response {
+			set beresp.grace = 0s;
+			set beresp.keep = 1h;
+			if (beresp.was_304) {
+				set beresp.ttl = 1h;
+				set beresp.storage = storage.malloc;
+			} else {
+				set beresp.ttl = 1s;
+				set beresp.storage = storage.A;
+			}
+		}
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver {
+			if (hogan.stale()) { return (restart); }
+			set resp.http.X-Restarts = req.restarts;
+		}
+	} -start
+
+client cfill {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "old"
+} -run
+delay 1.2
+
+shell {touch ${tmpdir}/fetch_end}
+client crevalidate {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "old"
+	expect resp.http.X-Restarts == "0"
+} -run
+shell {
+	for n in $(seq 1 500); do
+		test -f ${tmpdir}/fetch_end.held && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
+
+client chit {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "old"
+	expect resp.http.X-Restarts == "0"
+} -run
+
+shell {rm ${tmpdir}/fetch_end}
+vinyl v1 -expect MAIN.backend_req == 2
+vinyl v1 -expect HOGAN.A.c_tag_reject == 0
+vinyl v1 -expect HOGAN.A.g_tag_reject_held == 0
+
+client cafter {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "old"
+	expect resp.http.X-Restarts == "0"
+} -run
+vinyl v1 -expect MAIN.backend_req == 2

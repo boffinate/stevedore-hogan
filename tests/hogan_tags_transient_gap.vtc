@@ -1,0 +1,109 @@
+vtest "hogan: a hit on a rejected Transient object before it is judged refetches"
+
+# Vinyl makes a fetched object visible before hogan judges one stored
+# outside hogan, at OEV_INSERT. The 1.8 MB response is too big to save, so
+# it goes to Transient, and a purge of its tag crosses its fetch.
+# test_publish_gate holds the fetch inside OEV_INSERT, after the object is
+# visible and before hogan has judged it. A lookup then finds it: stale()
+# must judge it there and then, kill it and send the request back, so that
+# it gets what the origin sends after the purge. The request that made the
+# fetch is told the same once the gate opens, and hogan lets go of the
+# rejected object once neither request holds it.
+
+barrier b_ready cond 2
+barrier b_release cond 2
+
+server s1 {
+	rxreq
+	expect req.url == "/big"
+	barrier b_ready sync
+	barrier b_release sync
+	txresp -hdr "Connection: close" -hdr "X-Cache-Tags: foo" \
+	    -hdr "X-Gen: 1" -bodylen 1800000
+	accept
+	rxreq
+	expect req.url == "/big"
+	txresp -hdr "X-Cache-Tags: foo" -hdr "X-Gen: 2" -body "gen-2"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=128M,memtable=256K,queue=256K,tags=X-Cache-Tags,test_publish_gate=${tmpdir}/publish" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver {
+			if (hogan.stale()) { return (restart); }
+			set resp.http.X-Restarts = req.restarts;
+		}
+
+		sub vcl_recv {
+			if (req.url == "/invalidate") {
+				if (hogan.invalidate("hogan", "foo")) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch {
+			hogan.begin_fetch("hogan");
+		}
+		sub vcl_backend_response {
+			set beresp.ttl = 1h;
+		}
+	} -start
+
+client coriginator {
+	txreq -url "/big"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Gen == "2"
+	expect resp.http.X-Restarts == "1"
+} -start
+
+barrier b_ready sync
+
+client cpurge {
+	txreq -url "/invalidate"
+	rxresp
+	expect resp.status == 200
+} -run
+
+shell {touch ${tmpdir}/publish}
+barrier b_release sync
+shell {
+	for n in $(seq 1 500); do
+		test -f ${tmpdir}/publish.held && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
+
+client cgap {
+	txreq -url "/big"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Gen == "2"
+	expect resp.http.X-Restarts == "1"
+} -run
+
+shell {rm ${tmpdir}/publish}
+client coriginator -wait
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 2
+vinyl v1 -expect HOGAN.hogan.c_too_big == 1
+vinyl v1 -expect HOGAN.hogan.c_tag_reject == 1
+
+# Each stale() call drops what no request holds any more; the first fetch
+# may still be reading its body for a moment.
+client cafter {
+	loop 10 {
+		txreq -url "/big"
+		rxresp
+		expect resp.http.X-Gen == "2"
+		delay 0.2
+	}
+} -run
+vinyl v1 -expect HOGAN.hogan.g_tag_reject_held == 0
+vinyl v1 -expect MAIN.backend_req == 2

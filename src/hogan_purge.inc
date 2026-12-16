@@ -299,7 +299,6 @@ hogan_tag_gen_writer(struct worker *wrk, void *priv)
 	unsigned n;
 	int result, uncertain = 0;
 
-	(void)wrk;
 	PTOK(pthread_mutex_lock(&sc->tag_purge_mtx));
 	for (;;) {
 		while (VTAILQ_EMPTY(&sc->tag_purges) && !sc->tag_purge_stop)
@@ -326,6 +325,9 @@ hogan_tag_gen_writer(struct worker *wrk, void *priv)
 		sc->tag_purge_count -= n;
 		sc->stats->g_tag_purge_jobs = sc->tag_purge_count;
 		PTOK(pthread_cond_broadcast(&sc->tag_purge_cond));
+		PTOK(pthread_mutex_unlock(&sc->tag_purge_mtx));
+		hogan_reject_sweep(wrk);
+		PTOK(pthread_mutex_lock(&sc->tag_purge_mtx));
 	}
 	PTOK(pthread_mutex_unlock(&sc->tag_purge_mtx));
 	return (NULL);
@@ -342,6 +344,7 @@ hogan_tag_invalidate_inner(const struct vrt_ctx *ctx, const char *store,
 
 	if (ctx == NULL || ctx->req == NULL || tag == NULL)
 		return (-1);
+	hogan_reject_sweep(ctx->req->wrk);
 	sc = hogan_tag_store(store);
 	/* History is loaded synchronously at open. Object restoration cannot
 	 * hide a dependency from generation checks, so it is not an admission gate. */

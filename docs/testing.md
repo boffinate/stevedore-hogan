@@ -110,6 +110,8 @@ All switches below require a debug build. The defaults describe ordinary builds;
 | `test_free_gate=<path>` | Disabled | Hold final free after queueing record deletion but before releasing pending tags; `<path>.held` signals the wait. |
 | `test_write_step=<path>` | Disabled | While `<path>.on` exists, let one batch through each time `<path>` appears, removing that file. `<path>.held` signals a wait; shutdown releases it. |
 | `test_insert_gate=<path>` | Disabled | Hold expiry insertion after publication but before the walker can find the object; `<path>.held` signals the wait. |
+| `test_publish_gate=<path>` | Disabled | Hold a fetch inside `OEV_INSERT`, after Vinyl has made the object visible and before this tagged store judges an object it did not store with a stub; `<path>.held` signals the wait. |
+| `test_fetch_end_gate=<path>` | Disabled | Hold a fetch that called `begin_fetch()` for this store at the end of its task, after Vinyl has finished the object and killed the one it replaces, while the fetch still holds its reservation; `<path>.held` signals the wait. |
 
 Walker pause points are `snapshot` (still holding the startup ordering lock), `started` (after releasing it), `kill` (before each removal), `kill.<n>` (before removal number *n*, starting at one), and `scanned`. In `walk=on`, additional points are `synced`, `written` and `retired`. `written` holds history-change and ordering locks between the removal write and its application in RAM, so concurrent purges wait. Gates require `walk=count`, `walk=kill` or `walk=on`.
 

@@ -709,6 +709,8 @@ struct hogan_sc {
 	unsigned		test_walk_backlog;
 	char			*test_walk_kill_id;
 	char			*test_insert_gate;
+	char			*test_publish_gate;
+	char			*test_fetch_end_gate;
 	char			*test_walk_sync_fail;
 	char			*test_walk_retire_fail;
 	double			test_walk_wait;	/* s, 0 for the default */
@@ -1143,6 +1145,19 @@ enum { HOGAN_AA_COUNT = 0
 };
 _Static_assert(HOGAN_FA_BYTES == 8 + 8 + 1 + 32 + 8 && HOGAN_VA_COUNT == 2 &&
     HOGAN_AA_COUNT == 1, "Vinyl's object attributes changed");
+
+/* Hogan must run on stock Vinyl. Against a build tree patched with an
+ * OEV_PUBLISH event or an extra object flag it would still compile, and
+ * its tests would pass on behaviour stock Vinyl does not have. */
+#ifdef OEV_PUBLISH
+#error "Vinyl was built with the OEV_PUBLISH patch; rebuild it unpatched"
+#endif
+#define OBJ_FLAG(U, l, v)	| (v)
+enum { HOGAN_OF_BITS = 0
+#include "tbl/obj_attr.h"
+};
+_Static_assert(HOGAN_OF_BITS == ((1 << 1) | (1 << 2) | (1 << 3) | (1 << 4)),
+    "Vinyl's object flags changed: a patched build, or a new Vinyl");
 
 /* CF fixed: written once, in the save's batch, and never rewritten. A
  * column family of its own, not a second key in meta, so that compactions
@@ -1633,6 +1648,10 @@ hogan_tag_store(const char *name)
 	return (NULL);
 }
 
+#ifdef HOGAN_DEBUG
+static void hogan_test_gate(const char *path);
+#endif
+
 static void v_matchproto_(vmod_priv_fini_f)
 hogan_tag_fetch_fini(VRT_CTX, void *priv)
 {
@@ -1641,6 +1660,9 @@ hogan_tag_fetch_fini(VRT_CTX, void *priv)
 	(void)ctx;
 	if (fs == NULL)
 		return;
+#ifdef HOGAN_DEBUG
+	hogan_test_gate(fs->sc->test_fetch_end_gate);
+#endif
 	hogan_order_lock(fs->sc);
 	VTAILQ_REMOVE(&fs->sc->tag_fetches, fs, list);
 	AN(fs->sc->tag_fetch_count);
@@ -2700,13 +2722,42 @@ hogan_fixed_tags(const char *val, size_t len, struct hogan_fixed *f,
 	    len - sizeof *f - f->vary_len, digests, n));
 }
 
-/* Called only under the replacement store's tag_order_mtx. A 304 source
- * belongs to the busyobj, so RocksDB can be read here without a lifetime
- * race. The ordering barrier keeps the generation view stable across the read. */
-static int
-hogan_tag_304_source_stale_locked(struct hogan_sc *sc, struct objcore *oc)
+/* What the 304 source check needs of the source object, copied while
+ * something keeps the object alive, so that the check can run after that
+ * guarantee is gone: an object's ID never changes. */
+struct hogan_304_src {
+	int			present;
+	const struct stevedore	*stv;
+	uint64_t		id;
+	int			dying;
+	int			tagged;
+};
+
+static void
+hogan_304_src_copy(struct hogan_304_src *src, const struct objcore *oc)
 {
-	struct hogan_obj *ho;
+	const struct hogan_obj *ho;
+
+	memset(src, 0, sizeof *src);
+	if (oc == NULL)
+		return;
+	src->present = 1;
+	src->stv = oc->stobj->stevedore;
+	src->dying = (oc->flags & OC_F_DYING) != 0;
+	if (oc->stobj->priv2 == 0 || src->stv == NULL ||
+	    src->stv->methods != &hogan_methods)
+		return;
+	ho = hogan_ho(oc);
+	src->id = ho->id;
+	src->tagged = (hogan_flags(ho) & HO_F_TAGGED) != 0;
+}
+
+/* Called only under sc's tag_order_mtx, which keeps the generation view
+ * stable across the RocksDB read. */
+static int
+hogan_tag_304_src_stale_locked(struct hogan_sc *sc,
+    const struct hogan_304_src *src)
+{
 	struct hogan_tag_pending *pending;
 	struct hogan_fixed fixed;
 	const struct hg_digest *digests;
@@ -2718,21 +2769,20 @@ hogan_tag_304_source_stale_locked(struct hogan_sc *sc, struct objcore *oc)
 		return (1);
 	if (sc->tag_gen == NULL)
 		return (0);
-	if (oc == NULL)
+	if (!src->present)
 		return (0);
-	if (oc->flags & OC_F_DYING)
+	if (src->dying)
 		return (1);
-	if (oc->stobj->stevedore != sc->stv || oc->stobj->priv2 == 0)
+	if (src->stv != sc->stv || src->id == 0)
 		return (0);
-	ho = hogan_ho(oc);
-	if ((oc->flags & OC_F_DYING) || ho->id < hg_map_floor(sc->tag_gen))
+	if (src->id < hg_map_floor(sc->tag_gen))
 		return (1);
-	pending = hogan_tag_pending_find_locked(sc, ho->id);
+	pending = hogan_tag_pending_find_locked(sc, src->id);
 	if (pending != NULL)
-		return (hogan_tag_set_stale_locked(sc, ho->id, pending->set));
-	if (!(hogan_flags(ho) & HO_F_TAGGED) || ho->id > sc->tag_gen_high)
+		return (hogan_tag_set_stale_locked(sc, src->id, pending->set));
+	if (!src->tagged || src->id > sc->tag_gen_high)
 		return (0);
-	hogan_key(ho->id, key);
+	hogan_key(src->id, key);
 	value = rocksdb_get_cf(sc->db, sc->ropt, sc->cf_fixed, key, sizeof key,
 	    &len, &err);
 	if (err != NULL || value == NULL ||
@@ -2741,12 +2791,23 @@ hogan_tag_304_source_stale_locked(struct hogan_sc *sc, struct objcore *oc)
 		if (value != NULL) rocksdb_free(value);
 		return (1);
 	}
-	if (hogan_tag_digests_stale_locked(sc, ho->id, digests, n)) {
+	if (hogan_tag_digests_stale_locked(sc, src->id, digests, n)) {
 		rocksdb_free(value);
 		return (1);
 	}
 	rocksdb_free(value);
 	return (0);
+}
+
+/* Called only under the replacement store's tag_order_mtx. A 304 source
+ * belongs to the busyobj, which the caller's fetch keeps alive. */
+static int
+hogan_tag_304_source_stale_locked(struct hogan_sc *sc, struct objcore *oc)
+{
+	struct hogan_304_src src;
+
+	hogan_304_src_copy(&src, oc);
+	return (hogan_tag_304_src_stale_locked(sc, &src));
 }
 
 /* Checks the attribute block at the start of a CF body value against the
@@ -5474,21 +5535,359 @@ hogan_oc_expire(struct worker *wrk, void *priv, struct objcore *oc,
 	PTOK(pthread_mutex_unlock(stripe));
 }
 
+/*--------------------------------------------------------------------
+ * Rejected objects
+ *
+ * A response rejected at publication is killed, so no later lookup finds
+ * it. The requests that already hold it still deliver it unless stale()
+ * tells them otherwise: the request that made the fetch, the requests that
+ * waited for it, those that a waiter passes it on to as it takes its own
+ * hit, and a lookup that found it before it was judged. Vinyl hands a
+ * dying object to waiters like any other, and dying alone is no reason to
+ * restart, so for an object stored outside a tagged Hogan store nothing in
+ * the object can carry the verdict. Hogan therefore keeps a reference to
+ * each rejected object, on a list that stale() consults for a dying one.
+ *
+ * An entry goes once Hogan's reference is the only one left. A dying
+ * object gains references only from requests that already hold it, so none
+ * can come after that. OEV_EXPIRE is too early: for an object killed while
+ * EXP_Insert() inserts it, expiry lets go before the waiters are woken.
+ *
+ * Lock order: hogan_rej_mtx, then oh->mtx. Never taken under tag_order_mtx.
+ */
+
+struct hogan_rej {
+	struct objcore		*oc;
+	struct hogan_sc		*sc;
+};
+
+static pthread_mutex_t hogan_rej_mtx = PTHREAD_MUTEX_INITIALIZER;
+static struct hogan_rej *hogan_rej;
+static unsigned hogan_rej_cap;
+/* Written under hogan_rej_mtx, read without it on every stale() call, so
+ * that an empty list costs a hit one load and one branch. */
+static unsigned hogan_rej_n;
+
+/* Returns whether oc was not on the list yet. Called before oc is killed,
+ * so that a request that sees it dying finds it listed. */
+static int
+hogan_reject_hold(struct hogan_sc *sc, struct objcore *oc)
+{
+	struct hogan_rej *r;
+	unsigned i, cap;
+
+	PTOK(pthread_mutex_lock(&hogan_rej_mtx));
+	for (i = 0; i < hogan_rej_n; i++) {
+		if (hogan_rej[i].oc == oc) {
+			PTOK(pthread_mutex_unlock(&hogan_rej_mtx));
+			return (0);
+		}
+	}
+	if (hogan_rej_n == hogan_rej_cap) {
+		cap = hogan_rej_cap == 0 ? 16 : hogan_rej_cap * 2;
+		r = realloc(hogan_rej, cap * sizeof *r);
+		/* Without its entry, the requests holding a rejected object
+		 * would deliver it. */
+		AN(r);
+		hogan_rej = r;
+		hogan_rej_cap = cap;
+	}
+	HSH_Ref(oc);
+	hogan_rej[hogan_rej_n].oc = oc;
+	hogan_rej[hogan_rej_n].sc = sc;
+	__atomic_store_n(&hogan_rej_n, hogan_rej_n + 1, __ATOMIC_RELEASE);
+	PTOK(pthread_mutex_unlock(&hogan_rej_mtx));
+	HSTAT_ADD(sc, g_tag_reject_held, 1);
+	return (1);
+}
+
+static int
+hogan_reject_has(const struct objcore *oc)
+{
+	unsigned i;
+	int found = 0;
+
+	if (__atomic_load_n(&hogan_rej_n, __ATOMIC_ACQUIRE) == 0)
+		return (0);
+	PTOK(pthread_mutex_lock(&hogan_rej_mtx));
+	for (i = 0; i < hogan_rej_n && !found; i++)
+		found = hogan_rej[i].oc == oc;
+	PTOK(pthread_mutex_unlock(&hogan_rej_mtx));
+	return (found);
+}
+
+#define HOGAN_REJ_BATCH 16
+
+/* Drops up to a batch of the entries whose only remaining reference is
+ * Hogan's. The references go after the list is unlocked: a final one
+ * frees the object.
+ *
+ * Nothing drops the entries still held at the stop. A rejected object
+ * either has no stub or was killed before its fetch ended, and so was
+ * never saved: there is no record on disk to delete, and the references
+ * only keep memory the exiting child gives back anyway. Dropping them
+ * regardless would let a request still running then deliver one: Vinyl
+ * does not wait for requests before closing the stores. */
+static void
+hogan_reject_drop(struct worker *wrk)
+{
+	struct hogan_rej done[HOGAN_REJ_BATCH];
+	struct objcore *oc;
+	struct objhead *oh;
+	unsigned i, j, n = 0;
+	int last;
+
+	if (pthread_mutex_trylock(&hogan_rej_mtx) != 0)
+		return;
+	for (i = j = 0; i < hogan_rej_n; i++) {
+		oc = hogan_rej[i].oc;
+		if (n == HOGAN_REJ_BATCH)
+			last = 0;
+		else {
+			oh = oc->objhead;
+			Lck_Lock(&oh->mtx);
+			last = oc->refcnt == 1;
+			Lck_Unlock(&oh->mtx);
+		}
+		if (last)
+			done[n++] = hogan_rej[i];
+		else
+			hogan_rej[j++] = hogan_rej[i];
+	}
+	__atomic_store_n(&hogan_rej_n, j, __ATOMIC_RELEASE);
+	PTOK(pthread_mutex_unlock(&hogan_rej_mtx));
+	for (i = 0; i < n; i++) {
+		HSTAT_SUB(done[i].sc, g_tag_reject_held, 1);
+		(void)HSH_DerefObjCore(wrk, &done[i].oc);
+	}
+}
+
+/* From any context with a worker that comes by while the list is not
+ * empty: a hit, a purge, the purge writer. */
+static inline void
+hogan_reject_sweep(struct worker *wrk)
+{
+
+	if (__atomic_load_n(&hogan_rej_n, __ATOMIC_RELAXED) != 0)
+		hogan_reject_drop(wrk);
+}
+
+/*--------------------------------------------------------------------
+ * Publication
+ *
+ * Vinyl makes a fetched object visible in HSH_Unbusy(). Before that it
+ * calls the object's own stevedore, hogan_objsetstate() for an object in a
+ * Hogan store, but nothing for an object stored elsewhere: in Transient,
+ * in a store that is not Hogan's, or in a Hogan store without a stub
+ * (hit-for-miss, a Vary too long to keep). For those the first call is
+ * OEV_INSERT, which EXP_Insert() sends from HSH_Unbusy() once the object
+ * is visible, in the same thread, before the requests that waited for the
+ * fetch are woken and before the fetch's own request can go on. A lookup
+ * can find such an object in between; stale() judges it itself then
+ * (hogan_stale_gap()).
+ *
+ * Every tagged store judges every object by the same rules, wherever it
+ * is stored: hogan_pub_judge().
+ */
+
+/* An object that hogan_objsetstate() judged before it was visible. */
+static inline int
+hogan_oc_stubbed(const struct objcore *oc)
+{
+
+	return (oc->stobj->stevedore != NULL && oc->stobj->priv2 != 0 &&
+	    oc->stobj->stevedore->methods == &hogan_methods);
+}
+
+/* Stores with tags=, counted at open. */
+static unsigned hogan_tag_store_n;
+
+enum hogan_pub {
+	HOGAN_PUB_KEEP,
+	HOGAN_PUB_KILL,
+	HOGAN_PUB_REJECT,
+};
+
+/* The fetch that made an object, as far as publication needs it. */
+struct hogan_pub_fetch {
+	/* The store that holds its reservation, if it has one. */
+	struct hogan_sc		*sc;
+	uint64_t		reservation;
+	int			was_304;
+	struct hogan_304_src	src;
+};
+
+/* With bo, the caller's own fetch, which stays alive; its reservation is
+ * looked up only if reserved is set. Without bo, the fetch whose object is
+ * oc, if one is still in its VCL task: a listed hogan_fetch_state keeps
+ * its busyobj and that busyobj's stale_oc alive, because Vinyl leaves the
+ * task before it drops either. Returns whether the fetch was found. */
+static int
+hogan_pub_fetch(struct hogan_pub_fetch *pf, const struct busyobj *bo,
+    const struct objcore *oc, int reserved)
+{
+	struct hogan_fetch_state *fs;
+	struct stevedore *stv;
+	struct hogan_sc *sc;
+
+	memset(pf, 0, sizeof *pf);
+	if (bo != NULL) {
+		pf->was_304 = bo->was_304;
+		if (bo->was_304)
+			hogan_304_src_copy(&pf->src, bo->stale_oc);
+		if (!reserved)
+			return (1);
+	}
+	STV_Foreach(stv) {
+		if (stv->methods != &hogan_methods)
+			continue;
+		CAST_OBJ_NOTNULL(sc, stv->priv, HOGAN_SC_MAGIC);
+		if (sc->tags_header == NULL)
+			continue;
+		hogan_order_lock(sc);
+		VTAILQ_FOREACH(fs, &sc->tag_fetches, list)
+			if (bo != NULL ? fs->bo == bo :
+			    fs->bo->fetch_objcore == oc)
+				break;
+		if (fs != NULL) {
+			pf->sc = sc;
+			pf->reservation = fs->reservation;
+			if (bo == NULL) {
+				pf->was_304 = fs->bo->was_304;
+				if (fs->bo->was_304)
+					hogan_304_src_copy(&pf->src,
+					    fs->bo->stale_oc);
+			}
+		}
+		PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
+		if (fs != NULL)
+			return (1);
+	}
+	return (bo != NULL);
+}
+
+/* Whether sc's tag header decides about oc. A stubbed object in sc has its
+ * tags registered by hogan_tag_register(). An object in another Hogan store
+ * is that store's to judge, except in Transient, which every store
+ * shares. */
+static int
+hogan_pub_tags_apply(const struct hogan_sc *sc, const struct objcore *oc)
+{
+	const struct stevedore *stv = oc->stobj->stevedore;
+
+	if (stv == sc->stv)
+		return (oc->stobj->priv2 == 0);
+	return (stv == stv_transient || stv->methods != &hogan_methods);
+}
+
+/* What tagged store sc decides about oc:
+ *  - A 304 whose source is in sc and stale under its tags is rejected,
+ *    wherever the copy is stored and whatever tags it now carries.
+ *  - Nothing of sc's is published while sc is uncertain or not ready.
+ *  - A response with sc's tag header that sc does not store with a stub
+ *    cannot be checked later, so it is killed: the requests holding it
+ *    deliver it, and no later lookup finds it. If a purge of one of its
+ *    tags crossed its fetch, it is rejected as well, so that they fetch
+ *    again under a new reservation. Only for a purge known to have
+ *    crossed: a header that does not parse, a fetch without a reservation
+ *    or a store that is not ready would reject the refetch too, and the
+ *    requests would run out of restarts. */
+static enum hogan_pub
+hogan_pub_judge(struct worker *wrk, struct hogan_sc *sc, struct objcore *oc,
+    const struct hogan_pub_fetch *pf)
+{
+	struct hogan_tagset *set = NULL;
+	const char *value = NULL;
+	char *err = NULL;
+	enum hogan_pub v = HOGAN_PUB_KEEP;
+	int multiple = 0, tags, unready;
+
+	AN(sc->tags_header);
+	tags = hogan_pub_tags_apply(sc, oc);
+	if (tags)
+		value = hogan_tag_header(wrk, oc, sc, &multiple);
+	/* Parsed before the lock: it allocates. */
+	if (value != NULL && !multiple && pf->sc == sc) {
+		set = hogan_tags_parse(value, strlen(value), sc->tag_max_count,
+		    sc->tag_max_bytes, &err);
+		free(err);
+	}
+	hogan_order_lock(sc);
+	unready = sc->tag_uncertain || sc->tag_startup_unready;
+	if (pf->was_304 && pf->src.stv == sc->stv &&
+	    hogan_tag_304_src_stale_locked(sc, &pf->src))
+		v = HOGAN_PUB_REJECT;
+	else if (unready && oc->stobj->stevedore == sc->stv)
+		v = HOGAN_PUB_KILL;
+	else if (value != NULL) {
+		v = HOGAN_PUB_KILL;
+		if (set != NULL && pf->reservation != 0 && !unready &&
+		    hogan_tag_set_stale_locked(sc, pf->reservation, set))
+			v = HOGAN_PUB_REJECT;
+	}
+	PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
+	hogan_tagset_free(set);
+	return (v);
+}
+
+/* Not under any lock: HSH_Kill() and HSH_Ref() take oh->mtx. */
+static void
+hogan_pub_apply(struct hogan_sc *sc, struct objcore *oc, enum hogan_pub v)
+{
+
+	if (v == HOGAN_PUB_KEEP)
+		return;
+	if (v == HOGAN_PUB_REJECT && hogan_reject_hold(sc, oc))
+		HSTAT_ADD(sc, c_tag_reject, 1);
+	HSH_Kill(oc);
+}
+
+/* Every tagged store's verdict on oc, applied. Returns the strongest. */
+static enum hogan_pub
+hogan_pub_judge_all(struct worker *wrk, struct objcore *oc,
+    const struct hogan_pub_fetch *pf)
+{
+	struct stevedore *stv;
+	struct hogan_sc *sc;
+	enum hogan_pub v, worst = HOGAN_PUB_KEEP;
+
+	STV_Foreach(stv) {
+		if (stv->methods != &hogan_methods)
+			continue;
+		CAST_OBJ_NOTNULL(sc, stv->priv, HOGAN_SC_MAGIC);
+		if (sc->tags_header == NULL)
+			continue;
+		v = hogan_pub_judge(wrk, sc, oc, pf);
+		hogan_pub_apply(sc, oc, v);
+		if (v > worst)
+			worst = v;
+	}
+	return (worst);
+}
+
 /* Every object, fetched or restored, enters the registry here and nowhere
  * else: EXP_Insert() sends OEV_INSERT holding the reference that expiry
  * keeps until after OEV_EXPIRE, so every entry is covered by it, also when
  * EXP_Remove() came first and EXP_Insert() sends OEV_EXPIRE straight
  * after. A fetched object is published a moment before this, and until
  * then the walker cannot find it by ID; its queued tag set keeps its tags
- * from being cleared, and the hit check or a later pass kills it. */
+ * from being cleared, and the hit check or a later pass kills it.
+ *
+ * A fetched object that hogan_objsetstate() did not see is judged here,
+ * also when it is already dying: a lookup that found it first may have
+ * killed it without the rejection that its waiters need. HSH_Kill() may
+ * run here, because neither HSH_Unbusy() nor HSH_Insert() holds oh->mtx
+ * across EXP_Insert(). A restored object has no busyobj and is not
+ * judged. */
 static void v_matchproto_(obj_event_f)
 hogan_oc_insert(struct worker *wrk, void *priv, struct objcore *oc,
     unsigned ev)
 {
 	struct hogan_sc *sc;
 	struct hogan_obj *ho;
+	struct hogan_pub_fetch pf;
+	struct busyobj *bo;
 
-	(void)wrk;
 	assert(ev == OEV_INSERT);
 	CAST_OBJ_NOTNULL(sc, priv, HOGAN_SC_MAGIC);
 	CHECK_OBJ_NOTNULL(oc, OBJCORE_MAGIC);
@@ -5501,107 +5900,51 @@ hogan_oc_insert(struct worker *wrk, void *priv, struct objcore *oc,
 		if (!hogan_reg_insert(sc, oc, ho))
 			__atomic_fetch_or(&oc->flags, OC_F_DYING, __ATOMIC_RELEASE);
 	}
-	/* A pre-publication rejection can belong to Transient. Every tagged
-	 * store subscriber removes expiry now that EXP_Insert has run. */
-	if (sc->tags_header != NULL && (oc->flags & OC_F_DYING))
+	if (sc->tags_header == NULL)
+		return;
+	bo = THR_GetBusyobj();
+	if (!hogan_oc_stubbed(oc) && bo != NULL && bo->fetch_objcore == oc) {
+#ifdef HOGAN_DEBUG
+		hogan_test_gate(sc->test_publish_gate);
+#endif
+		(void)hogan_pub_fetch(&pf, bo, oc, 1);
+		hogan_pub_apply(sc, oc, hogan_pub_judge(wrk, sc, oc, &pf));
+	}
+	/* Killed before EXP_Insert() could take note, by hogan_objsetstate()
+	 * or by a hit. Every tagged store's subscriber removes it now. */
+	if (oc->flags & OC_F_DYING)
 		EXP_Remove(oc, NULL);
 }
 
-/* OEV_PUBLISH is emitted by the pinned Vinyl patch before HSH_Unbusy for
- * every reusable response. Hogan's storage method cannot see a response
- * routed directly to Transient, so reject tagged Transient/stubless objects
- * here. The normal Hogan method performs the full parse and registration.
- *
- * Such an object is only marked dying: no later request finds it, but the
- * requests waiting for its fetch deliver it, and stale() has nothing of
- * hogan's to judge it by. If one of its tags was purged after its fetch
- * reserved an id, those requests would get what the purge was for, so it
- * is marked rejected as well, which stale() does report: they restart and
- * fetch again, under a new reservation. Only for a purge known to have
- * crossed: a header that does not parse or a view that is not ready would
- * reject the refetch too, and the requests would run out of restarts. */
-static void v_matchproto_(obj_event_f)
-hogan_oc_publish(struct worker *wrk, void *priv, struct objcore *oc,
-    unsigned ev)
-{
-	struct hogan_sc *sc;
-	struct hogan_fetch_state *fs;
-	struct hogan_tagset *set = NULL;
-	struct busyobj *bo;
-	const char *tag;
-	char *err = NULL;
-	int multiple, elsewhere, crossed = 0;
-
-	assert(ev == OEV_PUBLISH);
-	CAST_OBJ_NOTNULL(sc, priv, HOGAN_SC_MAGIC);
-	CHECK_OBJ_NOTNULL(oc, OBJCORE_MAGIC);
-	bo = THR_GetBusyobj();
-	/* The source store owns a copied body's dependency even when VCL moves
-	 * its replacement to another store or removes the response tag header. */
-	if (sc->tags_header != NULL && bo != NULL && bo->was_304 &&
-	    bo->stale_oc != NULL && bo->stale_oc->stobj->stevedore == sc->stv) {
-		int rejected;
-		hogan_order_lock(sc);
-		rejected = hogan_tag_304_source_stale_locked(sc, bo->stale_oc);
-		PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
-		if (rejected) {
-			ObjSetFlag(wrk, oc, OF_PUBLISH_REJECTED, 1);
-			__atomic_fetch_or(&oc->flags, OC_F_DYING, __ATOMIC_RELEASE);
-			HSTAT_ADD(sc, c_tag_reject, 1);
-			return;
-		}
-	}
-	/* Each Hogan store validates its own publication. Other Hogan stores
-	 * can use the same header without sharing this store's fetch capture. */
-	if (oc->stobj->stevedore != NULL &&
-	    oc->stobj->stevedore != sc->stv &&
-	    oc->stobj->stevedore != stv_transient &&
-	    oc->stobj->stevedore->methods == &hogan_methods)
-		return;
-	bo = THR_GetBusyobj();
-	tag = hogan_tag_header(wrk, oc, sc, &multiple);
-	elsewhere = oc->stobj->stevedore != sc->stv || oc->stobj->priv2 == 0;
-	/* Parsed before the lock: it allocates. */
-	if (tag != NULL && !multiple && elsewhere) {
-		set = hogan_tags_parse(tag, strlen(tag), sc->tag_max_count,
-		    sc->tag_max_bytes, &err);
-		free(err);
-	}
-	hogan_order_lock(sc);
-	fs = bo == NULL ? NULL : hogan_tag_fetch_locked(sc, bo);
-	if (((sc->tag_uncertain || sc->tag_startup_unready) &&
-	    oc->stobj->stevedore == sc->stv) ||
-	    (tag != NULL && (fs == NULL || fs->sc != sc || multiple ||
-	    elsewhere)))
-		__atomic_fetch_or(&oc->flags, OC_F_DYING, __ATOMIC_RELEASE);
-	if (set != NULL && fs != NULL && fs->sc == sc &&
-	    fs->reservation != 0 && !sc->tag_uncertain &&
-	    !sc->tag_startup_unready)
-		crossed = hogan_tag_set_stale_locked(sc, fs->reservation, set);
-	PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
-	hogan_tagset_free(set);
-	if (crossed) {
-		ObjSetFlag(wrk, oc, OF_PUBLISH_REJECTED, 1);
-		HSTAT_ADD(sc, c_tag_reject, 1);
-	}
-}
-
-/* The callback's const objcore is a Vinyl ABI choice. This writes only
- * Hogan-owned tag state and runs before HSH_Unbusy publishes the object;
- * the object enters the registry later, in hogan_oc_insert(). */
+/* The callback's const objcore is a Vinyl ABI choice. This runs before
+ * HSH_Unbusy() publishes the object, so what it kills no lookup ever
+ * finds; the object enters the registry later, in hogan_oc_insert(). */
 static void v_matchproto_(objsetstate_f)
 hogan_objsetstate(struct worker *wrk, const struct objcore *coc,
     enum boc_state_e next)
 {
 	struct objcore *oc = (struct objcore *)(uintptr_t)coc;
+	struct hogan_pub_fetch pf;
 	struct hogan_sc *sc;
 	struct hogan_obj *ho;
+	struct busyobj *bo;
 
-	(void)wrk;
 	CHECK_OBJ_NOTNULL(oc, OBJCORE_MAGIC);
 	if (oc->stobj->stevedore == NULL || oc->stobj->priv2 == 0 ||
 	    oc->flags & OC_F_PRIVATE || oc->boc->state >= BOS_STREAM ||
 	    next < BOS_STREAM || next == BOS_FAILED || next == BOS_REQ_DONE)
+		return;
+	if (hogan_tag_store_n == 0)
+		return;
+	bo = THR_GetBusyobj();
+	if (bo != NULL && bo->fetch_objcore != oc)
+		bo = NULL;
+	/* Every tagged store first, whether or not this one has tags: a 304
+	 * copied here can come from any of them. Only in Transient do other
+	 * stores' tag rules, and with them the reservation, apply. */
+	(void)hogan_pub_fetch(&pf, bo, oc,
+	    oc->stobj->stevedore == stv_transient);
+	if (hogan_pub_judge_all(wrk, oc, &pf) != HOGAN_PUB_KEEP)
 		return;
 	sc = hogan_sc_of(oc);
 	if (sc->tags_header == NULL)
@@ -8666,6 +9009,22 @@ hogan_init(struct stevedore *parent, int ac, char * const *av)
 				AN(sc->test_insert_gate);
 				e = NULL;
 			}
+		} else if (!strncmp(arg, "test_publish_gate=", 18)) {
+			if (arg[18] != '/')
+				e = "test_publish_gate must be an absolute path";
+			else {
+				sc->test_publish_gate = strdup(arg + 18);
+				AN(sc->test_publish_gate);
+				e = NULL;
+			}
+		} else if (!strncmp(arg, "test_fetch_end_gate=", 20)) {
+			if (arg[20] != '/')
+				e = "test_fetch_end_gate must be an absolute path";
+			else {
+				sc->test_fetch_end_gate = strdup(arg + 20);
+				AN(sc->test_fetch_end_gate);
+				e = NULL;
+			}
 		} else if (!strncmp(arg, "test_walk_sync_fail=", 20)) {
 			if (arg[20] != '/')
 				e = "test_walk_sync_fail must be an absolute path";
@@ -9040,6 +9399,7 @@ hogan_open(struct stevedore *st)
 		WRK_BgThread(&sc->tag_purger, "hogan-tag-gen", hogan_tag_gen_writer,
 		    sc);
 		sc->tag_purge_started = 1;
+		hogan_tag_store_n++;
 	}
 
 	/* Holding the ban list keeps every reloaded ban alive, and the lurker
@@ -9047,7 +9407,6 @@ hogan_open(struct stevedore *st)
 	BAN_Hold();
 	hogan_load_bans_read(sc);
 	(void)ObjSubscribeEvents(hogan_oc_event, sc, OEV_BANCHG | OEV_TTLCHG);
-	(void)ObjSubscribeEvents(hogan_oc_publish, sc, OEV_PUBLISH);
 	(void)ObjSubscribeEvents(hogan_oc_insert, sc, OEV_INSERT);
 	(void)ObjSubscribeEvents(hogan_oc_expire, sc, OEV_EXPIRE);
 	WRK_BgThread(&sc->loader, "hogan-load", hogan_loader, sc);
@@ -9133,9 +9492,9 @@ hogan_close(const struct stevedore *st, int warn)
 	char *err = NULL;
 	int i;
 
-	/* Vinyl calls this twice: from STV_warn() with warn=1 once requests
-	 * have stopped, and from STV_close() with warn=0 after the expiry
-	 * thread has. Joining on both crashed in pthread_join. */
+	/* Vinyl calls this twice: from STV_warn() with warn=1 once it stops
+	 * accepting connections, though requests already running go on, and
+	 * from STV_close() with warn=0 after the expiry thread has stopped. Joining on both crashed in pthread_join. */
 	CAST_OBJ_NOTNULL(sc, st->priv, HOGAN_SC_MAGIC);
 	if (warn) {
 		/* No new saves. Deletes and metadata updates still queue:

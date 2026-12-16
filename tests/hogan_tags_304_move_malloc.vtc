@@ -1,7 +1,7 @@
 vtest "hogan: a purged 304 source cannot move to malloc"
 
 # A's tagged source is stale while the 304 is held. The replacement drops the
-# tag and routes to malloc, so only the source-rejected publication flag can
+# tag and routes to malloc, so only hogan's list of rejected objects can
 # carry the rejection across the storage move. An untagged source makes the
 # same move and remains reusable.
 barrier b_ready cond 2

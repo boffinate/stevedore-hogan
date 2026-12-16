@@ -805,6 +805,18 @@
 	:level:	info
 	:oneliner:	Tagged publications rejected by a purge generation
 
+.. vinyl_vsc:: g_tag_reject_held
+	:type:	gauge
+	:level:	info
+	:oneliner:	Rejected objects held so that requests holding them restart
+
+	A response stored outside Hogan and rejected at publication is killed,
+	so no later lookup finds it, but the requests that already hold it
+	still need to be told. Hogan keeps a reference to each such object
+	until its own is the last one. The gauge returns to zero at the next
+	hit or purge after those requests have finished; one that stays above
+	zero while requests come and go is a leak.
+
 .. vinyl_vsc:: c_tag_stale
 	:type:	counter
 	:level:	diag

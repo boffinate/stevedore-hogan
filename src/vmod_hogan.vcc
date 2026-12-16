@@ -52,7 +52,7 @@ than request processing.
 $Function BOOL stale()
 
 Return true when the current object is stale under the published history,
-its copied 304 publication was rejected, it is the placeholder left by a
+it was rejected when it was published, it is the placeholder left by a
 failed read, or its body could not be read back from disk. Call in both
 vcl_hit and vcl_deliver, and restart when it returns true. The read
 failure cases apply to stores without tags as well. A delivery reads the
@@ -73,8 +73,12 @@ checks nothing else there.
 VCL without these calls gets one truncated response per body that cannot be
 read, or, for an ESI include, a page without that include; the next request
 fetches the object again. Objects outside Hogan and Hogan objects without a
-stub return false, except for a copied 304 explicitly rejected by its Hogan
-source.
+stub return false, except when rejected at publication: a copied 304 whose
+Hogan source is stale, or a tagged response whose fetch crossed a purge of
+one of its tags. Vinyl makes such an object visible a moment before Hogan
+judges it; a call in vcl_hit that finds it then judges it, and returns true
+if Hogan would kill it. If something else, such as a URL purge, has killed
+it already, the call returns true only if Hogan would reject it.
 
 $Function STRING object_id()
 

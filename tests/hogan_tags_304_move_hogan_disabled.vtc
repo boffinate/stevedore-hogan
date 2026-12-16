@@ -2,7 +2,8 @@ vtest "hogan: a purged 304 source cannot move to tag-disabled Hogan"
 
 # This is the same cross-store 304 path as the malloc case, but the target is
 # a Hogan store without tags. Its own ordinary hit proves source rejection is
-# carried by Vinyl rather than by the target store's tag configuration.
+# carried by the source store rather than by the target store's tag
+# configuration.
 barrier b_ready cond 2
 barrier b_release cond 2
 server s1 {
