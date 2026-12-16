@@ -410,9 +410,10 @@
 	:level:	info
 	:oneliner:	Saved objects not restored at startup
 
-	Expired, unreadable, tied to a ban that no longer exists, or written
-	in another on-disk format. A database in another format is cleared
-	whole, and every record in it counts here.
+	Expired, unreadable, carrying a tag purged since the save, tied to a
+	ban that no longer exists, or written in another on-disk format. A
+	database in another format is cleared whole, and every record in it
+	counts here.
 
 	This classifies records not restored, not committed physical deletions.
 	Require zero persistence failures before using restore counts to
