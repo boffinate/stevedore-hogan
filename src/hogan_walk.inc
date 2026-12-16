@@ -242,7 +242,7 @@ hogan_walk_sleep(struct hogan_sc *sc, double s)
 
 #ifdef HOGAN_DEBUG
 /* Wait while <test_walk_gate>/<point> exists, after creating
- * <point>.held. A stop ends the wait, as it ends the loader's. */
+ * <point>.held. A stop ends the wait. */
 static void
 hogan_walk_gate(const struct hogan_sc *sc, const char *point)
 {
@@ -1692,11 +1692,8 @@ hogan_walker(struct worker *wrk, void *priv)
 	CHECK_OBJ_NOTNULL(wrk, WORKER_MAGIC);
 	CAST_OBJ_NOTNULL(sc, priv, HOGAN_SC_MAGIC);
 	AN(sc->tag_gen);
-	/* No pass competes with the loader for the disk, and none runs after
-	 * a load that failed, which may have left stale records behind. */
-	while (!__atomic_load_n(&sc->stats->g_loaded, __ATOMIC_ACQUIRE))
-		if (hogan_walk_sleep(sc, 0.05))
-			return (NULL);
+	/* Started once the loader has ended. No pass runs after a load that
+	 * failed, which may have left stale records behind. */
 	if (sc->tag_load_failed) {
 		hogan_log(wrk, "hogan walk: no passes, the loader failed");
 		return (NULL);

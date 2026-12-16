@@ -1,0 +1,82 @@
+vtest "hogan: the first request a restarted child accepts is a hit"
+
+# The store is restored before the child answers the manager, so the child
+# takes no request while objects are still missing from its hash. 3000
+# objects are saved, the origin is shut down so that any fetch is refused,
+# and the child restarts. Its first request, for the first object saved,
+# must be a hit, and so must every other.
+
+shell {exec 2>/dev/null; yes 01234567 | tr -d '\n' | head -c 64 > ${tmpdir}/body.bin}
+
+shell {
+	python3 -I ${testdir}/hogan_backend.py ${tmpdir}/origin.port \
+	    ${tmpdir}/body.bin </dev/null >/dev/null 2>&1 &
+	echo $! > ${tmpdir}/origin.pid
+	for i in $(seq 50); do
+		test -f ${tmpdir}/origin.port && break
+		sleep 0.1
+	done
+	cat > ${tmpdir}/fill.vcl <<-EOV
+	vcl 4.1;
+	backend origin {
+		.host = "127.0.0.1";
+		.port = "$(cat ${tmpdir}/origin.port)";
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+	EOV
+}
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,64M" \
+	-vcl {
+	backend none none;
+} -start
+vinyl v1 -cliok "vcl.load fill ${tmpdir}/fill.vcl"
+vinyl v1 -cliok "vcl.use fill"
+vinyl v1 -cliok "param.set vsl_mask none"
+
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_churn.py ${v1_addr} ${v1_port} \
+	    ${tmpdir}/body.bin ${tmpdir}/urls.json fill 8 3000
+}
+vinyl v1 -expect HOGAN.hogan.c_persist == 3000
+vinyl v1 -stop
+
+shell {
+	kill $(cat ${tmpdir}/origin.pid)
+	port=$(cat ${tmpdir}/origin.port)
+	for i in $(seq 50); do
+		python3 -I -c "import socket, sys
+s = socket.socket()
+try:
+    s.connect(('127.0.0.1', $port))
+except ConnectionRefusedError:
+    sys.exit(0)
+sys.exit(1)" && exit 0
+		sleep 0.1
+	done
+	exit 1
+}
+
+vinyl v1 -start
+client c1 {
+	txreq -url "/f0-0" -hdr "Host: 127.0.0.1"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 64
+	expect resp.http.X-Vinyl ~ " "
+} -run
+vinyl v1 -expect MAIN.backend_conn == 0
+vinyl v1 -expect MAIN.backend_fail == 0
+vinyl v1 -expect HOGAN.hogan.c_restored == 3000
+
+vinyl v1 -cliok "param.set vsl_mask none"
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_churn.py ${v1_addr} ${v1_port} \
+	    ${tmpdir}/body.bin ${tmpdir}/urls.json check
+}
+vinyl v1 -expect MAIN.backend_conn == 0
+vinyl v1 -expect MAIN.backend_fail == 0

@@ -5,11 +5,12 @@ vtest "hogan: the loader waits for queue room while it rewrites records"
 # writes held at test_write_gate. The loader attaches every object to the
 # newest ban and queues a metadata update for each. Those records do not
 # count against queue=, so the loader itself stops queueing once more than
-# 2M wait: 2M + 1 queued, beside the batch the writer holds at the gate.
-# That batch holds the start's ban list, or, if the loader's first updates
-# are queued ahead of it, up to M updates; 3M + 2000 is more than both
-# together. The test shows that the loader stops, not the exact count. With
-# the gate open again it finishes, and every record is written.
+# 2M wait: 2M + 1 queued, beside the batch of up to M updates the writer
+# holds at the gate; 3M + 2000 is more than both together. The test shows
+# that the loader stops, not the exact count. The store is restored before
+# the child answers the manager, so the start does not return while the
+# loader waits, and a script in the background watches the queue and opens
+# the gate. The loader then finishes, and every record is written.
 
 shell {exec 2>/dev/null; yes 01234567 | tr -d '\n' | head -c 64 > ${tmpdir}/body.bin}
 
@@ -58,31 +59,40 @@ shell {sh ${testdir}/hogan_stat.sh ${v1_name} c_persist $(cat ${tmpdir}/n)}
 
 vinyl v1 -stop
 shell {touch ${tmpdir}/gate}
+
+# The first batch of updates waits at the gate; the loader fills the queue
+# behind it until it is over the limit, and then waits. One second later
+# the queue must still be within the bound, and the load unfinished.
+shell {
+	(
+		m=$(cat ${tmpdir}/m)
+		stat() {
+			vinylstat -n ${v1_name} -1 -f HOGAN.hogan.$1 |
+			    awk '{print $2}'
+		}
+		for i in $(seq 600); do
+			got=$(stat g_queue_items)
+			test -n "$got" && test "$got" -gt $((2 * m)) && break
+			sleep 0.1
+		done
+		echo "over $got" > ${tmpdir}/during
+		sleep 1
+		echo "held $(stat g_queue_items) $(stat g_loaded)" \
+		    >> ${tmpdir}/during
+		rm ${tmpdir}/gate
+	) </dev/null >/dev/null 2>&1 &
+}
 vinyl v1 -start
-
-# The first batch, with the start's ban list, waits at the gate; the
-# loader fills the queue behind it until it is over the limit.
 shell {
-	for i in $(seq 300); do
-		got=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_queue_items |
-		    awk '{print $2}')
-		test "$got" -gt $((2 * $(cat ${tmpdir}/m))) && exit 0
-		sleep 0.1
-	done
-	echo "queued $got"
-	exit 1
+	cat ${tmpdir}/during
+	m=$(cat ${tmpdir}/m)
+	set -- $(sed -n 's/^over //p' ${tmpdir}/during)
+	test "$1" -gt $((2 * m))
+	set -- $(sed -n 's/^held //p' ${tmpdir}/during)
+	# Still held: the batch at the gate plus at most 2M + 1 queued.
+	test "$1" -le $((3 * m + 1))
+	test "$2" = 0
 }
-delay 1
-# Still held: the batch at the gate plus at most 2M + 1 queued.
-shell {
-	got=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_queue_items |
-	    awk '{print $2}')
-	test "$got" -le $((3 * $(cat ${tmpdir}/m) + 1))
-}
-vinyl v1 -expect HOGAN.hogan.c_restored == 0
-vinyl v1 -expect HOGAN.hogan.g_loaded == 0
-
-shell {rm ${tmpdir}/gate}
 
 shell {sh ${testdir}/hogan_stat.sh ${v1_name} c_restored $(cat ${tmpdir}/n)}
 vinyl v1 -expect HOGAN.hogan.g_loaded == 1

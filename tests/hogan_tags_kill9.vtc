@@ -1,10 +1,11 @@
 vtest "hogan: an acknowledged tag purge survives a cache-process crash"
 
-# The old save must have committed before the purge; otherwise losing the
-# save alone could make the restart test pass without any durable history.
-# The crash leaves the marker, and test_restore_unclean restores the store
-# anyway, so that the purge's history on disk is what keeps the old /a out.
-# hogan_unclean_tags.vtc shows the start that empties the store.
+# wal=1, because without the log a crash loses the old /a's save together
+# with the purge's history, and the restart then fetches a new /a whether or
+# not any history was kept. The crash leaves the marker, and
+# test_restore_unclean restores the store anyway. The log brings back the
+# old /a's records, and the purge's history on disk is what makes the loader
+# skip them. hogan_unclean_tags.vtc shows the start that empties the store.
 
 server s1 {
 	rxreq
@@ -14,7 +15,7 @@ server s1 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_restore_unclean=1" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,wal=1,test_restore_unclean=1" \
 	-vcl+backend {
 		import hogan from "${vmodhogan}";
 
@@ -53,6 +54,8 @@ server s1 {
 	txresp -hdr "X-Cache-Tags: foo" -body "new"
 } -start
 vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.c_restored == 0
+vinyl v1 -expect HOGAN.hogan.c_restore_skip == 1
 client c1 {
 	txreq -url "/a"
 	rxresp

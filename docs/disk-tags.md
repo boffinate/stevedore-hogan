@@ -8,7 +8,7 @@ Tags are extensively tested and disabled by default. Coverage includes fetch and
 
 Each tagged store needs:
 
-- The matching patched Vinyl, Hogan extension and Hogan VMOD from the [Docker harness](building.md).
+- A Hogan extension and Hogan VMOD built for the Vinyl that loads them, from the [Docker harness](building.md).
 - A chosen origin response header and the matching `tags=<header>` storage option. Preserve the header in the stored response so Hogan can read its tags.
 - VCL calls to reserve each fetch before origin access and check freshness at both hit selection and delivery. Setting `tags=` alone does not provide this integration; tagged responses without a successful reservation cannot be reused.
 - An authorised purge route that reports success only when `hogan.invalidate()` succeeds. Retain failed invalidations for retry or reconciliation.
@@ -18,7 +18,7 @@ Enabling tags on an existing database clears cached objects before restoration. 
 
 ## Configure tags
 
-Build through the [Docker harness](building.md), which applies the required Vinyl publication and waiting-list patches. Load both libraries from that build:
+Build through the [Docker harness](building.md). Tags need no change to Vinyl. Load both libraries from that build:
 
 ```sh
 vinyld -f /etc/vinyl/default.vcl \
@@ -45,6 +45,10 @@ sub vcl_recv {
             return (synth(503, "Tag purge did not complete"));
         }
         return (synth(200, "Tag purge complete"));
+    }
+    # The last attempt: 4 is the default max_restarts.
+    if (req.restarts == 4) {
+        return (pass);
     }
 }
 
@@ -74,6 +78,10 @@ X-Cache-Tags: product-123, catalogue
 Then send an authorised request to the cache with method `PURGE` and header `X-Purge-Tag: product-123`. The store argument, `"hogan"`, must match the name before `=` in `-s`. Each call invalidates one exact tag in one store. There is no multi-store or soft-purge operation.
 
 Keep the calls in both `vcl_hit` and `vcl_deliver`: an object selected before a purge may still be waiting to deliver afterward. In `vcl_deliver`, call `stale()` after changes to `resp.status`, `ETag` or `Last-Modified`. It also reads a body still on disk so a read failure can restart before headers are sent. The `vcl_backend_refresh` call checks that an old body reused after an origin 304 is readable; it does not check tags there. See [read failures](memory.md#read-failures).
+
+Every request that a rejected response reaches restarts: the request that started the fetch, in `vcl_deliver`, and each request that was waiting for that fetch, in `vcl_hit`. A restart uses one of the request's `max_restarts`, four by default, and Vinyl answers a request that needs a fifth with a 503. A response is rejected when a purge of one of its tags arrives while it is being fetched. So a request would get that 503 if purges of its tags kept arriving faster than the origin answers, across five fetches of the same URL in a row.
+
+The `req.restarts == 4` check in `vcl_recv` prevents it: a request on its last restart is passed to the origin, and its response is delivered without being cached. Keep the number equal to `max_restarts`, and put the check after your purge route and any readiness guard. A purge that arrives during that one fetch is not applied to its response, as for any passed request.
 
 Enabling tags on an existing database, changing the tag-header name, or re-enabling tags after disabling them clears cached objects before restoration. Hogan records the configuration change and retains its object-ID high-water mark. Objects saved under the old configuration cannot safely be assumed to have the new tags.
 
@@ -108,7 +116,9 @@ Hogan gives a backend fetch an object ID before origin access. Purges and object
 
 A fetch that crosses a purge for one of its eventual tags cannot publish reusable content. A purge of an unrelated tag leaves it usable. Repeated `begin_fetch()` calls in one backend task keep the reservation; a task retried after rollback reserves again.
 
-For an origin 304, Hogan checks both the old body’s original tags and the replacement’s fetch reservation. Changing or dropping the replacement’s tags cannot hide an invalidated source. The patched Vinyl records an explicit publication-rejection flag, which `stale()` recognises even if VCL moved the copied response to another storage backend. Ordinary non-Hogan objects return false.
+For an origin 304, Hogan checks both the old body’s original tags and the replacement’s fetch reservation. Changing or dropping the replacement’s tags cannot hide an invalidated source while the replacement is saved in the Hogan store, and neither can moving the replacement to another storage backend while it keeps its tag header: Hogan rejects the copy, and `stale()` reports it to every request that holds it. Do not do both. If VCL stores the replacement outside Hogan and also removes its tag header, Hogan can miss a purge of the source’s tag that lands in one of two short moments while the copy is fetched and published, and the old body is then served. Ordinary non-Hogan objects return false.
+
+Vinyl lets a Hogan store judge an object it stores before the object becomes visible. A response that VCL or Vinyl sends elsewhere, such as to Transient when it is too big to save, Hogan first sees just after Vinyl has made it visible, and before the requests waiting for that fetch and the fetch’s own request can use it. A tagged response stored there cannot be checked later, so Hogan kills it: the requests already holding it deliver it, and no later lookup finds it. If a purge of one of its tags crossed its fetch, or it is a 304 copy of an invalidated source, Hogan rejects it as well. It keeps a reference to each rejected object while any request holds one, so that `stale()` can report it; `g_tag_reject_held` counts these. A lookup that finds such an object in the moment before Hogan has judged it gets the judgment from `stale()` in `vcl_hit`, which kills the object and returns true. If something else, such as a URL purge, has killed the object in that moment, `stale()` still judges it and returns true only if Hogan would reject it. That judgment needs the fetch’s `begin_fetch()` state to recognise a 304 copy; without `begin_fetch()`, the call the VCL contract requires, a copy found in that moment is not checked against its source’s tags.
 
 A hit newer than every purge needs no tag-record read. Otherwise, an unsaved object’s tags come from its pending save, and a committed object’s packed tags come from RocksDB’s `fixed` record. Missing, malformed or unreadable records are rejected. No decoded tag list stays permanently with a resident object or disk-only stub. A request can reuse its hit verdict at delivery only for the same live object ID and unchanged history counter and floor.
 
@@ -124,7 +134,7 @@ By default, `walk=on` [background cleanup](background-cleanup.md#retiring-purge-
 
 The RAM table starts at 24 KiB and grows with its contents, up to about 32 bytes per configured entry at the limit. At the default limit, that is about 33.6 MB. `walk=on` can shrink an underused table; restart also sizes it to the retained history. See [history memory](memory.md#purge-history-memory) for temporary allocations and rebuild costs.
 
-On open, Hogan validates history and advances its ID allocator beyond all saved IDs, purge generations and the floor. Corrupt history prevents opening the store. The loader removes stale object records without reading bodies. History loads before fetch reservations or purges are admitted, so purges can run during object restoration.
+On open, Hogan validates history and advances its ID allocator beyond all saved IDs, purge generations and the floor. Corrupt history prevents opening the store. The loader removes stale object records without reading bodies. History loads before the loader runs, and the whole store is restored before the child accepts a request or a purge.
 
 ## Storage and memory
 

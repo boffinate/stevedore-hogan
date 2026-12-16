@@ -20,9 +20,7 @@ Use these only in disposable test stores. Paths must be absolute paths inside th
 | `test_ban_fail=<path>` | off | while the file exists, the key of every new ban fails to be written, as if RocksDB had returned an error. Vinyl then exports its whole ban list. |
 | `test_export_delay=<µs>` | off | sleep this long at the start of every ban list export, after Vinyl has taken its snapshot of the list. |
 | `test_meta_delay=<µs>` | off | sleep this long in a TTL or ban event that changes the saved metadata, between its first check and the second one it makes before queueing. |
-| `test_load_gate=<path>` | off | while the file exists, the loader waits before each saved object after the first. `<path>.held` is created when it starts waiting. An orderly stop releases this test wait. |
-| `test_load_purge_gate=<path>` | off | while the file exists, the loader waits between checking an object against the remembered URL purges and inserting it. `<path>.held` is created when it starts waiting. An orderly stop releases this test wait. |
-| `test_load_purge_max=<n>` | 65536 | how many purged URLs `hogan.purged()` remembers while a load is unfinished. |
+| `test_load_gate=<path>` | off | while the file exists, the loader waits before each saved object after the first. `<path>.held` is created when it starts waiting. The child does not answer the manager meanwhile, so vtest's `vinyl -start` does not return; a test acts from a script started in the background before it. Held past the manager's limit, the start is killed. |
 | `test_save_gate=<path>` | off | while the file exists, the writer's copy of a new object waits between reading the object's ban and taking its metadata lock. `<path>.held` is created when a copy starts waiting. |
 | `test_nofile=<n>` | off | set the open file limit to *n* (at least 64) instead of raising it. |
 | `test_write_gate=<path>` | off | while the file exists, every batch write waits before it is made, so the queue fills. `<path>.held` is created when a write starts waiting. |
@@ -110,6 +108,8 @@ All switches below require a debug build. The defaults describe ordinary builds;
 | `test_free_gate=<path>` | Disabled | Hold final free after queueing record deletion but before releasing pending tags; `<path>.held` signals the wait. |
 | `test_write_step=<path>` | Disabled | While `<path>.on` exists, let one batch through each time `<path>` appears, removing that file. `<path>.held` signals a wait; shutdown releases it. |
 | `test_insert_gate=<path>` | Disabled | Hold expiry insertion after publication but before the walker can find the object; `<path>.held` signals the wait. |
+| `test_publish_gate=<path>` | Disabled | Hold a fetch inside `OEV_INSERT`, after Vinyl has made the object visible and before this tagged store judges an object it did not store with a stub; `<path>.held` signals the wait. |
+| `test_fetch_end_gate=<path>` | Disabled | Hold a fetch that called `begin_fetch()` for this store at the end of its task, after Vinyl has finished the object and killed the one it replaces, while the fetch still holds its reservation; `<path>.held` signals the wait. |
 
 Walker pause points are `snapshot` (still holding the startup ordering lock), `started` (after releasing it), `kill` (before each removal), `kill.<n>` (before removal number *n*, starting at one), and `scanned`. In `walk=on`, additional points are `synced`, `written` and `retired`. `written` holds history-change and ordering locks between the removal write and its application in RAM, so concurrent purges wait. Gates require `walk=count`, `walk=kill` or `walk=on`.
 

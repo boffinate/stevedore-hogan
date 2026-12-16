@@ -64,7 +64,8 @@ vinyl v1 -expect HOGAN.hogan.c_meta_update == 5
 # The expiry thread's OEV_TTLCHG for each restored object finds the record
 # it already has.
 vinyl v1 -expect HOGAN.hogan.c_meta_skip == 5
-# The old placeholder is retired once the loader lets go of the list.
+# The old placeholder is retired once BAN_Compile() lets go of the list at
+# the end of the start.
 vinyl v1 -expect MAIN.bans == 1
 
 client c1 {

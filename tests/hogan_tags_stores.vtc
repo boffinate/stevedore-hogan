@@ -1,7 +1,7 @@
 vtest "hogan: tag publication and invalidation stay within the selected store"
 
-# Both stores use the same header name and the same tag. The OEV_PUBLISH
-# subscriber for B must ignore an object physically allocated by A; after
+# Both stores use the same header name and the same tag. B's publication
+# check must ignore an object physically allocated by A; after
 # invalidating foo in A, B's object remains a hit while A refetches.
 
 server s1 {

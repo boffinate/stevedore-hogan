@@ -4,7 +4,7 @@ Hogan saves completed objects in the background. An HTTP response does not ackno
 
 ## Queued writes
 
-Saves, metadata updates and deletes share an in-process queue. One writer commits them in order, normally up to 256 records in a RocksDB batch. A batch containing only metadata updates can hold up to 2,048 records. The loader waits when more than 4,096 metadata records are queued, preventing restoration from growing that backlog indefinitely.
+Saves, metadata updates and deletes share an in-process queue. One writer commits them in order, normally up to 256 records in a RocksDB batch. A batch containing only metadata updates can hold up to 2,048 records. The loader waits when more than 4,096 metadata records are queued, preventing restoration from growing that backlog indefinitely. While writes are failing it does not wait: see [restart](#restart).
 
 `queue=` limits pending save-record bytes. A completed fetch waits when there is no room, unless writes are failing. Deletes and metadata updates do not count against that byte limit. The writer can also hold a batch while new saves queue behind it.
 
@@ -19,6 +19,7 @@ The store is restored only after a clean stop. Anything else empties it at the n
 | Clean stop with healthy storage | The writer drains the queue, every memtable is flushed (with `wal=1`, the WAL is synced instead), and the next start restores everything. |
 | Stop during a write failure | Batches still failing at the stop are given up. The stop is not clean, and the next start empties the store. |
 | Process crash, `kill -9`, or a panic and the manager's restart | The next start empties the store. Every object is fetched again. |
+| A start that outlasts the manager's wait | The store is restored before the child answers the manager. If that takes longer than the larger of `startup_timeout` and `cli_timeout`, the manager kills the child, and the next start empties the store. See [restart](#restart). |
 | A stop that outlasts the manager's wait | Vinyl waits for running requests and fetches before Hogan can finish its stop. If the child has not exited after `cli_timeout` × 10 × 0.1 s (60 s by default), the manager kills it, and the next start empties the store. Clients that keep sending on connections they already have, a slow download, a pipe or a long streamed fetch at the stop is enough. Follow [stopping a cache that is in use](#stopping-a-cache-that-is-in-use). A service manager that kills sooner (`docker stop` waits 10 s) has the same effect. |
 | Machine or storage power loss | The next start empties the store, whatever `wal=` and `sync=` say. |
 
@@ -107,32 +108,13 @@ An outage is not a sustainable RAM-only mode. Pending saves cannot be evicted, a
 
 After a clean stop, Hogan restores saved metadata as stubs and loads bodies on demand. Restart work therefore depends mainly on object count rather than body volume. With capacity limits enabled, a preliminary scan keeps the newest objects that fit. Bodies are not verified by that scan.
 
-`g_loaded=1` means the loader ended, including an empty store. It does not mean restoration succeeded. Inspect the restore log, final counts and persistence errors. Loader metadata updates can still be queued after restoration ends; `g_queue_items=0` shows they have drained.
+The store is restored while Vinyl opens it, before the child answers the manager. Vinyl's manager binds the client ports but leaves them closed to connections from the moment a child exits; the new child listens on them only once the manager has had its answer and sent `start`. So until the restore has ended, connections are refused and the child runs no CLI command: no request, URL purge, tag purge or ban can reach a store that is half restored, no stop can begin, and nothing reaches the origin. A load balancer sees the node as down for the length of the restore. In one measurement 6 million objects took about 40 seconds, 15 of them in the capacity scan.
 
-An orderly stop partway through restoration is clean, but can lose some cache contents at the next start: unvisited records may name a completed ban that shutdown retires. The next loader rejects those records and requests refetch from the origin. This does not revive an acknowledged tag invalidation, but it can increase origin load. A crash during restoration empties the store like any other.
+The manager kills a child that has not answered within the larger of `startup_timeout` (0 by default) and `cli_timeout` (60 seconds by default). The marker is in place by then, so the next start empties the store. Set `startup_timeout` well above the restore time of the largest store you expect. If opening the store took more than half of that limit, the log says so, with both times: `hogan: opening the store took ... s, more than half of the ... s the manager waits for the child to start (the larger of startup_timeout and cli_timeout); raise startup_timeout, or a slower start will be killed and the store emptied`.
 
-### URL purges during restoration
+The restore does not wait for failing writes to resume. While batch writes fail and more than 4,096 metadata updates are queued, a restored object keeps its saved ban rather than being [moved to the newest one](storage-format.md#ban-references); its first lookup moves it.
 
-Requests are served while the loader runs. Vinyl's own purge (`return (purge)`) removes what is in its hash at that moment, and an object the loader has not reached yet is not there: without help the purge is answered, and the loader then restores the old copy. A tag purge does not have this gap, because the loader checks each record's tags against the purge history when it reaches it.
-
-To close it, pass each purged URL to Hogan from `vcl_purge`:
-
-```vcl
-sub vcl_purge {
-    if (!hogan.purged("hogan", req.hash)) {
-        if (req.restarts == 0) { return (restart); }
-        return (synth(503, "Purge again later"));
-    }
-}
-```
-
-While a load is unfinished, `purged()` remembers the hash, and the loader drops every record it finds for it, all variants included. Vinyl has already purged by the time `vcl_purge` runs, and the loader may have restored the object in between, so the first call for a request returns false and the VCL restarts: the purge then runs a second time, after the hash was remembered, and the second call returns true. The request must take the same path to `return (purge)` after the restart. A VCL that already restarts for other reasons needs its own way to tell the first call from the second, and a higher `max_restarts` if it comes close to the limit.
-
-At most 65,536 purged URLs are remembered, 40 bytes each in a table of at most 5 MiB, and the table exists only until the load ends. Past that number `purged()` returns false on every call, and the VCL above answers the purger 503: that purge is not known to hold, and the purger must send it again, at the latest once `g_loaded` is 1. Requests that read are not affected. `c_load_purge_full` counts these refusals, `c_load_purge` the URLs remembered and `c_restore_purged` the records the loader dropped for them.
-
-Each remembered URL is also written to the store, so that it holds if the child is stopped before the load ends: the next start reads them back before its loader runs. A load that runs to its end removes them. A copy fetched after the purge is not affected by it, in the same run or a later one.
-
-Once the load has ended, `purged()` returns true on the first call and does nothing more. Only a request that was already under way when the load ended is restarted once.
+`g_loaded=1` means the loader ended, including an empty store. It is 1 by the time the child serves. It does not mean restoration succeeded. Inspect the restore log, final counts and persistence errors. Loader metadata updates can still be queued after restoration ends; `g_queue_items=0` shows they have drained.
 
 Hogan does not support two persistent Hogan stores in one child: their restoration can interfere through Vinyl’s shared ban list. See [storage format and compatibility](storage-format.md) before upgrades or rollback.
 

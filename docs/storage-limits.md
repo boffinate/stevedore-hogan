@@ -152,7 +152,7 @@ Before restoring objects, the loader scans `meta` and `fixed` newest first to fi
 
 The first disk scan precedes new saves. If physical use still exceeds the target, saving starts stopped while flushes and compactions reclaim space. Partly live blob files may need several requests. Hogan does not increase the cutoff to reclaim everything at once: that could first rewrite all live bodies onto an already full disk.
 
-After lowering `disk=`, the filesystem still needs room for one body compaction. Otherwise Hogan requests flushes only until space becomes available. Also allow for the origin refills caused by [interrupted restoration](persistence.md#restart).
+After lowering `disk=`, the filesystem still needs room for one body compaction. Otherwise Hogan requests flushes only until space becomes available. Also allow for the origin refills after a start that the manager killed because the restore outlasted its wait, which empties the store at the next start: see [restart](persistence.md#restart).
 
 ## Earlier sizing measurements
 

@@ -57,15 +57,3 @@ vmod_stopping(VRT_CTX, VCL_STRING store)
 	(void)ctx;
 	return (hogan_stopping(store) > 0);
 }
-
-VCL_BOOL v_matchproto_(td_hogan_purged)
-vmod_purged(VRT_CTX, VCL_STRING store, VCL_BLOB hash)
-{
-	int r;
-
-	r = hogan_load_purged(ctx, store, hash == NULL ? NULL : hash->blob,
-	    hash == NULL ? 0 : hash->len);
-	if (r < 0)
-		VRT_fail(ctx, "hogan.purged: invalid store or hash");
-	return (r > 0);
-}

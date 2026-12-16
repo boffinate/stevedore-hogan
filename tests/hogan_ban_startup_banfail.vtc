@@ -1,17 +1,12 @@
-vtest "hogan: the loader waits for the newest ban to reach disk when its key fails"
+vtest "hogan: a start whose placeholder ban key fails still restores everything after a clean stop"
 
-# Three objects are saved, then the cache restarts with test_ban_fail and
-# test_write_gate both shut. The key of the start's placeholder ban fails,
-# so Vinyl exports its ban list, and BAN_Compile() exports it again. The
-# placeholder reaches disk only with an export, and the gate holds every
-# write. The loader must not queue a record naming the placeholder until
-# then: a later export can replace the first in the queue and go in behind
-# such records, and kill -9 between their batches would leave records
-# naming a ban that never reached the disk.
-#
-# With the gate open the exports are written, the loader restores and
-# moves all three objects, and after kill -9 the next start finds all
-# three.
+# Three objects are saved, then the cache restarts with test_ban_fail. The
+# loader attaches all three to the start's placeholder ban and rewrites
+# their records to name it. The placeholder's own key then fails when
+# BAN_Compile() reports it, so the ban reaches disk only with an export of
+# the whole list, which the stop's own export repeats. A stop is clean only
+# once some export holding the ban is on disk, and after it the next start
+# restores and serves all three.
 
 server s1 {
 	rxreq
@@ -24,7 +19,7 @@ server s1 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,test_ban_fail=${tmpdir}/banfail,test_write_gate=${tmpdir}/gate,test_restore_unclean=1" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,test_ban_fail=${tmpdir}/banfail" \
 	-arg "-pban_lurker_sleep=0.01" \
 	-arg "-pban_lurker_age=0" \
 	-vcl+backend {
@@ -46,41 +41,20 @@ server s1 -wait
 vinyl v1 -expect HOGAN.hogan.c_persist == 3
 vinyl v1 -stop
 
-shell {touch ${tmpdir}/banfail ${tmpdir}/gate}
+shell {touch ${tmpdir}/banfail}
 vinyl v1 -start
-
 vinyl v1 -expect HOGAN.hogan.c_ban_fail == 1
-shell {
-	for i in $(seq 100); do
-		test -f ${tmpdir}/gate.held && exit 0
-		sleep 0.1
-	done
-	exit 1
-}
-delay 1
-# Only the exports are queued: the one held at the gate, and the second if
-# the writer took the first before it came.
-vinyl v1 -expect HOGAN.hogan.g_queue_items < 3
-vinyl v1 -expect HOGAN.hogan.c_restored == 0
-vinyl v1 -expect HOGAN.hogan.c_meta_update == 0
-
-shell {rm ${tmpdir}/gate ${tmpdir}/banfail}
-
 vinyl v1 -expect HOGAN.hogan.c_restored == 3
 vinyl v1 -expect HOGAN.hogan.c_restore_newest == 3
 vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
 vinyl v1 -expect HOGAN.hogan.c_meta_update == 3
-
-# v1_pid is the manager; its only child is the cache process.
-shell {kill -9 $(pgrep -P ${v1_pid})}
-vinyl v1 -wait-stopped
-# The marker stays; test_restore_unclean restores the store anyway, to show
-# what reached disk.
-shell {test -f ${tmpdir}/hogan.db/hogan.open}
+vinyl v1 -expect HOGAN.hogan.c_ban_export >= 1
+shell {rm ${tmpdir}/banfail}
+vinyl v1 -stop
 
 vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 0
 vinyl v1 -expect HOGAN.hogan.c_restored == 3
-vinyl v1 -expect HOGAN.hogan.c_restore_newest == 3
 vinyl v1 -expect HOGAN.hogan.c_restore_skip == 0
 
 client c1 {
@@ -91,6 +65,7 @@ client c1 {
 	txreq -url "/b"
 	rxresp
 	expect resp.http.X-Vinyl ~ " "
+	expect resp.body == "b-1"
 	txreq -url "/c"
 	rxresp
 	expect resp.http.X-Vinyl ~ " "
@@ -98,8 +73,3 @@ client c1 {
 } -run
 
 vinyl v1 -expect MAIN.backend_req == 0
-
-vinyl v1 -vsc HOGAN.*
-
-# The manager exits with 0x40 once its child has died abnormally.
-vinyl v1 -expectexit 0x40

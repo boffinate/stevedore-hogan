@@ -113,14 +113,6 @@ hogan_stale_body(struct worker *wrk, struct objcore *oc)
 	return (hogan_ensure_body(wrk, oc) != 0);
 }
 
-static int
-hogan_stale_is_hogan(const struct objcore *oc)
-{
-
-	return (oc->stobj->stevedore != NULL && oc->stobj->priv2 != 0 &&
-	    oc->stobj->stevedore->methods == &hogan_methods);
-}
-
 /* In vcl_backend_refresh the backend has answered 304, and Vinyl is about
  * to copy the stale object's body into the new one, after it may already
  * be streaming. Only the body is checked: what a 304 means for tags is
@@ -135,9 +127,75 @@ hogan_stale_refresh(const struct vrt_ctx *ctx)
 	if (ctx->bo == NULL || (oc = ctx->bo->stale_oc) == NULL)
 		return (0);
 	CHECK_OBJ_NOTNULL(oc, OBJCORE_MAGIC);
-	if (!hogan_stale_is_hogan(oc))
+	if (!hogan_oc_stubbed(oc))
 		return (0);
 	return (hogan_stale_body(ctx->bo->wrk, oc));
+}
+
+/* A lookup may have found oc after HSH_Unbusy() made it visible and
+ * before hogan_oc_insert() judged it. The requests that waited for its
+ * fetch, and the fetch's own request, come only after the judgment, and a
+ * later lookup does not find it once it is killed. So it is judged here as
+ * hogan_oc_insert() would judge it.
+ *
+ * Alive, any verdict but KEEP makes it stale: the restarted lookup then
+ * misses, as it would have had the judgment come first.
+ *
+ * Already dying, only a rejection does. Something other than hogan, a URL
+ * purge for one, can kill an object in the gap, and then only this
+ * judgment can find the tag purge that crossed its fetch. A kill alone is
+ * no reason to restart: the requests that waited for a tagged object still
+ * streaming into Transient hold it killed but not rejected, and must
+ * deliver it, or each would fetch again and run out of restarts.
+ *
+ * Without a begin_fetch() there is nothing that tells this a 304 copy, so
+ * such a copy is not judged here by its source's tags.
+ *
+ * The boc outlives the judgment: a fetch drops it only after its task has
+ * ended, and by then it has killed the source that a 304 copy replaces.
+ * Judged in that moment, every such copy would be rejected for its dying
+ * source, for a client that asks again straight after its first response.
+ * So a finished fetch counts as judged, and the list answers for it:
+ * ObjSetState() stores a state only once HSH_Unbusy() has returned, and
+ * with it every store's hogan_oc_insert(), and Vinyl replaces the source
+ * only after it has stored BOS_FINISHED.
+ *
+ * The source is read before the fetch is asked whether it has finished.
+ * Asked first, the fetch could finish and kill the source in between. */
+static int
+hogan_stale_gap(const struct vrt_ctx *ctx, struct objcore *oc, int dying)
+{
+	struct hogan_pub_fetch pf;
+	enum hogan_pub v;
+
+	(void)hogan_pub_fetch(&pf, NULL, oc, 1);
+	/* HSH_RefBoc() gives no reference for a finished fetch. */
+	if (HSH_RefBoc(oc) == NULL)
+		return ((oc->flags & OC_F_DYING) && hogan_reject_has(oc));
+	HSH_DerefBoc(ctx->req->wrk, oc);
+	v = hogan_pub_judge_all(ctx->req->wrk, oc, &pf);
+	if (v == HOGAN_PUB_REJECT || (!dying && v != HOGAN_PUB_KEEP))
+		return (1);
+	return ((oc->flags & OC_F_DYING) && hogan_reject_has(oc));
+}
+
+/* An object hogan_objsetstate() did not see. Once it has been judged,
+ * only a rejection makes it stale, and the list holds the answer. A fetch
+ * keeps the boc until after OEV_INSERT, so without one it has been. The
+ * boc is read before the flags: read after, it could show the judgment's
+ * end while the flags still showed the object alive from before it. */
+static int
+hogan_stale_unstubbed(const struct vrt_ctx *ctx, struct objcore *oc)
+{
+	unsigned flags;
+	int judged;
+
+	judged = ctx->method != VCL_MET_HIT || hogan_tag_store_n == 0 ||
+	    __atomic_load_n(&oc->boc, __ATOMIC_ACQUIRE) == NULL;
+	flags = __atomic_load_n(&oc->flags, __ATOMIC_ACQUIRE);
+	if (judged || (flags & OC_F_PRIVATE))
+		return ((flags & OC_F_DYING) && hogan_reject_has(oc));
+	return (hogan_stale_gap(ctx, oc, (flags & OC_F_DYING) != 0));
 }
 
 int
@@ -165,15 +223,13 @@ hogan_tag_stale(const struct vrt_ctx *ctx)
 	if (ctx->req == NULL || (oc = ctx->req->objcore) == NULL)
 		return (0);
 	CHECK_OBJ_NOTNULL(oc, OBJCORE_MAGIC);
-	/* Only an explicit rejection at publication overrides the generic
-	 * stubless/non-Hogan false result: of a copied 304, or of a tagged
-	 * object stored elsewhere whose fetch crossed a purge of one of its
-	 * tags (hogan_oc_publish()). Ordinary dying responses retain it. */
-	if ((oc->flags & OC_F_DYING) && ObjHasAttr(ctx->req->wrk, oc, OA_FLAGS) &&
-	    ObjCheckFlag(ctx->req->wrk, oc, OF_PUBLISH_REJECTED))
+	hogan_reject_sweep(ctx->req->wrk);
+	if (!hogan_oc_stubbed(oc))
+		return (hogan_stale_unstubbed(ctx, oc));
+	/* Ahead of every exception below, as for an object stored
+	 * elsewhere. */
+	if ((oc->flags & OC_F_DYING) && hogan_reject_has(oc))
 		return (1);
-	if (!hogan_stale_is_hogan(oc))
-		return (0);
 	sc = hogan_sc_of(oc);
 	ho = hogan_ho(oc);
 	/* A placeholder for a failed read would be delivered as a 503. It is

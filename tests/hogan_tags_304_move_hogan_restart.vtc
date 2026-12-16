@@ -1,0 +1,116 @@
+vtest "hogan: a rejected 304 copy in a Hogan store does not come back after a clean restart"
+
+# A's tagged source is revalidated while a purge of its tag crosses the
+# fetch, and VCL moves the 304 copy, without the tag header, to B, a Hogan
+# store without tags. B judges the copy before Vinyl makes it visible and
+# rejects it, so it dies before its fetch ends and is never saved. The
+# request that made the fetch restarts and passes, leaving nothing new in
+# the cache, and the copy is still on hogan's list at the stop. After a
+# clean stop and start no request may get the copy: B, having no tags,
+# would have nothing to judge it by.
+
+barrier b_ready cond 2
+barrier b_release cond 2
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr {ETag: "a"} -hdr "X-Cache-Tags: foo" -body "old"
+	rxreq
+	expect req.url == "/a"
+	expect req.http.If-None-Match == {"a"}
+	barrier b_ready sync
+	barrier b_release sync
+	txresp -status 304 -nolen -hdr "Connection: close"
+	accept
+	rxreq
+	expect req.url == "/a"
+	txresp -body "passed"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-sA=hogan,${tmpdir}/a.db,16M,tags=X-Cache-Tags" \
+	-arg "-sB=hogan,${tmpdir}/b.db,16M" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+		sub vcl_recv {
+			if (req.method == "PURGE") {
+				if (hogan.invalidate("A", req.http.X-Purge-Tag)) { return (synth(200)); }
+				return (synth(503));
+			}
+			if (req.restarts > 0) {
+				return (pass);
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("A"); }
+		sub vcl_backend_response {
+			set beresp.ttl = 1s;
+			set beresp.grace = 0s;
+			set beresp.keep = 1h;
+			if (beresp.was_304) {
+				unset beresp.http.X-Cache-Tags;
+				set beresp.ttl = 1h;
+				set beresp.storage = storage.B;
+			} else {
+				set beresp.storage = storage.A;
+			}
+		}
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		# The passed request does not call stale(), which would sweep the
+		# rejected copy off hogan's list, so it is still held at the stop.
+		sub vcl_deliver {
+			if (req.restarts == 0 && hogan.stale()) { return (restart); }
+		}
+	} -start
+
+client cfill {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "old"
+} -run
+delay 1.2
+
+client cheld {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "passed"
+} -start
+barrier b_ready sync
+client cpurge {
+	txreq -req PURGE -url "/a" -hdr "X-Purge-Tag: foo"
+	rxresp
+	expect resp.status == 200
+} -run
+barrier b_release sync
+client cheld -wait
+server s1 -wait
+
+vinyl v1 -expect HOGAN.A.c_tag_reject == 1
+vinyl v1 -expect HOGAN.A.c_persist == 1
+vinyl v1 -expect HOGAN.B.c_persist == 0
+vinyl v1 -expect HOGAN.A.g_tag_reject_held == 1
+
+vinyl v1 -stop
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr {ETag: "a-new"} -hdr "X-Cache-Tags: foo" -body "new"
+} -start
+
+vinyl v1 -start
+vinyl v1 -expect HOGAN.B.g_loaded == 1
+vinyl v1 -expect HOGAN.B.c_restored == 0
+vinyl v1 -expect HOGAN.B.c_restore_skip == 0
+# Vinyl supersedes the source once the 304 fetch ends, rejected copy or
+# not, so A has nothing to restore either.
+vinyl v1 -expect HOGAN.A.g_loaded == 1
+vinyl v1 -expect HOGAN.A.c_restored == 0
+
+client cafter {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "new"
+} -run
+server s1 -wait

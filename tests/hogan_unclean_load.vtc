@@ -1,8 +1,11 @@
-vtest "hogan: kill -9 while the store is being restored empties it at the next start"
+vtest "hogan: a start killed while the store is being restored empties it at the next start"
 
-# The marker is written before the loader starts, so a child killed while
-# restoring leaves it, even though the stop before was clean. An orderly
-# stop during restoration is clean (hogan_restore_shutdown.vtc).
+# The store is restored before the child answers the manager, and the
+# manager kills a child that has not answered within the larger of
+# startup_timeout and cli_timeout. The marker is written before the loader
+# starts, so a child killed while restoring leaves it, even though the stop
+# before was clean. test_load_gate holds the loader past the manager's
+# limit, here a cli_timeout of 5 s.
 
 server s1 -repeat 3 {
 	rxreq
@@ -31,21 +34,32 @@ vinyl v1 -expect HOGAN.hogan.c_persist == 3
 vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
 vinyl v1 -stop
 
-# The loader waits before its second object.
+# The loader waits before its second object. The manager's start does not
+# return until the child is killed, so what the child shows while it
+# restores is recorded in the background.
+vinyl v1 -cliok "param.set cli_timeout 5"
 shell {touch ${tmpdir}/gate}
-vinyl v1 -start
 shell {
-	for n in $(seq 1 250); do
-		test -f ${tmpdir}/gate.held && exit 0
-		sleep 0.02
-	done
-	exit 1
+	(
+		for n in $(seq 1 500); do
+			test -f ${tmpdir}/gate.held && break
+			sleep 0.01
+		done
+		test -f ${tmpdir}/gate.held || exit 1
+		vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_loaded \
+		    -f HOGAN.hogan.g_unclean_wipe | awk '{print $1, $2}' \
+		    > ${tmpdir}/during
+		test -f ${tmpdir}/hogan.db/hogan.open && echo marker >> ${tmpdir}/during
+	) </dev/null >/dev/null 2>&1 &
 }
-vinyl v1 -expect HOGAN.hogan.g_loaded == 0
-vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 0
+vinyl v1 -clierr 400 "start"
+shell -expect "HOGAN.hogan.g_loaded 0" {cat ${tmpdir}/during}
+shell -expect "HOGAN.hogan.g_unclean_wipe 0" {cat ${tmpdir}/during}
+shell -expect "marker" {cat ${tmpdir}/during}
 shell {test -f ${tmpdir}/hogan.db/hogan.open}
-shell {kill -9 $(pgrep -P ${v1_pid})}
-vinyl v1 -wait-stopped
+# The manager stops the child with SIGQUIT, which Vinyl reports as a panic.
+vinyl v1 -cliok "panic.clear"
+vinyl v1 -cliok "param.set cli_timeout 60"
 shell {rm ${tmpdir}/gate}
 
 server s1 -repeat 3 {
@@ -73,4 +87,6 @@ server s1 -wait
 vinyl v1 -expect MAIN.backend_req == 3
 
 vinyl v1 -vsc HOGAN.*
+
+# The manager exits with 0x40 once its child has died abnormally.
 vinyl v1 -expectexit 0x40

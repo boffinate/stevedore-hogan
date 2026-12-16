@@ -1,0 +1,113 @@
+vtest "hogan: a hit on a rejected 304 copy in malloc before it is judged refetches"
+
+# A tagged object in A is revalidated. The origin answers 304 while a purge
+# of its tag crosses the fetch, and VCL moves the copy to a malloc store
+# without the tag header. hogan judges such a copy only at OEV_INSERT, after
+# Vinyl has made it visible; test_publish_gate holds the fetch there. A
+# lookup that finds the copy then must have stale() judge it by its
+# source's tags, kill it and send the request back. The request that made
+# the fetch is told the same once the gate opens.
+
+barrier b_ready cond 2
+barrier b_release cond 2
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr {ETag: "a"} -hdr "X-Cache-Tags: foo" -body "old"
+	rxreq
+	expect req.url == "/a"
+	expect req.http.If-None-Match == {"a"}
+	barrier b_ready sync
+	barrier b_release sync
+	txresp -status 304 -nolen -hdr "Connection: close"
+	accept
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr {ETag: "a-new"} -hdr "X-Cache-Tags: foo" -body "new"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-sA=hogan,${tmpdir}/a.db,16M,tags=X-Cache-Tags,test_publish_gate=${tmpdir}/publish" \
+	-arg "-sM=malloc,16M" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+		sub vcl_recv {
+			if (req.method == "PURGE") {
+				if (hogan.invalidate("A", req.http.X-Purge-Tag)) { return (synth(200)); }
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("A"); }
+		sub vcl_backend_response {
+			set beresp.ttl = 1s;
+			set beresp.grace = 0s;
+			set beresp.keep = 1h;
+			if (beresp.was_304) {
+				unset beresp.http.X-Cache-Tags;
+				set beresp.ttl = 1h;
+				set beresp.storage = storage.M;
+			} else {
+				set beresp.storage = storage.A;
+			}
+		}
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver {
+			if (hogan.stale()) { return (restart); }
+			set resp.http.X-Restarts = req.restarts;
+		}
+	} -start
+
+client cfill {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "old"
+} -run
+delay 1.2
+
+client cheld {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "new"
+	expect resp.http.X-Restarts == "1"
+} -start
+barrier b_ready sync
+client cpurge {
+	txreq -req PURGE -url "/a" -hdr "X-Purge-Tag: foo"
+	rxresp
+	expect resp.status == 200
+} -run
+shell {touch ${tmpdir}/publish}
+barrier b_release sync
+shell {
+	for n in $(seq 1 500); do
+		test -f ${tmpdir}/publish.held && exit 0
+		sleep 0.02
+	done
+	exit 1
+}
+
+client cgap {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "new"
+	expect resp.http.X-Restarts == "1"
+} -run
+
+shell {rm ${tmpdir}/publish}
+client cheld -wait
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 3
+vinyl v1 -expect HOGAN.A.c_tag_reject == 1
+
+client cafter {
+	loop 5 {
+		txreq -url "/a"
+		rxresp
+		expect resp.body == "new"
+		delay 0.2
+	}
+} -run
+vinyl v1 -expect HOGAN.A.g_tag_reject_held == 0
+vinyl v1 -expect MAIN.backend_req == 3

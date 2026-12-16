@@ -1,0 +1,109 @@
+vtest "hogan: waiters deliver a killed, unrejected tagged object still streaming into Transient"
+
+# VCL stores a tagged response in Transient, where hogan cannot check its
+# tags later, so hogan kills it at OEV_INSERT. No purge crossed its fetch,
+# so it is not rejected: the requests that waited for the fetch must
+# deliver it without a restart. The origin holds back the end of the body,
+# so the waiters call stale() in vcl_hit while the object is dying and
+# its fetch is still running. Restarting them instead would have each
+# fetch again, find its own object killed the same way, and run out of
+# restarts.
+
+barrier b_ready cond 2
+barrier b_release cond 2
+barrier b_body cond 2
+barrier b_asked sock 4
+
+server s1 {
+	rxreq
+	expect req.url == "/s"
+	barrier b_ready sync
+	barrier b_release sync
+	txresp -nolen -hdr "Transfer-Encoding: chunked" \
+	    -hdr "X-Cache-Tags: foo"
+	chunkedlen 1000
+	barrier b_body sync
+	chunkedlen 1000
+	chunkedlen 0
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags" \
+	-cliok "param.set debug +syncvsl,+waitinglist" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+		import vtc;
+
+		sub vcl_hit {
+			set req.http.X-Stale = hogan.stale();
+			if (req.restarts == 0) {
+				vtc.barrier_sync("${b_asked_sock}");
+			}
+			if (req.http.X-Stale == "true") { return (restart); }
+		}
+		sub vcl_deliver {
+			if (hogan.stale()) { return (restart); }
+			set resp.http.X-Restarts = req.restarts;
+		}
+		sub vcl_backend_fetch {
+			hogan.begin_fetch("hogan");
+		}
+		sub vcl_backend_response {
+			set beresp.ttl = 1h;
+			set beresp.storage = storage.Transient;
+		}
+	} -start
+
+client coriginator {
+	txreq -url "/s"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 2000
+	expect resp.http.X-Restarts == "0"
+} -start
+
+barrier b_ready sync
+
+logexpect l1 -v v1 -q Debug -g raw {
+	loop 3 {
+		expect * * Debug "on waiting list"
+	}
+} -start
+
+client cw1 {
+	txreq -url "/s"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 2000
+	expect resp.http.X-Restarts == "0"
+} -start
+client cw2 {
+	txreq -url "/s"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 2000
+	expect resp.http.X-Restarts == "0"
+} -start
+client cw3 {
+	txreq -url "/s"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 2000
+	expect resp.http.X-Restarts == "0"
+} -start
+
+logexpect l1 -wait
+barrier b_release sync
+# Every waiter has asked stale() before the origin sends the rest.
+barrier b_asked sync
+barrier b_body sync
+
+client coriginator -wait
+client cw1 -wait
+client cw2 -wait
+client cw3 -wait
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 1
+vinyl v1 -expect HOGAN.hogan.c_tag_reject == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_reject_held == 0

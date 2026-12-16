@@ -15,7 +15,8 @@ Synchronously invalidate one exact, case-sensitive tag in the named store.
 Return true after the generation and any history floor change are written
 and published. With the default wal=0 they reach disk at a flush or clean
 stop; any other stop makes the next start empty the store. With wal=1 they
-are WAL-synced before acknowledgement. Purges can run during restoration.
+are WAL-synced before acknowledgement. The store is restored before the
+child accepts a request, so every purge reaches the restored objects.
 Final delivery decisions must call stale(); a response already being
 transmitted can finish. Return false on invalid arguments, admission
 refusal, exhausted IDs or failure. An ambiguous
@@ -52,12 +53,19 @@ than request processing.
 $Function BOOL stale()
 
 Return true when the current object is stale under the published history,
-its copied 304 publication was rejected, it is the placeholder left by a
+it was rejected when it was published, it is the placeholder left by a
 failed read, or its body could not be read back from disk. Call in both
 vcl_hit and vcl_deliver, and restart when it returns true. The read
 failure cases apply to stores without tags as well. A delivery reads the
 object after vcl_hit, so the call in vcl_deliver is the one that catches
 them; the call in vcl_hit catches a read that failed during lookup.
+
+Each restart uses one of the request's max_restarts, and Vinyl answers a
+request that has none left with a 503. A response is rejected when a purge
+of one of its tags arrives during its fetch, so purges that keep arriving
+faster than the origin answers can use them up. Pass a request on its last
+restart, with a check of req.restarts against max_restarts in vcl_recv: its
+response comes from the origin and is not cached.
 
 In vcl_deliver, an object whose headers alone are in RAM has its body read
 back here, before any header is sent, unless the response sends no body
@@ -73,8 +81,12 @@ checks nothing else there.
 VCL without these calls gets one truncated response per body that cannot be
 read, or, for an ESI include, a page without that include; the next request
 fetches the object again. Objects outside Hogan and Hogan objects without a
-stub return false, except for a copied 304 explicitly rejected by its Hogan
-source.
+stub return false, except when rejected at publication: a copied 304 whose
+Hogan source is stale, or a tagged response whose fetch crossed a purge of
+one of its tags. Vinyl makes such an object visible a moment before Hogan
+judges it; a call in vcl_hit that finds it then judges it, and returns true
+if Hogan would kill it. If something else, such as a URL purge, has killed
+it already, the call returns true only if Hogan would reject it.
 
 $Function STRING object_id()
 
@@ -103,34 +115,3 @@ have. Use it to send those clients away::
 
 It only reads a flag. It does not end a request that is already waiting for
 its origin, so a stop still takes as long as the slowest request in flight.
-
-$Function BOOL purged(STRING store, BLOB hash)
-
-Tell the named store that the URL with this hash has just been purged, and
-return whether that purge holds. Call it in vcl_purge with req.hash.
-
-After a restart the store loads its saved objects in the background. Until
-that load has run to its end, Vinyl's purge cannot reach an object the load
-has not got to, so the store remembers the hash and drops what it later
-finds for it, every variant included. The first call for a request returns
-false: Vinyl purged before the hash was remembered, so the purge has to be
-made once more. Restart, and the call that follows the second purge returns
-true::
-
-	sub vcl_purge {
-		if (!hogan.purged("hogan", req.hash)) {
-			if (req.restarts == 0) { return (restart); }
-			return (synth(503, "Purge again later"));
-		}
-	}
-
-It returns false on that second call as well when the store cannot remember
-another purge until the load has ended: 65,536 are remembered at most, about
-5 MiB. The purge is then not known to hold and the purger must send it
-again; requests that read are not affected. A restart that the VCL made for
-another reason before the purge has the same effect, once.
-
-When no load is unfinished it returns true at once and does nothing, and the
-purge is Vinyl's alone; only a request that was under way when the load
-ended is restarted once. An unknown store or a hash that is not 32 bytes
-fails the VCL operation.

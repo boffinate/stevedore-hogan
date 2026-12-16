@@ -8,7 +8,7 @@ Hogan also supports optional tag-based invalidation: an origin can label respons
 
 ## Build
 
-Hogan builds as a Vinyl extension, `libhogan.so`, with a companion VCL module, `libvmod_hogan.so`. It needs the exact Vinyl revision and patches used by the build; an arbitrary installed Vinyl is not sufficient.
+Hogan builds as a Vinyl extension, `libhogan.so`, with a companion VCL module, `libvmod_hogan.so`. It runs on unmodified Vinyl, including one installed from binary packages, and needs no patches to it. It must be built against the source of the exact Vinyl that loads it: Vinyl does not install the storage headers Hogan uses, and does not check an extension's version when it loads one.
 
 Build and test inside Docker. The harness currently needs a prepared Vinyl source directory and a local base image; follow [building and testing](docs/building.md) to prepare them. Once prepared, run:
 
@@ -46,15 +46,17 @@ sub vcl_backend_refresh {
 
 Call `hogan.stale()` after any changes to `resp.status`, `ETag` or `Last-Modified` in `vcl_deliver`. It reads a body still on disk before headers are sent, so a failed read can trigger a refetch. See [read failures](docs/memory.md#read-failures) for details. Tag invalidation needs [additional VCL](docs/disk-tags.md#configure-tags).
 
-Two more calls protect the store around a restart. `hogan.stopping()` lets the VCL close client connections once a stop has begun, without which a stop under traffic is killed after 60 seconds and the store is emptied. `hogan.purged()` makes a URL purge hold when it arrives while the store is still loading. See [stopping a cache that is in use](docs/persistence.md#stopping-a-cache-that-is-in-use) and [URL purges during restoration](docs/persistence.md#url-purges-during-restoration).
+One more call protects the store around a restart. `hogan.stopping()` lets the VCL close client connections once a stop has begun, without which a stop under traffic is killed after 60 seconds and the store is emptied. See [stopping a cache that is in use](docs/persistence.md#stopping-a-cache-that-is-in-use).
+
+A start restores the whole store before the child answers Vinyl's manager. Vinyl listens on the client ports only after that, so until the restore has ended connections are refused and nothing reaches the origin. Set `startup_timeout` above the longest restore you expect, or the manager kills the start and the next one empties the store. See [restart](docs/persistence.md#restart).
 
 ## Enable tags
 
 Tags require an origin header and VCL integration, so each store enables them explicitly:
 
-1. Use the matching patched Vinyl, Hogan extension and Hogan VMOD from the [Docker build](docs/building.md).
+1. Use a Hogan extension and Hogan VMOD built for the Vinyl that loads them, from the [Docker build](docs/building.md).
 2. Choose a response header, such as `X-Cache-Tags`, have the origin populate it, and add `tags=X-Cache-Tags` to the store options. Preserve that header in the stored response.
-3. Import the Hogan VMOD. Call `hogan.begin_fetch("hogan")` in `vcl_backend_fetch` before origin access, and `hogan.stale()` in both `vcl_hit` and `vcl_deliver`. Keep the `vcl_backend_refresh` disk-read check shown above. Use your store name in place of `"hogan"`.
+3. Import the Hogan VMOD. Call `hogan.begin_fetch("hogan")` in `vcl_backend_fetch` before origin access, and `hogan.stale()` in both `vcl_hit` and `vcl_deliver`. Pass a request on its last restart, as the complete example does, so that repeated purges cannot leave it without restarts. Keep the `vcl_backend_refresh` disk-read check shown above. Use your store name in place of `"hogan"`.
 4. Configure an authorised purge route that calls `hogan.invalidate(store, tag)`. Acknowledge a purge only when the call succeeds. For production recovery, use `readiness=required` with a controller that retains invalidations, replays them and confirms readiness for each new child, following [deployment and recovery](docs/production-readiness.md).
 
 Setting `tags=` alone is insufficient: tagged responses without a successful fetch reservation cannot be reused. The [complete VCL example](docs/disk-tags.md#configure-tags) shows the required calls and a restricted purge route.
