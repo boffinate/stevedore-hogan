@@ -82,15 +82,16 @@ HOGAN_DIR=$(cd "$(dirname "$0")/.." && pwd)
 . "$HOGAN_DIR/scripts/docker-image.sh"
 VINYL_COMMIT=8b4fcbe36
 VINYL_PATCH_DIR=$HOGAN_DIR/patches/vinyl
-VINYL_PATCH=$VINYL_PATCH_DIR/0001-hash-reject-dying-rushed-objects.patch
 
-if [ ! -f "$VINYL_PATCH" ]; then
-	echo "missing required Vinyl patch: $VINYL_PATCH" >&2
-	exit 2
+# The cache key covers the set of patches, so adding or removing one
+# rebuilds Vinyl. With none it is "unpatched": the build is stock Vinyl.
+VINYL_PATCH_ID=unpatched
+if [ -d "$VINYL_PATCH_DIR" ] &&
+    [ -n "$(find "$VINYL_PATCH_DIR" -name '*.patch' -type f)" ]; then
+	VINYL_PATCH_ID=$(cd "$VINYL_PATCH_DIR" && \
+	    find . -name '*.patch' -type f -exec sha256sum {} \; | \
+	    LC_ALL=C sort | sha256sum | awk '{print $1}')
 fi
-
-VINYL_PATCH_ID=$(find "$VINYL_PATCH_DIR" -type f -exec sha256sum {} \; | \
-    LC_ALL=C sort | sha256sum | awk '{print $1}')
 
 if [ "${HOGAN_SHELL:-0}" = 1 ]; then
 	exec docker run --rm -it --label ai.ephemeral=true \
@@ -184,6 +185,12 @@ if [ "$HOGAN_REBUILD_VINYL" = 1 ]; then
 	rm -rf "$SRC" "$BLD" "$PFX"
 fi
 
+PATCHES=
+for p in /hogan/patches/vinyl/*.patch; do
+	[ -f "$p" ] && PATCHES="$PATCHES $(basename "$p")"
+done
+echo "=== Vinyl $VINYL_COMMIT$SFX: ${PATCHES:+patched with}${PATCHES:-unpatched}"
+
 if [ ! -f "$STAMP" ]; then
 	echo "=== building Vinyl $VINYL_COMMIT$SFX (cached in $BLD)"
 	rm -rf "$SRC" "$BLD" "$PFX"
@@ -191,6 +198,8 @@ if [ ! -f "$STAMP" ]; then
 	# The Docker seed is a copy-on-write worktree, whose .git indirection
 	# names a host path, so apply the patch rather than using git apply.
 	for p in /hogan/patches/vinyl/*.patch; do
+		[ -f "$p" ] || continue
+		echo "=== applying Vinyl patch $(basename "$p")"
 		patch -d "$SRC" -p1 < "$p"
 	done
 	(cd "$SRC" && ./autogen.sh >/dev/null)
