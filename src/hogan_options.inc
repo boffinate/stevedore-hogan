@@ -88,9 +88,9 @@ static void hogan_experiment_suite(struct hogan_sc *sc, const char *name)
 static void hogan_parse_args(struct hogan_sc *sc, const char *name, int ac, char *const *av,
     int *memtable_setp, int *gc_cutoff_setp)
 {
-	const char   *e, *arg;
+	const char   *e = NULL, *arg;
 	unsigned long lu;
-	uintmax_t     u;
+	uintmax_t     u = 0;
 	double	      d;
 	char	     *p;
 	int	      i;
@@ -99,6 +99,8 @@ static void hogan_parse_args(struct hogan_sc *sc, const char *name, int ac, char
 	hogan_experiment_suite(sc, name);
 #endif
 	for (i = 2; i < ac; i++) {
+		e = NULL;
+		u = 0;
 		arg = av[i];
 		if (!strncmp(arg, "memtable=", 9)) {
 			*memtable_setp = 1;

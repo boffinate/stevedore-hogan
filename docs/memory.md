@@ -11,7 +11,7 @@ RocksDB can use up to three body write buffers of `memtable=` bytes, plus two bu
 = 4.25 × memtable + blockcache
 ```
 
-Without the write-ahead log no flush is forced by the log's size, so each family tends to fill its buffer before it flushes. With `wal=1` the default family is not given those two buffers: it keeps RocksDB's 64 MiB buffer size, and flushes forced by the log's size keep it small in practice, so allow `4 × memtable + blockcache` there.
+Without a write-ahead log on ordinary writes, no flush is forced by the log's size, so each family tends to fill its buffer before it flushes.
 
 With default settings and tags disabled, those budgets add up to 1,104 MiB beside a `2G` RAM size, 152 MiB beside `256M`, and 84 MiB beside `128M` or less. They exclude the writer’s current batch, Vinyl’s memory and allocator overhead.
 

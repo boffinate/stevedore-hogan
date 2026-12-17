@@ -47,7 +47,7 @@ def variant(walk, kills, trim):
             skipping = True
         if not skipping:
             out.append(line)
-        if skipping and line.startswith("vinyl %s -expectexit" % drop):
+        if skipping and line.startswith("vinyl %s -stop" % drop):
             skipping = False
     text = "".join(out).replace("walk=on", "walk=" + walk)
     if trim:

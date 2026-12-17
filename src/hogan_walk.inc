@@ -26,15 +26,13 @@
  * reservation below the generation, and it is not the newest entry, which
  * hogan_db_open() requires. Those are hogan_walk_verdict(). Before the
  * first entry goes, the writer has written everything queued before the
- * pass began (its fence) and, with wal=1, the write-ahead log has been
- * synced: a freed object whose save was in a batch not yet written when
- * the pass began, and whose queued set hogan_objfree() had already
- * dropped, is in neither place the pass looks, but its delete was queued
- * before that drop, so ahead of the fence, and is written before the
- * entry that covers its object is removed. The removal itself need not be
- * synced: if a crash loses it, the entry is back, which is safe. With
- * wal=0 neither reaches disk before the stop's flush, which writes both,
- * and a crash empties the store.
+ * pass began (its fence) into the memtables: a freed object whose save was
+ * in a batch not yet written when the pass began, and whose queued set
+ * hogan_objfree() had already dropped, is in neither place the pass looks,
+ * but its delete was queued before that drop, so ahead of the fence, and
+ * is written before the entry that covers its object is removed. Neither
+ * reaches disk before the stop's flush, which writes both, and an
+ * unclean stop empties the store.
  *
  * Locks. The walker holds one of tag_order_mtx, tag_view_mtx, q_mtx and a
  * registry shard's mutex at a time, but for q_mtx and tag_view_mtx inside

@@ -18,8 +18,9 @@ read slowly; origin changes; purges of a tag carried by every key, by
 half, by a few, or by none, some followed by a spare purge so that the
 purge under test is not the newest entry; walker passes, some held at a
 pause point while other events run; held saves; write outages; bursts of
-new keys past objects=; then a clean restart, more events, a kill -9 (half
-the time with the writer held and a pass just run), and more events.
+new keys past objects=; then a clean restart, more events, an unclean
+write-failure stop (half the time with the writer held and a pass just run),
+and more events.
 Timing still varies from run to run, so a failing seed shows the event
 sequence that failed, not a guaranteed repeat.
 
@@ -543,7 +544,7 @@ class Driver:
         t = self.t()
         if kill:
             if self.kill_held and self.passes:
-                # A pass whose fence cannot be written, then the crash:
+                # A pass whose fence cannot be written, then an unclean stop:
                 # every delete it could rely on is still unwritten.
                 open(self.files["wgate"], "w").close()
                 if os.path.exists(self.now + ".done"):
@@ -551,7 +552,7 @@ class Driver:
                 open(self.now, "w").close()
                 self.npass += 1
                 if not self.pass_done(30):
-                    raise Failure("the pass before kill -9 did not end")
+                    raise Failure("the pass before the unclean stop did not end")
             self.log("kill9")
             open(self.files["wfail"], "w").close()
             if os.path.exists(self.files["wgate"]):

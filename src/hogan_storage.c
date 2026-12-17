@@ -573,8 +573,7 @@ struct hogan_res {
 };
 
 _Static_assert(sizeof(struct hogan_obj) == 48, "hogan_obj grew");
-/* README.md gives this as the cost of each queued delete or metadata
- * update. */
+/* docs/memory.md and docs/persistence.md document the per-record queue overhead. */
 _Static_assert(sizeof(struct hogan_rec) == 72, "hogan_rec grew");
 _Static_assert(sizeof(struct hogan_res) == 64, "hogan_res grew");
 

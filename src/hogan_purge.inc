@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
 
 /* A trim takes the history down to its limit less this many entries. Its
- * deletes join the purge's synced write, but its selection and RAM
+ * deletes join the purge's batch write, but its selection and RAM
  * publication happen before that write while fetches can continue. Keeping
  * it small bounds the short publication hold and the temporary selection.
  * A limit under four times as many trims a quarter of itself, so that a
@@ -51,7 +51,7 @@ static int hogan_tag_gen_rebuild(struct hogan_sc *sc, size_t slots)
 }
 
 /* The ordering barrier gives the batch its generations and publishes its
- * complete conservative view. The synced write happens after that short
+ * complete conservative view. The batch write happens after that short
  * hold: fetches and publication can proceed during it, but see the new
  * generation and cannot make an older matching object reusable. Until the
  * write succeeds the caller has no acknowledgement. tag_change_mtx stays

@@ -1,4 +1,4 @@
-vtest "hogan: randomised purges, walker passes, restarts and kill -9 against a model of every response's version and object ID"
+vtest "hogan: randomised purges, walker passes, clean and unclean restarts against a model of every response's version and object ID"
 
 # tests/hogan_walk_model.py plays seeded sequences of events against a
 # store with walk=on and checks that no response to a request begun after
@@ -10,8 +10,9 @@ vtest "hogan: randomised purges, walker passes, restarts and kill -9 against a m
 # seeds for longer runs (see scripts/docker-test-walker-model.sh). The
 # history table starts at 4 slots, so that a seed's purges rebuild it
 # larger and its passes rebuild it smaller, many times over. Both stores
-# restore after kill -9 (test_restore_unclean=1), so that the model checks
-# what reached disk rather than an emptied store.
+# test restoring across an injected write-failure unclean stop
+# (test_restore_unclean=1), so that the model checks what reached disk
+# rather than an emptied store.
 
 shell {
 	mkdir ${tmpdir}/m1 ${tmpdir}/m2

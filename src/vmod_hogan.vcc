@@ -13,10 +13,10 @@ $Function BOOL invalidate(STRING store, STRING tag)
 
 Synchronously invalidate one exact, case-sensitive tag in the named store.
 Return true after the generation and any history floor change are written
-and published. With the default wal=0 they reach disk at a flush or clean
-stop; any other stop makes the next start empty the store. With wal=1 they
-are WAL-synced before acknowledgement. The store is restored before the
-child accepts a request, so every purge reaches the restored objects.
+and published. Acknowledged history reaches disk at a flush or clean stop;
+any other stop makes the next start empty the store. The store is restored
+before the child accepts a request, so every purge reaches the restored
+objects.
 Final delivery decisions must call stale(); a response already being
 transmitted can finish. Return false on invalid arguments, admission
 refusal, exhausted IDs or failure. An ambiguous

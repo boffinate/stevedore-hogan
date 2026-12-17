@@ -2,7 +2,7 @@
 
 A tagged cache can miss invalidations while it is stopped. It can also encounter a write error without knowing whether the purge reached disk. This guide explains how to keep that cache out of service until it is safe to reuse its saved objects.
 
-Use it when an application relies on [tag invalidation](disk-tags.md) for freshness. Hogan provides purge acknowledgements and a local readiness check. With the default `wal=0`, acknowledged history reaches disk at a flush or clean stop; any other stop makes the next start empty the store. With `wal=1`, each purge synchronises its history to the WAL before acknowledgement. Your application or controller must retain invalidations, deliver them to every serving node and coordinate recovery with origin changes.
+Use it when an application relies on [tag invalidation](disk-tags.md) for freshness. Hogan provides purge acknowledgements and a local readiness check. Acknowledged history reaches disk at a flush or clean stop; any other stop makes the next start empty the store. Your application or controller must retain invalidations, deliver them to every serving node and coordinate recovery with origin changes.
 
 Tags are extensively tested and disabled by default; see the [requirements for enabling tags](disk-tags.md#requirements-for-enabling-tags). Validate freshness, recovery, capacity and latency with your application and storage settings before deployment. Regression tests do not establish a production capacity or latency guarantee.
 
@@ -83,7 +83,7 @@ See [monitoring](monitoring.md) and [stopped-store auditing](cleanup-verifier.md
 
 ## Upgrades, rollback and rollout
 
-Pin Hogan, its VMOD, Vinyl, RocksDB and the serving VCL together. Use one persistent Hogan store per child. Record storage options, tag limits, process-memory allowance, disk reserve and filesystem assumptions for your deployment. Test the selected `walk=` and `wal=` settings explicitly; results from another configuration do not establish their behavior. See [background cleanup](background-cleanup.md) and [persistence](persistence.md).
+Pin Hogan, its VMOD, Vinyl, RocksDB and the serving VCL together. Use one persistent Hogan store per child. Record storage options, tag limits, process-memory allowance, disk reserve and filesystem assumptions for your deployment. Test the selected `walk=` setting explicitly; results from another configuration do not establish its behavior. See [background cleanup](background-cleanup.md) and [persistence](persistence.md).
 
 For an upgrade, interrupted handoff, snapshot restore or rollback, preserve acknowledged invalidations or start empty and refill from the authoritative origin. Never serve a snapshot predating a purge without replay. Rehearse origin refill load, disk-space needs, node removal and bypass before rollout. See [format compatibility](storage-format.md#compatibility).
 

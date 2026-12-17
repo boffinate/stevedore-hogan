@@ -26,6 +26,7 @@ shell {
 	check read_filter=-1 "read_filter must be 0 to 20"
 	check read_filter=10M "read_filter must be 0 to 20"
 	check read_pin_l0=2 "read_pin_l0 must be 0 or 1"
+	check memtable=bogus "\"memtable=bogus\":"
 }
 
 # What a store runs with, as it logs it when it opens: the defaults, which
@@ -57,6 +58,8 @@ shell {
 	}
 	if [ -z "$HOGAN_EXPERIMENT_SUITE" ]; then
 		running "" "flush_threads=2 small_memtable_div=4 body_memtables=3 read_filter=10 read_pin_l0=0"
+		running ",objects=10,linger=1000,gc_cutoff=0.1" \
+		    "flush_threads=2 small_memtable_div=4 body_memtables=3 read_filter=10 read_pin_l0=0"
 	fi
 	running ",flush_threads=1,small_memtable_div=8,read_filter=0" \
 	    "flush_threads=1 small_memtable_div=8 "

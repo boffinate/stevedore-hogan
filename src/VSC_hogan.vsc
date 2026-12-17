@@ -877,7 +877,7 @@
 .. vinyl_vsc:: c_tag_purge_complete
 	:type:	counter
 	:level:	info
-	:oneliner:	Tag purges acknowledged after generation history WAL sync
+	:oneliner:	Tag purges acknowledged after generation history write
 
 .. vinyl_vsc:: c_tag_purge_fail
 	:type:	counter
@@ -961,7 +961,7 @@
 	:format: integer
 	:oneliner:	Published purge history floor
 
-	The conservative RAM view can advance before the purge's synced write
+	The conservative RAM view can advance before the purge's write
 	finishes. A gauge observation is not a durable purge acknowledgement.
 
 .. vinyl_vsc:: g_tag_history_high
@@ -970,8 +970,8 @@
 	:format:	integer
 	:oneliner:	Highest purge generation published to readers
 
-	Publication precedes the synced write. Only a successful invalidate()
-	return acknowledges durability.
+	Publication precedes the storage write. Only a successful invalidate()
+	return acknowledges completion.
 
 .. vinyl_vsc:: g_tag_history_peak_bytes
 	:type:	gauge
@@ -1020,9 +1020,9 @@
 	The store closed, the history was fenced, the writer stopped or was
 	failing, kills and the wait for the writer took 30 seconds in all,
 	the scan reported an error, a record could not be decoded, more tags
-	were still carried than the pass can track, the write-ahead log could
-	not be synced, or a removal could not be written. Objects a pass
-	killed and entries it removed before it stopped stay so.
+	were still carried than the pass can track, or a removal could not be
+	written. Objects a pass killed and entries it removed before it stopped
+	stay so.
 
 .. vinyl_vsc:: c_walk_scanned
 	:type:	counter
