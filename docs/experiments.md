@@ -22,7 +22,7 @@ The reserve that [`disk=`](storage-limits.md#limiting-disk-use) keeps free is ca
 
 ## Defaults and tuning
 
-The supported settings `wal=`, `wal_sync_once=`, `small_memtable_div=`, `flush_threads=` and `read_filter=` are described in the [storage options](../README.md#options). Measure changes with your workload, keeping the memory budget and storage configuration explicit.
+The supported settings `small_memtable_div=`, `flush_threads=` and `read_filter=` are described in the [storage options](../README.md#options). Measure changes with your workload, keeping the memory budget and storage configuration explicit.
 
 When one of the buffers of `meta`, `fixed` or `tag_gen` is full and the one before it is still waiting for the single flush thread, which is busy with a body buffer, RocksDB stops all writes until that flush is done. A second flush thread takes the small buffer at once. Filters are written for every column family except in files of the last level: most reads of an object that exists find its key there, where a filter would only cost memory, and the filters that help are those of the newer files such a read has to pass first. Files written before a change of `read_filter=` keep what they have until a compaction rewrites them.
 
@@ -43,13 +43,13 @@ These reach RocksDB settings that no storage option covers. Hogan reads them fro
 
 ## Running the test suite with other values
 
-`HOGAN_EXPERIMENT_SUITE` accepts `body_memtables=`, `read_pin_l0=`, `wal_sync_once=`, `flush_threads=`, `small_memtable_div=` and `read_filter=`. It builds Hogan with that list as the starting point of every store and runs the suite with it. Use `HOGAN_WAL_SUITE=1` separately to change the `wal=` default. For example, the earlier values:
+`HOGAN_EXPERIMENT_SUITE` accepts `body_memtables=`, `read_pin_l0=`, `flush_threads=`, `small_memtable_div=` and `read_filter=`. It builds Hogan with that list as the starting point of every store and runs the suite with it. For example, the earlier values:
 
 ```sh
-HOGAN_EXPERIMENT_SUITE=wal_sync_once=0,flush_threads=1,small_memtable_div=8,read_filter=0 scripts/docker-test.sh
-HOGAN_EXPERIMENT_SUITE=wal_sync_once=0,flush_threads=1,small_memtable_div=8,read_filter=0 HOGAN_WAL_SUITE=1 HOGAN_DEBUG=0 scripts/docker-test.sh
+HOGAN_EXPERIMENT_SUITE=flush_threads=1,small_memtable_div=8,read_filter=0 scripts/docker-test.sh
+HOGAN_EXPERIMENT_SUITE=flush_threads=1,small_memtable_div=8,read_filter=0 HOGAN_DEBUG=0 scripts/docker-test.sh
 ```
 
-A store's own options are read after the list and win over it. `wal_sync_once=1` from the list applies only to stores that run with `wal=0`. The build goes to the output directory of the other settings with `-experiments` added, for example `.work/hogan-production-wal-experiments`. A build made this way must not be measured or installed: its defaults differ from the documented ones.
+A store's own options are read after the list and win over it. The build goes to the output directory of the other settings with `-experiments` added, for example `.work/hogan-production-experiments`. A build made this way must not be measured or installed: its defaults differ from the documented ones.
 
 `tests/hogan_experiment_options.vtc` checks the defaults a store reports when it opens, that each option refuses values outside its range, that the defaults and other values reach RocksDB's `OPTIONS` file, and that a store opened with other values restores its objects after a clean stop.

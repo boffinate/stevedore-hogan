@@ -107,7 +107,7 @@ A tagged response without a successful `begin_fetch()` reservation cannot be reu
 
 `hogan.invalidate()` returns true only after Hogan has written the new purge history and made it visible to readers. It does not wait for ordinary queued saves or walk every matching object.
 
-By default the history goes to the memtable only, like every other write of the run, and `invalidate()` returns once that write has returned. The purge holds for every later freshness check of the run, reaches the disk at the next flush or at the clean stop's flush, and any other end of the run empties the store. With `wal=1` the purge is also synchronised to the write-ahead log before `invalidate()` returns, regardless of `sync=`. See [the write-ahead log](persistence.md#the-write-ahead-log).
+The history goes to the memtable only, like every other write of the run, and `invalidate()` returns once that write has returned. The purge holds for every later freshness check of the run, reaches the disk at the next flush or at the clean stop's flush, and any other end of the run empties the store. See [the write-ahead log](persistence.md#the-write-ahead-log).
 
 Any matching object older than a successful purge is stale at a final `hogan.stale()` decision made after the acknowledgement. A response already being transmitted can finish. The boundary is the final freshness check, not when a client receives the first or last byte.
 
@@ -127,7 +127,7 @@ Vinyl lets a Hogan store judge an object it stores before the object becomes vis
 
 A hit newer than every purge needs no tag-record read. Otherwise, an unsaved object’s tags come from its pending save, and a committed object’s packed tags come from RocksDB’s `fixed` record. Missing, malformed or unreadable records are rejected. No decoded tag list stays permanently with a resident object or disk-only stub. A request can reuse its hit verdict at delivery only for the same live object ID and unchanged history counter and floor.
 
-The purge writer installs the complete new history under a short lock before it writes it. Matching objects therefore become unusable before the purge is acknowledged; reservations, publication checks and unrelated hits can proceed while the write is made and, with `wal=1`, synchronised. A write failure fences cached service rather than rolling history back. A separate change lock prevents another purge or history retirement from changing the in-flight transaction. Fixed-record disk reads run outside the history-view lock and are checked against the current view afterward.
+The purge writer installs the complete new history under a short lock before it writes it. Matching objects therefore become unusable before the purge is acknowledged; reservations, publication checks and unrelated hits can proceed while the write is made. A write failure fences cached service rather than rolling history back. A separate change lock prevents another purge or history retirement from changing the in-flight transaction. Fixed-record disk reads run outside the history-view lock and are checked against the current view afterward.
 
 ## History limits
 
@@ -158,7 +158,7 @@ The disk reserve includes tag-history write buffers, pending-publication space a
 | Function | Use |
 |---|---|
 | `begin_fetch(store)` | Reserve an object ID in `vcl_backend_fetch`, before origin access. Failure fails the VCL operation. |
-| `invalidate(store, tag)` | Invalidate one tag synchronously; true means its generation is written and published; with `wal=1` it is synchronised to the log first. |
+| `invalidate(store, tag)` | Invalidate one tag synchronously; true means its generation is written and published. |
 | `stale()` | Check the selected object in hit and delivery; restart on true. In backend refresh, retry on true after an unreadable old body. It finds the store from the object. |
 | `ready(store)` | Read local service readiness. It does not discover missed external purges. |
 | `incarnation(store)` | In `vcl_init` only, read the identity of the current child for a required-readiness store. |

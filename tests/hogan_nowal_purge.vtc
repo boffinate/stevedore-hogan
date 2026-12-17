@@ -1,7 +1,7 @@
-vtest "hogan: with wal=0, a tag purge and a PURGE just before a clean stop hold after the restart"
+vtest "hogan: a tag purge and a PURGE just before a clean stop hold after the restart"
 
 # Neither the purge's history nor the PURGE's delete goes to the
-# write-ahead log with wal=0. linger=1000000 keeps the delete in the
+# write-ahead log. linger=1000000 keeps the delete in the
 # writer's queue when the stop begins; the stop drains the queue and
 # flushes. After the restart /t is stale by the purge's history, /p is not
 # restored at all, and /k, untouched, is a hit.
@@ -20,7 +20,7 @@ server s1 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,wal=0,linger=1000000" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,linger=1000000" \
 	-vcl+backend {
 		import hogan from "${vmodhogan}";
 

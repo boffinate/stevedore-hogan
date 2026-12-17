@@ -1,10 +1,9 @@
-vtest "hogan: with wal=0, nothing the writer saved reaches disk before a flush"
+vtest "hogan: nothing the writer saved reaches disk before a flush"
 
 # test_restore_unclean=1 restores the store after kill -9 instead of
-# emptying it, to show what reached disk. With wal=1 the write-ahead log
-# brings back the saved objects (hogan_tags_kill9.vtc and others rely on
-# that). With wal=0 the start finds none of them: they were only in the
-# memtables. The marker is what keeps such a store from being used.
+# emptying it, to show what reached disk: nothing of the objects, because
+# ordinary writes skip the WAL and live only in memtables until a flush.
+# The marker is what keeps such a store from being used.
 
 server s1 {
 	rxreq
@@ -17,7 +16,7 @@ server s1 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,wal=0,test_restore_unclean=1" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,test_restore_unclean=1" \
 	-vcl+backend {
 	sub vcl_backend_response {
 		set beresp.ttl = 1h;

@@ -4,10 +4,8 @@
 import hashlib
 import http.client
 import importlib.util
-import io
 import json
 from pathlib import Path
-import struct
 import sys
 
 
@@ -73,103 +71,6 @@ def check(host, port, path):
     path.write_text(json.dumps(evidence) + "\n")
 
 
-def wal_batches(path):
-    # A WriteBatch can cross a 32 KiB block boundary even when its three
-    # tombstones per object would otherwise fit in a single physical record.
-    partial = None
-    with path.open("rb") as wal:
-        for block in iter(lambda: wal.read(32768), b""):
-            pos = 0
-            while pos < len(block):
-                if len(block) - pos < 7 or block[pos:pos + 7] == bytes(7):
-                    if any(block[pos:]):
-                        raise ValueError(f"invalid WAL padding in {path}")
-                    break
-                _, size, kind = struct.unpack_from("<IHB", block, pos)
-                pos += 7
-                end = pos + size
-                if end > len(block):
-                    raise ValueError(f"truncated WAL fragment in {path}")
-                piece = block[pos:end]
-                pos = end
-                if kind == 1 and partial is None:
-                    yield piece
-                elif kind == 2 and partial is None:
-                    partial = bytearray(piece)
-                elif kind in (3, 4) and partial is not None:
-                    partial.extend(piece)
-                    if kind == 4:
-                        yield bytes(partial)
-                        partial = None
-                else:
-                    raise ValueError(f"unexpected WAL fragment {kind} in {path}")
-    if partial is not None:
-        raise ValueError(f"unfinished WAL batch in {path}")
-
-
-def varint(stream):
-    number = 0
-    for shift in range(0, 35, 7):
-        byte = stream.read(1)
-        if not byte:
-            break
-        number |= (byte[0] & 127) << shift
-        if byte[0] < 128:
-            return number
-    raise ValueError("invalid WriteBatch varint")
-
-
-def field(stream):
-    size = varint(stream)
-    value = stream.read(size)
-    if len(value) != size:
-        raise ValueError("truncated WriteBatch field")
-    return value
-
-
-def primary_deletes(batch):
-    stream = io.BytesIO(batch)
-    sequence, count = struct.unpack("<QI", stream.read(12))
-    deleted = {}
-    for _ in range(count):
-        # The fixture writes default/CF variants of delete, put and range
-        # delete. RocksDB can group a concurrent metadata put with the loader.
-        kind = stream.read(1)
-        if kind not in (b"\x00", b"\x01", b"\x04", b"\x05", b"\x0e", b"\x0f"):
-            raise ValueError(f"unsupported WriteBatch operation {kind!r}")
-        cf = varint(stream) if kind in (b"\x04", b"\x05", b"\x0e") else 0
-        key = field(stream)
-        if kind in (b"\x01", b"\x05", b"\x0e", b"\x0f"):
-            field(stream)
-        if kind == b"\x04" and cf in (1, 2, 3):
-            if len(key) != 8:
-                raise ValueError("invalid primary DeleteCF key")
-            deleted.setdefault(int.from_bytes(key, "big"), []).append(cf)
-    if stream.read(1):
-        raise ValueError("unexpected bytes after WriteBatch operations")
-    if any(sorted(families) != [1, 2, 3] for families in deleted.values()):
-        raise ValueError("a primary delete did not contain exactly meta, fixed and body tombstones")
-    return sequence, sorted(deleted)
-
-
-def check_delete_batches(database, objects):
-    expected = sorted(row["id"] for row in objects if row["state"] == "deleted")
-    if expected != list(range(2, COUNT + 1, 2)):
-        raise ValueError("expected exactly the original odd-key reservations")
-    groups = []
-    for path in sorted(database.glob("*.log")):
-        if not path.stem.isdecimal():
-            continue
-        for batch in wal_batches(path):
-            sequence, ids = primary_deletes(batch)
-            if ids:
-                groups.append({"wal": path.name, "sequence": sequence, "ids": ids})
-    if [group["ids"] for group in groups] != [expected[:256], expected[256:]]:
-        sizes = [len(group["ids"]) for group in groups]
-        raise ValueError(f"expected exact 256-ID and 44-ID restore batches, observed sizes {sizes}")
-    return groups
-
-
 def audit(database, witness, ledger):
     evidence = load(witness)
     objects = evidence["old"] + evidence["new"]
@@ -195,7 +96,6 @@ def audit(database, witness, ledger):
         report = verify.audit(store, ledger, STORE)
     finally:
         store.close_all()
-    report["restore_delete_batches"] = check_delete_batches(database, objects)
     print(json.dumps(report, sort_keys=True))
     states = report.get("ledger_states", {})
     if (not report["ok"] or report["valid_primaries"] != 600 or report["invalidated_primaries"] != 0 or

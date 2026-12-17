@@ -51,18 +51,6 @@
  *   min_blob=<bytes>	smallest body column family value stored as a
  *			blob; the value is the attribute block and the
  *			body (default 0). Refused above 0 with disk=
- *   sync=0|1		fsync the WAL on every batch (default 0); needs
- *			wal=1
- *   wal=0|1		write the write-ahead log (default 0). With 0, no
- *			write of the run goes to the log: everything waits
- *			in the memtables for a flush, and a clean stop
- *			flushes every column family before the marker goes
- *			(hogan_stop_flush()). Bodies then reach disk once,
- *			in the blob files, instead of twice
- *   wal_sync_once=0|1	with wal=0, sync the empty log once at open, after
- *			which RocksDB no longer syncs the log's directory
- *			before every flush (default 1 with wal=0, 0 with
- *			wal=1, where 1 is refused)
  *   flush_threads=<1-4>
  *			RocksDB threads that flush memtables (default 2)
  *   small_memtable_div=<1-64>
@@ -120,8 +108,8 @@
  *			child does not answer the manager meanwhile
  *   test_flush_fail=<path>
  *			HOGAN_DEBUG builds only: while the file exists, the
- *			flushes of a clean stop with wal=0 fail as if RocksDB
- *			had returned an error, without flushing
+ *			flushes of a clean stop fail as if RocksDB had
+ *			returned an error, without flushing
  *   test_late_free=<path>
  *			HOGAN_DEBUG builds only: while the file exists, up to
  *			16 frees of saved objects hold their deletes back
@@ -336,14 +324,6 @@
 #define HOGAN_WALK_DEFAULT HOGAN_WALK_ON
 #define HOGAN_WALK_BASE	   60.0
 #define HOGAN_HISTORY_MIN  0
-#endif
-/* wal= for a store that does not set it. The build for running the test
- * suite with the write-ahead log (scripts/docker-test.sh,
- * HOGAN_WAL_SUITE=1) defaults to wal=1. */
-#ifdef HOGAN_WAL_SUITE
-#define HOGAN_WAL_DEFAULT HOGAN_WAL_SUITE
-#else
-#define HOGAN_WAL_DEFAULT 0
 #endif
 /* The most tags a pass can find still carried: its table of them then
  * takes 2.2M. A pass that finds more clears nothing. */
@@ -620,8 +600,6 @@ struct hogan_sc {
 	size_t	  memtable;
 	size_t	  blockcache;
 	uint64_t  min_blob;
-	int	  sync;
-	int	  wal;
 	int	  direct_reads;
 	int	  direct_writes;
 	int	  blob_gc;
@@ -723,7 +701,6 @@ struct hogan_sc {
 	char	*test_insert_gate;
 	char	*test_publish_gate;
 	char	*test_fetch_end_gate;
-	char	*test_walk_sync_fail;
 	char	*test_walk_retire_fail;
 	double	 test_walk_wait; /* s, 0 for the default */
 	char	*test_stale_gate;
@@ -746,10 +723,6 @@ struct hogan_sc {
 	unsigned read_filter;
 	/* L0 index and filter blocks stay pinned in their table readers. */
 	unsigned read_pin_l0;
-	/* With wal=0, one sync of the empty log at open. */
-	unsigned wal_sync_once;
-	/* The store's own options named wal_sync_once=. */
-	unsigned wal_sync_once_own;
 	/* Flush threads; compactions keep the three that four jobs give. */
 	unsigned flush_threads;
 	/* What memtable= is divided by for the buffers of meta, fixed and
@@ -957,8 +930,8 @@ struct hogan_sc {
 	 * directory, and when the last scan began. */
 	int	  scan_failed;
 	vtim_mono scan_t;
-	/* Every batch up to this one is written: in the WAL, or with wal=0 in
-	 * the memtables, which reads see as well. Atomic. */
+	/* Every batch up to this one is written to the memtables, which reads
+	 * see as well. Atomic. */
 	uint64_t written_seq;
 
 	rocksdb_t			    *db;
@@ -7573,14 +7546,12 @@ static void hogan_db_open(struct hogan_sc *sc)
 	/* Metadata gets separate buffers so fixed-record reads and TTL rewrites
 	 * do not need to traverse the body's BlobDB records. */
 	/* RocksDB's own 64M write buffer for the default family, which holds
-	 * a few small keys: with wal=1 "WAL Full" flushes keep it small. With
-	 * wal=0 nothing does, and a purge's floor and high-water keys, written
-	 * each time, would fill it to 64M over hours. */
-	if (!sc->wal) {
-		sc->defaultopt = rocksdb_options_create_copy(sc->dbopt);
-		rocksdb_options_set_write_buffer_size(sc->defaultopt, sc->memtable / 8);
-		rocksdb_options_set_max_write_buffer_number(sc->defaultopt, 2);
-	}
+	 * a few small keys: without the WAL nothing triggers "WAL Full"
+	 * flushes, and a purge's floor and high-water keys, written each time,
+	 * would fill it to 64M over hours. */
+	sc->defaultopt = rocksdb_options_create_copy(sc->dbopt);
+	rocksdb_options_set_write_buffer_size(sc->defaultopt, sc->memtable / 8);
+	rocksdb_options_set_max_write_buffer_number(sc->defaultopt, 2);
 
 	small = hogan_small_memtable(sc);
 
@@ -7636,7 +7607,7 @@ static void hogan_db_open(struct hogan_sc *sc)
 	rocksdb_options_set_blob_gc_age_cutoff(sc->bodyopt, sc->gc_cutoff);
 	rocksdb_options_set_blob_gc_force_threshold(sc->bodyopt, 0.5);
 
-	cf_opts[0] = sc->defaultopt != NULL ? sc->defaultopt : sc->dbopt;
+	cf_opts[0] = sc->defaultopt;
 	cf_opts[1] = sc->metaopt;
 	cf_opts[2] = sc->fixedcfopt != NULL ? sc->fixedcfopt : sc->fixedopt;
 	cf_opts[3] = sc->bodyopt;
@@ -7655,25 +7626,20 @@ static void hogan_db_open(struct hogan_sc *sc)
 	for (xe = environ; *xe != NULL; xe++)
 		if (!strncmp(*xe, "HOGAN_X_", 8))
 			fprintf(stderr, "hogan: experimental setting %s\n", *xe);
-	if (sc->wal_sync_once) {
-		/* RocksDB fsyncs the log directory before every flush until one
-		 * sync of the current log has marked it synced
-		 * (DBImpl::SyncWalImpl(), DBImpl::MarkLogsSynced()); with wal=0
-		 * nothing else ever does, and the log never rolls. */
-		AZ(sc->wal);
-		rocksdb_flush_wal(sc->db, 1, &err);
-		if (err != NULL)
-			WRONG("hogan: cannot sync the empty log");
-	}
+	/* RocksDB fsyncs the log directory before every flush until one sync
+	 * of the current log has marked it synced (DBImpl::SyncWalImpl(),
+	 * DBImpl::MarkLogsSynced()); without the WAL nothing else ever does,
+	 * and the log never rolls. */
+	rocksdb_flush_wal(sc->db, 1, &err);
+	if (err != NULL)
+		WRONG("hogan: cannot sync the empty log");
 	/* A store that names none of these runs on the defaults, which the
-	 * command line does not show, and the sync at open leaves no trace
-	 * in RocksDB's OPTIONS file. */
+	 * command line does not show. */
 	fprintf(stderr,
-	    "hogan: running with wal=%u wal_sync_once=%u "
-	    "flush_threads=%u small_memtable_div=%u body_memtables=%u "
-	    "read_filter=%u read_pin_l0=%u\n",
-	    sc->wal, sc->wal_sync_once, sc->flush_threads, sc->small_memtable_div,
-	    sc->body_memtables, sc->read_filter, sc->read_pin_l0);
+	    "hogan: running with flush_threads=%u small_memtable_div=%u "
+	    "body_memtables=%u read_filter=%u read_pin_l0=%u\n",
+	    sc->flush_threads, sc->small_memtable_div, sc->body_memtables, sc->read_filter,
+	    sc->read_pin_l0);
 	sc->cf_default = cfh[0];
 	sc->cf_meta = cfh[1];
 	sc->cf_fixed = cfh[2];
@@ -7688,9 +7654,8 @@ static void hogan_db_open(struct hogan_sc *sc)
 		sc->closed_state = HOGAN_CLOSED_CHANGED;
 
 	sc->wopt = rocksdb_writeoptions_create();
-	rocksdb_writeoptions_set_sync(sc->wopt, sc->sync);
-	if (!sc->wal)
-		rocksdb_writeoptions_disable_WAL(sc->wopt, 1);
+	rocksdb_writeoptions_set_sync(sc->wopt, 0);
+	rocksdb_writeoptions_disable_WAL(sc->wopt, 1);
 	sc->wopt_sync = rocksdb_writeoptions_create();
 	rocksdb_writeoptions_set_sync(sc->wopt_sync, 1);
 	sc->ropt = rocksdb_readoptions_create();
@@ -8503,12 +8468,6 @@ static int hogan_tuning_arg(struct hogan_sc *sc, const char *arg, const char **e
 		lo = 0;
 		hi = 1;
 		e = "read_pin_l0 must be 0 or 1";
-	} else if (!strncmp(arg, "wal_sync_once=", 14)) {
-		v = arg + 14;
-		dst = &sc->wal_sync_once;
-		lo = 0;
-		hi = 1;
-		e = "wal_sync_once must be 0 or 1";
 	} else if (!strncmp(arg, "flush_threads=", 14)) {
 		v = arg + 14;
 		dst = &sc->flush_threads;
@@ -8581,8 +8540,6 @@ static void v_matchproto_(storage_init_f)
 	sc->blob_gc = 1;
 	sc->direct_reads = 1;
 	sc->direct_writes = 1;
-	sc->wal = HOGAN_WAL_DEFAULT;
-	sc->wal_sync_once = 1;
 	sc->flush_threads = 2;
 	sc->small_memtable_div = 4;
 	sc->body_memtables = 3;
@@ -8630,18 +8587,6 @@ static void v_matchproto_(storage_init_f)
 		} else if (!strncmp(arg, "min_blob=", 9)) {
 			e = VNUM_2bytes(arg + 9, &u, 0);
 			sc->min_blob = u;
-		} else if (!strcmp(arg, "sync=1")) {
-			sc->sync = 1;
-			e = NULL;
-		} else if (!strcmp(arg, "sync=0")) {
-			sc->sync = 0;
-			e = NULL;
-		} else if (!strcmp(arg, "wal=1")) {
-			sc->wal = 1;
-			e = NULL;
-		} else if (!strcmp(arg, "wal=0")) {
-			sc->wal = 0;
-			e = NULL;
 		} else if (!strncmp(arg, "tags=", 5)) {
 			if (arg[5] == '\0' || strlen(arg + 5) > 128 ||
 			    strpbrk(arg + 5, " :\t,\r\n") != NULL)
@@ -8662,8 +8607,6 @@ static void v_matchproto_(storage_init_f)
 			else
 				e = "sst_index must be binary, fixed or partitioned";
 		} else if (hogan_tuning_arg(sc, arg, &e)) {
-			if (!strncmp(arg, "wal_sync_once=", 14))
-				sc->wal_sync_once_own = 1;
 		} else if (!strncmp(arg, "tag_history=", 12)) {
 			errno = 0;
 			u = strtoumax(arg + 12, &p, 10);
@@ -8993,14 +8936,6 @@ static void v_matchproto_(storage_init_f)
 				AN(sc->test_fetch_end_gate);
 				e = NULL;
 			}
-		} else if (!strncmp(arg, "test_walk_sync_fail=", 20)) {
-			if (arg[20] != '/')
-				e = "test_walk_sync_fail must be an absolute path";
-			else {
-				sc->test_walk_sync_fail = strdup(arg + 20);
-				AN(sc->test_walk_sync_fail);
-				e = NULL;
-			}
 		} else if (!strncmp(arg, "test_walk_retire_fail=", 22)) {
 			if (arg[22] != '/')
 				e = "test_walk_retire_fail must be an absolute path";
@@ -9140,21 +9075,6 @@ static void v_matchproto_(storage_init_f)
 	}
 	if (gc_cutoff_set && !sc->blob_gc)
 		ARGV_ERR("(-s%s) gc_cutoff= needs blob_gc=1\n", parent->name);
-	/* RocksDB refuses a synced write without the log, so every batch
-	 * would fail and be tried again for ever. */
-	if (sc->sync && !sc->wal)
-		ARGV_ERR("(-s%s) sync=1 needs wal=1: with wal=0 there is no "
-			 "write-ahead log to synchronise\n",
-		    parent->name);
-	/* With the log in use, every new log file puts RocksDB's directory
-	 * sync back, so one sync at open would last only until the first
-	 * memtable switch: the default is on with wal=0 only, and a store
-	 * that names both wal=1 and wal_sync_once=1 is refused. */
-	if (sc->wal_sync_once && sc->wal) {
-		if (sc->wal_sync_once_own)
-			ARGV_ERR("(-s%s) wal_sync_once=1 needs wal=0\n", parent->name);
-		sc->wal_sync_once = 0;
-	}
 	if (sc->tag_readiness_required && sc->tags_header == NULL)
 		ARGV_ERR("(-s%s) readiness=required needs tags=\n", parent->name);
 	if (sc->walk_set && sc->walk != HOGAN_WALK_OFF && sc->tags_header == NULL)
@@ -9174,11 +9094,8 @@ static void v_matchproto_(storage_init_f)
 		ARGV_ERR("(-s%s) test_walk_nokill=, test_walk_backlog= and "
 			 "test_walk_kill_id= need walk=kill or walk=on\n",
 		    parent->name);
-	if ((sc->test_walk_sync_fail != NULL || sc->test_walk_retire_fail != NULL) &&
-	    sc->walk != HOGAN_WALK_ON)
-		ARGV_ERR("(-s%s) test_walk_sync_fail= and "
-			 "test_walk_retire_fail= need walk=on\n",
-		    parent->name);
+	if (sc->test_walk_retire_fail != NULL && sc->walk != HOGAN_WALK_ON)
+		ARGV_ERR("(-s%s) test_walk_retire_fail= needs walk=on\n", parent->name);
 #endif
 	if (sc->cap_disk > 0) {
 		/* Without blob garbage collection a blob file comes back
@@ -9402,7 +9319,7 @@ static void hogan_set_closing(struct hogan_sc *sc)
 	PTOK(pthread_mutex_unlock(&sc->walk_mtx));
 }
 
-/* wal=0: what was written without the log is only in the memtables, so a
+/* What was written without the log is only in the memtables, so a
  * clean stop flushes every column family to table and blob files, which
  * RocksDB syncs with their directory and the MANIFEST before a flush
  * returns. Called once every hogan thread that writes without the log has
@@ -9457,7 +9374,6 @@ static void hogan_stop_flush(struct hogan_sc *sc)
 static void v_matchproto_(storage_close_f) hogan_close(const struct stevedore *st, int warn)
 {
 	struct hogan_sc *sc;
-	char		*err = NULL;
 	int		 i;
 
 	/* Vinyl calls this twice: from STV_warn() with warn=1 once it has
@@ -9515,19 +9431,7 @@ static void v_matchproto_(storage_close_f) hogan_close(const struct stevedore *s
 	PTOK(pthread_cond_broadcast(&sc->q_done));
 	PTOK(pthread_mutex_unlock(&sc->q_mtx));
 	PTOK(pthread_join(sc->writer, NULL));
-	if (sc->wal) {
-		/* With sync=0 the writer's batches are in the kernel, not yet
-		 * on stable storage. */
-		rocksdb_flush_wal(sc->db, 1, &err);
-		if (err != NULL) {
-			fprintf(stderr, "hogan: flush_wal: %s\n", err);
-			rocksdb_free(err);
-			hogan_unclean(sc,
-			    "the final sync of the write-ahead log "
-			    "failed");
-		}
-	} else
-		hogan_stop_flush(sc);
+	hogan_stop_flush(sc);
 	/* BAN_Shutdown()'s export has been written by now, if it was going
 	 * to be. */
 	PTOK(pthread_mutex_lock(&sc->q_mtx));

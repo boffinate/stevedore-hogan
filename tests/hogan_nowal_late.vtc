@@ -1,4 +1,4 @@
-vtest "hogan: with wal=0, a delete made after the stop has begun survives the clean restart"
+vtest "hogan: a delete made after the stop has begun survives the clean restart"
 
 # A request for /big sleeps in vcl_deliver holding the object while /big is
 # purged, and the stop begins. The child's stop calls hogan's first close
@@ -19,7 +19,7 @@ server s1 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,wal=0" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M" \
 	-vcl+backend {
 	import vtc;
 

@@ -4,9 +4,10 @@ vtest "hogan: during a write outage only the newest ban list export waits in the
 # exports its whole list after each one. test_write_fail and test_ban_fail
 # stand in for that outage. The first export is taken into the failing
 # batch; the second waits in the queue, and the third takes its place.
-# Once writes work again both remaining exports are written, and all three
-# bans survive kill -9. /o, cached before the bans, keeps the start's
-# placeholder, and so every newer ban, in the list after the restart.
+# Once writes work again both remaining exports are written; a stop during a
+# new outage keeps the marker and all three bans survive the restart. /o,
+# cached before the bans, keeps the start's placeholder, and so every newer
+# ban, in the list after the restart.
 
 server s1 {
 	rxreq
@@ -16,7 +17,7 @@ server s1 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,test_write_fail=${tmpdir}/wfail,test_ban_fail=${tmpdir}/banfail,test_restore_unclean=1,wal=1" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,test_write_fail=${tmpdir}/wfail,test_ban_fail=${tmpdir}/banfail,test_restore_unclean=1" \
 	-vcl+backend {
 	sub vcl_backend_response {
 		set beresp.ttl = 1h;
@@ -47,17 +48,14 @@ vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
 vinyl v1 -expect HOGAN.hogan.c_ban_export == 3
 vinyl v1 -expect HOGAN.hogan.c_ban_export_skip == 1
 
-# v1_pid is the manager; its only child is the cache process.
-shell {kill -9 $(pgrep -P ${v1_pid})}
-vinyl v1 -wait-stopped
+shell {touch ${tmpdir}/wfail}
+vinyl v1 -stop
 # The marker stays; test_restore_unclean restores the store anyway, to show
 # what reached disk.
 shell {test -f ${tmpdir}/hogan.db/hogan.open}
+shell {rm ${tmpdir}/wfail}
 vinyl v1 -start
 vinyl v1 -expect HOGAN.hogan.c_restored == 1
 vinyl v1 -cliexpect "req.url == /x1" "ban.list"
 vinyl v1 -cliexpect "req.url == /x2" "ban.list"
 vinyl v1 -cliexpect "req.url == /x3" "ban.list"
-
-# The manager exits with 0x40 once its child has died abnormally.
-vinyl v1 -expectexit 0x40

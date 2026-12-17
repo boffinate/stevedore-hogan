@@ -8,9 +8,8 @@ vtest "hogan: a ban added while a ban list export runs survives kill -9"
 # Exports while running follow a new ban whose key could not be written:
 # test_ban_fail makes the first ban's fail. Its export then waits in
 # test_export_delay while the second ban, from another worker, is
-# committed and written. kill -9 follows once the export is on disk,
-# because the stop's own export would write the second ban from Vinyl's
-# list and hide a lost key.
+# committed and written. Padding bans then flush the default column family
+# before kill -9 so the stop's export cannot run and rewrite the disk list.
 #
 # /b is cached before either ban and is not looked up until after the
 # restart, so only the reloaded second ban can kill it then. It also keeps
@@ -23,8 +22,9 @@ server s1 {
 } -start
 
 vinyl v1 -jail "-jnone" \
+	-arg "-pcli_limit=512k" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,test_ban_fail=${tmpdir}/banfail,test_export_delay=2000000,test_restore_unclean=1,wal=1" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,memtable=64K,test_ban_fail=${tmpdir}/banfail,test_export_delay=2000000,test_restore_unclean=1" \
 	-vcl+backend {
 	import std;
 
@@ -47,9 +47,6 @@ vinyl v1 -jail "-jnone" \
 	}
 } -start
 
-# The start's own export.
-vinyl v1 -expect HOGAN.hogan.c_ban_export == 1
-
 client c0 {
 	txreq -url "/b"
 	rxresp
@@ -57,6 +54,13 @@ client c0 {
 } -run
 server s1 -wait
 vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -cliok "ban req.url == /keep"
+
+vinyl v1 -stop
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.c_restored == 1
+vinyl v1 -expect HOGAN.hogan.c_ban_export == 1
 
 shell {touch ${tmpdir}/banfail}
 client c1 {
@@ -80,6 +84,21 @@ vinyl v1 -expect HOGAN.hogan.c_ban_export == 2
 vinyl v1 -expect HOGAN.hogan.c_ban_export_skip == 0
 vinyl v1 -expect HOGAN.hogan.c_ban_fail == 1
 vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+shell {
+	before=$(grep -ciE '\[default\].*flush' ${tmpdir}/hogan.db/LOG || true)
+	pad=$(python3 -c 'print("x" * 3000)')
+	for i in $(seq 1 40); do
+		vinyladm -n ${v1_name} ban "req.url == /pad-$i-$pad" >/dev/null
+	done
+	for n in $(seq 1 100); do
+		now=$(grep -ciE '\[default\].*flush' ${tmpdir}/hogan.db/LOG || true)
+		test "$now" -gt "$before" && exit 0
+		sleep 0.1
+	done
+	echo "default column family did not flush ($now <= $before)" >&2
+	exit 1
+}
 
 # v1_pid is the manager; its only child is the cache process.
 shell {kill -9 $(pgrep -P ${v1_pid})}

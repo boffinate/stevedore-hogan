@@ -15,8 +15,6 @@
 #                       checks (default: 1)
 #   HOGAN_ASAN          set to 1 to build Vinyl and hogan with
 #                       AddressSanitizer and run the tests under it
-#   HOGAN_WAL_FAULTS    set to 1 to build the one-shot WAL-sync fault shim
-#                       and run selected fault fixtures sequentially
 #   HOGAN_WALK_SUITE    set to off, count, kill or on to build hogan with
 #                       that walk= value as the default for every store
 #                       with tags= (the shipped default is on), and
@@ -35,22 +33,13 @@
 #                       .work/hogan-walk-on for on (with -production
 #                       or -asan before -walk for those builds). For
 #                       testing only: the shipped default does not change.
-#   HOGAN_WAL_SUITE     set to 1 to build hogan with wal=1 as the default
-#                       for every store that does not set wal=, into
-#                       .work/hogan-wal (-production or -asan before
-#                       -wal for those builds, -walk-* after it), and run
-#                       the suite with the write-ahead log. A test that
-#                       needs the log, or needs to be without it, sets
-#                       wal= itself and runs the same in both suites. For
-#                       testing only.
 #   HOGAN_EXPERIMENT_SUITE  comma-separated RocksDB tuning options
 #                       (docs/experiments.md), for example
 #                       "flush_threads=1,read_filter=0", to build hogan
 #                       with them as the defaults of every store, into the
 #                       output directory of the other settings with
 #                       -experiments added. A store's own options still
-#                       win, and wal_sync_once=1 applies only to stores
-#                       that run with wal=0. For testing only.
+#                       win. For testing only.
 #   HOGAN_CONTAINER     name for the test container (default: Docker's)
 #   HOGAN_REBUILD_VINYL set to 1 to discard the cached Vinyl build
 #   HOGAN_IMAGE         image to use (default: see scripts/docker-image.sh)
@@ -109,9 +98,7 @@ exec docker run --rm ${HOGAN_CONTAINER:+--name "$HOGAN_CONTAINER"} \
     -e HOGAN_VTC_JOBS="${HOGAN_VTC_JOBS:-4}" \
     -e HOGAN_CFLAGS="${HOGAN_CFLAGS:-}" \
     -e HOGAN_ASAN="${HOGAN_ASAN:-0}" \
-    -e HOGAN_WAL_FAULTS="${HOGAN_WAL_FAULTS:-0}" \
     -e HOGAN_WALK_SUITE="${HOGAN_WALK_SUITE:-}" \
-    -e HOGAN_WAL_SUITE="${HOGAN_WAL_SUITE:-}" \
     -e HOGAN_EXPERIMENT_SUITE="${HOGAN_EXPERIMENT_SUITE:-}" \
     -e HOGAN_DEBUG="${HOGAN_DEBUG:-1}" \
     -e HOGAN_REBUILD_VINYL="${HOGAN_REBUILD_VINYL:-0}" \
@@ -131,18 +118,6 @@ else
 		OUT=$W/hogan-production
 	fi
 	VTC_TIMEOUT=300
-fi
-if [ -n "$HOGAN_WAL_SUITE" ]; then
-	if [ "$HOGAN_WAL_SUITE" != 1 ]; then
-		echo "HOGAN_WAL_SUITE must be 1" >&2
-		exit 2
-	fi
-	if [ "$OUT" = /hogan ]; then
-		OUT=$W/hogan-wal
-	else
-		OUT=$OUT-wal
-	fi
-	echo "=== wal suite: wal=1 by default"
 fi
 if [ -n "$HOGAN_WALK_SUITE" ]; then
 	case "$HOGAN_WALK_SUITE" in
@@ -227,14 +202,12 @@ if [ -n "$HOGAN_CFLAGS" ]; then
 	make -B -C /hogan VINYLSRC="$SRC" VINYLBUILD="$BLD" O="$OUT" \
 	    ROCKSDB="$ROCKSDB" HOGAN_DEBUG="$HOGAN_DEBUG" \
 	    HOGAN_WALK_SUITE="$HOGAN_WALK_SUITE" \
-	    HOGAN_WAL_SUITE="$HOGAN_WAL_SUITE" \
 	    HOGAN_EXPERIMENT_SUITE="$HOGAN_EXPERIMENT_SUITE" \
 	    CFLAGS="$HOGAN_CFLAGS"
 else
 	make -B -C /hogan VINYLSRC="$SRC" VINYLBUILD="$BLD" O="$OUT" \
 	    ROCKSDB="$ROCKSDB" HOGAN_DEBUG="$HOGAN_DEBUG" \
 	    HOGAN_WALK_SUITE="$HOGAN_WALK_SUITE" \
-	    HOGAN_WAL_SUITE="$HOGAN_WAL_SUITE" \
 	    HOGAN_EXPERIMENT_SUITE="$HOGAN_EXPERIMENT_SUITE"
 fi
 
@@ -249,30 +222,10 @@ if [ "$HOGAN_ASAN" = 1 ]; then
 fi
 
 KEEP_GOING=-k
-if [ "$HOGAN_WAL_FAULTS" = 1 ]; then
-	# Both fault fixtures own the same arm path, so they must not overlap.
-	HOGAN_VTC_JOBS=1
-	VTC_TIMEOUT=90
-	KEEP_GOING=
-	WAL_CONTROL=$(mktemp -d "$W/wal-faults.XXXXXX")
-	trap '\''rm -f "$WAL_CONTROL/arm"; rmdir "$WAL_CONTROL"'\'' EXIT
-	cc -std=gnu11 -O2 -g -Wall -Wextra -Werror -fPIC -shared -pthread \
-	    -o "$OUT/.build/hogan_wal_fault.so" /hogan/tests/hogan_wal_fault.c -ldl
-	sha256sum "$OUT/.build/hogan_wal_fault.so"
-	export HOGAN_WAL_FAULT_CONTROL="$WAL_CONTROL/arm"
-	LD_PRELOAD="$OUT/.build/hogan_wal_fault.so"
-	if [ "$HOGAN_ASAN" = 1 ]; then
-		LD_PRELOAD="$(cc -print-file-name=libasan.so):$LD_PRELOAD"
-	fi
-	export LD_PRELOAD
-fi
 
 cd /hogan/tests
 if [ -n "$HOGAN_TESTS" ]; then
 	TESTS=$HOGAN_TESTS
-elif [ "$HOGAN_WAL_FAULTS" = 1 ]; then
-	TESTS="hogan_tags_wal_sync_eio.vtc hogan_restore_delete_eio.vtc
-	    hogan_walk_wal_sync_eio.vtc"
 else
 	TESTS=$(ls hogan_*.vtc)
 fi
@@ -297,8 +250,6 @@ rc=0
 vinyltest $KEEP_GOING -b 128M -j"$HOGAN_VTC_JOBS" -t "$VTC_TIMEOUT" \
     ${HOGAN_VTC_ARGS:--q} -Dlibhogan="$OUT/libhogan.so" \
     -Dvmodhogan="$OUT/libvmod_hogan.so" -Drocksdb="$ROCKSDB" $TESTS || rc=$?
-
-unset LD_PRELOAD HOGAN_WAL_FAULT_CONTROL
 
 if [ "$HOGAN_ASAN" = 1 ]; then
 	if [ -n "$(ls -A "$ASAN_LOG")" ]; then

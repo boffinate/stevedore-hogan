@@ -145,7 +145,7 @@ PY
 # Baselines prevent an unrelated broken VTC from looking like a caught mutant.
 BASE=$(copy_source baseline)
 build "$BASE"
-run_vtc "$BASE" "hogan_tags_fetch_race.vtc hogan_tags_fetch_race_sync.vtc hogan_tags_kill9.vtc hogan_tags_empty_restart.vtc hogan_tags_restart.vtc hogan_tags_pending.vtc hogan_tags_write_fail.vtc hogan_tags_uncertain_fence.vtc hogan_tags_readiness.vtc hogan_tags_generation_order.vtc hogan_tags_sync_resident.vtc hogan_tags_sync_stub.vtc hogan_tags_deliver_race.vtc hogan_tags_304_race.vtc hogan_tags_304_race_sync.vtc hogan_tags_floor.vtc hogan_tags_unrelated_fetch.vtc hogan_tags_pending_lookup.vtc hogan_tags_pending_collision.vtc hogan_restart_purges.vtc" baseline
+run_vtc "$BASE" "hogan_tags_fetch_race.vtc hogan_tags_fetch_race_sync.vtc hogan_tags_empty_restart.vtc hogan_tags_restart.vtc hogan_tags_pending.vtc hogan_tags_write_fail.vtc hogan_tags_uncertain_fence.vtc hogan_tags_readiness.vtc hogan_tags_generation_order.vtc hogan_tags_sync_resident.vtc hogan_tags_sync_stub.vtc hogan_tags_deliver_race.vtc hogan_tags_304_race.vtc hogan_tags_304_race_sync.vtc hogan_tags_floor.vtc hogan_tags_unrelated_fetch.vtc hogan_tags_pending_lookup.vtc hogan_tags_pending_collision.vtc hogan_restart_purges.vtc" baseline
 
 # The third argument names the log when a mutant is checked more than once.
 check_mutant() {
@@ -173,9 +173,6 @@ check_mutant() {
 }
 
 check_mutant publication "hogan_tags_fetch_race.vtc"
-# The history comes back two ways, and each has its own test: from the log
-# after a crash, and from the flushed tables after a clean stop.
-check_mutant history_load "hogan_tags_kill9.vtc"
 check_mutant history_load "hogan_restart_purges.vtc" history_load_clean
 check_mutant next_id "hogan_tags_empty_restart.vtc"
 check_mutant restore_tagged "hogan_tags_restart.vtc"

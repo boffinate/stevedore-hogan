@@ -1,8 +1,7 @@
 vtest "hogan: an acknowledged tag purge is not undone by a cache-process crash"
 
 # The crash empties the store at the next start, so the old /a cannot come
-# back. hogan_tags_kill9.vtc restores the store after a crash to show that
-# the purge's history is on disk as well.
+# back.
 
 server s1 {
 	rxreq

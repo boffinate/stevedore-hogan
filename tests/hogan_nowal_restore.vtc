@@ -1,6 +1,6 @@
-vtest "hogan: with wal=0, objects only in the memtables at a clean stop are all restored"
+vtest "hogan: objects only in the memtables at a clean stop are all restored"
 
-# With wal=0 the writer's batches go to RocksDB's memtables and nowhere
+# The writer's batches go to RocksDB's memtables and nowhere
 # else: before the stop the directory holds no blob file and the
 # write-ahead log is empty. The clean stop flushes every column family,
 # so the next start restores all three objects, the 300K body read back
@@ -20,7 +20,7 @@ server s1 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,wal=0" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M" \
 	-vcl+backend {
 	sub vcl_backend_response {
 		set beresp.ttl = 1h;

@@ -1,4 +1,4 @@
-vtest "hogan: with wal=0, a delete written after the stop's flush is replayed from the log at the next start"
+vtest "hogan: a delete written after the stop's flush is replayed from the log at the next start"
 
 # Vinyl's own stop finishes requests and the expiry thread before hogan's
 # final close, so no free reaches hogan after its flush in practice.
@@ -19,7 +19,7 @@ server s1 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,wal=0,test_late_free=${tmpdir}/late" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,test_late_free=${tmpdir}/late" \
 	-vcl+backend {
 	sub vcl_recv {
 		if (req.method == "PURGE") {

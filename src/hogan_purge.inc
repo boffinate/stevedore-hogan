@@ -87,15 +87,12 @@ static int hogan_tag_generation_write(
 	assert(njobs > 0 && njobs <= 16);
 	wb = rocksdb_writebatch_create();
 	wopt = rocksdb_writeoptions_create();
-	/* With wal=0 the history waits in the memtable for the stop's flush
-	 * like every other write, and a stop that is not clean empties the
-	 * store, so a crash cannot bring back what it covers either way. A
-	 * synced write would also leave a log file behind every memtable
-	 * switch, which nothing would clear while the cache runs. */
-	if (sc->wal)
-		rocksdb_writeoptions_set_sync(wopt, 1);
-	else
-		rocksdb_writeoptions_disable_WAL(wopt, 1);
+	/* Ordinary writes and tag purges skip the WAL and wait in the memtables
+	 * for the stop's flush; a stop that is not clean empties the store, so
+	 * a crash cannot bring back what it covers either way. A synced WAL
+	 * write would also leave a log file behind every memtable switch, which
+	 * nothing would clear while the cache runs. */
+	rocksdb_writeoptions_disable_WAL(wopt, 1);
 	hogan_change_lock(sc);
 	for (i = 0; i < njobs; i++) {
 		hg_digest_tag(jobs[i]->tag, strlen(jobs[i]->tag), &digest);

@@ -9,10 +9,6 @@ vtest "hogan: with disk=, saves stop when the directory is nearly full and resum
 # requests doubles. Once the file is gone saves resume, the gap is back to
 # 5 s, and no RocksDB write fails on the way. After a restart /a and /c
 # come back and /b does not.
-#
-# wal=1: without the log the directory stops at 29.5 MB, short of the mark,
-# most likely because the file's size counts on the space preallocated for
-# the log.
 
 server s1 {
 	rxreq
@@ -30,7 +26,7 @@ server s1 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=32M,memtable=256K,queue=256K,wal=1" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=32M,memtable=256K,queue=256K" \
 	-vcl+backend {
 	sub vcl_backend_response {
 		set beresp.ttl = 1h;
@@ -48,7 +44,7 @@ vinyl v1 -expect HOGAN.hogan.c_persist == 1
 vinyl v1 -expect HOGAN.hogan.c_disk_compact == 0
 
 shell {
-	head -c 25165824 /dev/urandom > ${tmpdir}/hogan.db/filler
+	head -c 30408704 /dev/urandom > ${tmpdir}/hogan.db/filler
 	for i in $(seq 50); do
 		b=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes |
 		    awk '{print $2}')
@@ -77,8 +73,7 @@ vinyl v1 -expect SMA.Transient.c_req == 0
 vinyl v1 -expect HOGAN.hogan.c_persist == 1
 vinyl v1 -expect HOGAN.hogan.g_objects == 1
 vinyl v1 -expect HOGAN.hogan.c_disk_compact > 0
-# The first request may free the WAL that its flush emptied; the next
-# frees nothing.
+# Each request frees nothing.
 shell {
 	for i in $(seq 300); do
 		g=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_disk_compact_gap |

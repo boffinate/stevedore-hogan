@@ -1,4 +1,4 @@
-vtest "hogan: with wal=0, a flush that fails at the stop leaves the marker"
+vtest "hogan: a flush that fails at the stop leaves the marker"
 
 # test_flush_fail makes every flush of the stop report an error without
 # flushing. The stop is then not clean: the marker stays, and the next
@@ -12,7 +12,7 @@ server s1 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,wal=0,test_flush_fail=${tmpdir}/ffail" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,test_flush_fail=${tmpdir}/ffail" \
 	-vcl+backend {
 	sub vcl_backend_response {
 		set beresp.ttl = 1h;

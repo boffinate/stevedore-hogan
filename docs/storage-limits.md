@@ -106,7 +106,7 @@ The reserve covers writes RocksDB may still make after saving stops:
 - One memtable flush and all remaining buffers: three body buffers, two `meta` buffers and two `fixed` buffers. The latter buffers are each a quarter of `memtable=`. The calculation follows `small_memtable_div=` and the experimental `body_memtables=` when they are set.
 - Current SST bytes for compactions of `meta`, `fixed` and `tag_gen`. Tag metadata varies by object, so a fixed per-object estimate would undercount.
 - Two `queue=` allowances, for queued saves and the batch being written.
-- WAL space of `10 × memtable`. Its configured limit is `4 × memtable`, but preallocation increases allocated space. The allowance is the same with `wal=0`, where the log stays almost empty, so there it is margin.
+- WAL space margin of `10 × memtable` (the configured limit is `4 × memtable`, though ordinary writes skip the log so the log stays almost empty).
 - With tags enabled, two history buffers totalling half of `memtable=`, plus the 16 MiB pending-publication allowance.
 
 Deletes, metadata updates and bans continue even when saving stops because they record actions Vinyl has already taken. Ordinary deletion writes about 100 bytes per object; tag-purge acknowledgement does not itself delete all matching objects.

@@ -6,8 +6,8 @@ vtest "hogan: a metadata rewrite racing a walker kill does not bring the record 
 # first check and the second it makes before queueing. In that time a
 # pass kills /x, the expiry thread marks it invalid, and the rewrite's
 # second check drops the record. /x is freed once the lurker lets go,
-# and its records are deleted. After kill -9 and a restart nothing of
-# /x comes back, and a request gets the new body.
+# and its records are deleted. After a clean restart nothing of /x comes
+# back, and a request gets the new body.
 
 server s1 {
 	rxreq
@@ -19,7 +19,7 @@ vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-pban_lurker_sleep=0.01" \
 	-arg "-pban_lurker_age=0" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,walk=kill,test_walk_now=${tmpdir}/now,test_meta_delay=2000000,test_restore_unclean=1,wal=1" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,walk=kill,test_walk_now=${tmpdir}/now,test_meta_delay=2000000" \
 	-vcl+backend {
 		import hogan from "${vmodhogan}";
 
@@ -75,11 +75,8 @@ vinyl v1 -expect HOGAN.hogan.g_objects == 0
 vinyl v1 -expect HOGAN.hogan.c_meta_update == 0
 vinyl v1 -expect HOGAN.hogan.c_persist_fail == 0
 
-shell {kill -9 $(pgrep -P ${v1_pid})}
-vinyl v1 -wait-stopped
-# The marker stays; test_restore_unclean restores the store anyway, to show
-# what reached disk.
-shell {test -f ${tmpdir}/hogan.db/hogan.open}
+vinyl v1 -stop
+shell {test ! -e ${tmpdir}/hogan.db/hogan.open}
 server s1 {
 	rxreq
 	expect req.url == "/x"
@@ -96,4 +93,3 @@ client c1 {
 	expect resp.body == "new"
 } -run
 server s1 -wait
-vinyl v1 -expectexit 0x40

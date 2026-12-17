@@ -553,7 +553,12 @@ class Driver:
                 if not self.pass_done(30):
                     raise Failure("the pass before kill -9 did not end")
             self.log("kill9")
-            os.kill(self.child_pid(), signal.SIGKILL)
+            open(self.files["wfail"], "w").close()
+            if os.path.exists(self.files["wgate"]):
+                os.unlink(self.files["wgate"])
+            r = self.adm("stop")
+            if r.returncode != 0:
+                raise Failure("stop failed: %s" % r.stdout)
             self.wait_stopped()
         else:
             self.log("stop")

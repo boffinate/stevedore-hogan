@@ -10,9 +10,9 @@ vtest "hogan: the free of a tagged object queues its delete before it drops its 
 # set goes. A pass begins and is held at started: its start found the set
 # (and cannot find /x in the registry), so it retires nothing. While it is
 # held the writer is let go and writes the save, which drops the queued
-# set, and then the delete; only then is the pass released. The cache is
-# killed with the free still held. After the restart nothing of /x comes
-# back, and a request gets the new body.
+# set, and then the delete; only then is the pass released. Then the free
+# finishes and the cache restarts cleanly. After the restart nothing of /x
+# comes back, and a request gets the new body.
 #
 # The writer finishes before the pass goes on so that a pass whose start
 # came after the started point would find neither the set nor the record
@@ -32,7 +32,7 @@ server s1 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,walk=on,test_walk_now=${tmpdir}/now,test_walk_gate=${tmpdir}/gate,test_write_step=${tmpdir}/step,test_free_gate=${tmpdir}/free,test_restore_unclean=1,wal=1" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,walk=on,test_walk_now=${tmpdir}/now,test_walk_gate=${tmpdir}/gate,test_write_step=${tmpdir}/step,test_free_gate=${tmpdir}/free" \
 	-vcl+backend {
 		import hogan from "${vmodhogan}";
 		import vtc;
@@ -142,12 +142,9 @@ vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
 shell {test -f ${tmpdir}/free.held}
 
 server s1 -wait
-shell {kill -9 $(pgrep -P ${v1_pid})}
-vinyl v1 -wait-stopped
-# The marker stays; test_restore_unclean restores the store anyway, to show
-# what reached disk.
-shell {test -f ${tmpdir}/hogan.db/hogan.open}
 shell {rm -rf ${tmpdir}/gate ${tmpdir}/now.done ${tmpdir}/free ${tmpdir}/free.held}
+vinyl v1 -stop
+shell {test ! -e ${tmpdir}/hogan.db/hogan.open}
 server s1 {
 	rxreq
 	expect req.url == "/x"
@@ -165,4 +162,3 @@ client c1 {
 	expect resp.body == "new"
 } -run
 server s1 -wait
-vinyl v1 -expectexit 0x40

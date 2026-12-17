@@ -64,7 +64,7 @@ shell {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,256M,queue=64M,tags=X-Cache-Tags,walk=on,test_walk_now=${tmpdir}/now,test_restore_unclean=1,wal=1" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,256M,queue=64M,tags=X-Cache-Tags,walk=on,test_walk_now=${tmpdir}/now,test_write_fail=${tmpdir}/wfail,test_restore_unclean=1" \
 	-vcl { backend none none; } -start
 vinyl v1 -cliok "vcl.load walk ${tmpdir}/walk.vcl"
 vinyl v1 -cliok "vcl.use walk"
@@ -132,12 +132,12 @@ vinyl v1 -expect HOGAN.hogan.c_delete == 0
 vinyl v1 -expect HOGAN.hogan.g_tag_history_entries == 2
 shell {test ! -f ${tmpdir}/reader.out}
 
-shell {kill -9 $(pgrep -P ${v1_pid})}
-vinyl v1 -wait-stopped
+shell {touch ${tmpdir}/wfail; kill $(cat ${tmpdir}/reader.pid) 2>/dev/null || true; rm -f ${tmpdir}/now.done}
+vinyl v1 -stop
 # The marker stays; test_restore_unclean restores the store anyway, to show
 # what reached disk.
 shell {test -f ${tmpdir}/hogan.db/hogan.open}
-shell {kill $(cat ${tmpdir}/reader.pid) 2>/dev/null || true; rm -f ${tmpdir}/now.done}
+shell {rm -f ${tmpdir}/wfail}
 vinyl v1 -start
 vinyl v1 -expect HOGAN.hogan.g_loaded == 1
 vinyl v1 -expect HOGAN.hogan.c_restored == 0
@@ -152,4 +152,3 @@ client c1 {
 server s1 -wait
 
 shell {kill $(cat ${tmpdir}/origin.pid)}
-vinyl v1 -expectexit 0x40

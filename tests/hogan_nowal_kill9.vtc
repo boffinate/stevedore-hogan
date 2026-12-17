@@ -1,4 +1,4 @@
-vtest "hogan: with wal=0, kill -9 empties the store at the next start"
+vtest "hogan: kill -9 empties the store at the next start"
 
 # The objects are in RocksDB's memtables only, and the marker makes the
 # next start empty the store and fetch everything again.
@@ -16,7 +16,7 @@ server s1 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,wal=0" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M" \
 	-vcl+backend {
 	sub vcl_backend_response {
 		set beresp.ttl = 1h;

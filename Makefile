@@ -96,13 +96,6 @@ ifeq ($(HOGAN_WALK_SUITE),on)
 DEBUG_DEFS	+= -DHOGAN_WALK_SUITE=HOGAN_WALK_ON
 endif
 
-# HOGAN_WAL_SUITE=1 builds hogan for running the test suite with wal=1 as
-# the default in every store that does not set wal=. For testing only; see
-# scripts/docker-test.sh.
-ifeq ($(HOGAN_WAL_SUITE),1)
-DEBUG_DEFS	+= -DHOGAN_WAL_SUITE=1
-endif
-
 # HOGAN_EXPERIMENT_SUITE=<options> builds hogan for running the test suite
 # with those RocksDB tuning options (docs/experiments.md), comma-separated,
 # as the defaults of every store. For testing only; see

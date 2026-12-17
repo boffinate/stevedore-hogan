@@ -742,44 +742,6 @@ static int hogan_walk_fenced(struct hogan_walk *w, uint64_t fence)
 	}
 }
 
-/* The deletes the fence covers are written, but with sync=0 perhaps not
- * yet on stable storage. Syncing the write-ahead log puts every write
- * that returned before it there, in every column family. Returns non-zero
- * once it has. */
-static int hogan_walk_synced(struct hogan_walk *w)
-{
-	char *sync_err = NULL;
-
-	/* With wal=0 the deletes are only in the memtables until the stop's
-	 * flush, and a stop that is not clean empties the store, so there is
-	 * nothing a sync would make safer. */
-	if (!w->sc->wal)
-		return 1;
-#ifdef HOGAN_DEBUG
-	/* rocksdb_free() is free(), so this copy goes the same way as
-	 * RocksDB's own message. Not calling RocksDB leaves it writable,
-	 * unlike a real failed sync. */
-	if (w->sc->test_walk_sync_fail != NULL && access(w->sc->test_walk_sync_fail, F_OK) == 0) {
-		sync_err = strdup("test_walk_sync_fail");
-		AN(sync_err);
-	} else
-#endif
-		rocksdb_flush_wal(w->sc->db, 1, &sync_err);
-	if (sync_err != NULL) {
-		hogan_log(w->wrk,
-		    "hogan walk: sync of the write-ahead log "
-		    "failed: %s",
-		    sync_err);
-		rocksdb_free(sync_err);
-		/* After a failed fsync the kernel may have dropped writes a
-		 * later sync would report as synced. */
-		hogan_unclean(w->sc, "a sync of the write-ahead log failed");
-		hogan_walk_stop(w, "the WAL could not be synced", 1);
-		return 0;
-	}
-	return 1;
-}
-
 #ifdef HOGAN_DEBUG
 /* test_walk_kill_id: the pass also tries to kill each ID listed in the
  * file, as if it had found it stale, so that a test can name an object the
@@ -1312,10 +1274,9 @@ static void hogan_walk_held_unique(struct hogan_walk *w)
  * that retired anything (hogan_walk_next()). After a rebuild the look
  * begins again (hogan_walk_rebuilt()).
  * With walk=on the writer must first have written everything queued
- * before the pass began, and the write-ahead log be synced (see the top of
- * this file); a pass that clears nothing retires nothing and need not
- * wait. At the end the history is rebuilt smaller if it has room to
- * spare. */
+ * before the pass began; a pass that clears nothing retires nothing and
+ * need not wait. At the end the history is rebuilt smaller if it has room
+ * to spare. */
 static void hogan_walk_settle(struct hogan_walk *w, uint64_t fence)
 {
 	size_t	  pos = 0;
@@ -1323,8 +1284,6 @@ static void hogan_walk_settle(struct hogan_walk *w, uint64_t fence)
 
 	if (w->sc->walk == HOGAN_WALK_ON && !w->clears_nothing) {
 		if (!hogan_walk_fenced(w, fence))
-			return;
-		if (!hogan_walk_synced(w))
 			return;
 		HOGAN_WALK_GATE(w->sc, "synced");
 	}
@@ -1662,8 +1621,7 @@ static void *hogan_walker(struct worker *wrk, void *priv)
 		w->wopt = rocksdb_writeoptions_create();
 		AN(w->wopt);
 		rocksdb_writeoptions_set_sync(w->wopt, 0);
-		if (!sc->wal)
-			rocksdb_writeoptions_disable_WAL(w->wopt, 1);
+		rocksdb_writeoptions_disable_WAL(w->wopt, 1);
 	}
 	w->backoff = 1;
 	w->last_end = VTIM_mono();

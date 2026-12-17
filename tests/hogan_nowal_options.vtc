@@ -1,24 +1,31 @@
-vtest "hogan: wal= accepts 0 and 1, and sync=1 needs wal=1"
+vtest "hogan: wal=, sync= and wal_sync_once= are refused as unknown options"
 
-# RocksDB refuses a synced write that skips the write-ahead log, so
-# sync=1 with wal=0 would fail every batch: it is refused at start.
+shell -err -expect "unknown option \"wal=0\"" {
+	exec timeout 20 vinyld -F -n ${tmpdir}/v1 -a 127.0.0.1:0 -b none \
+	    -E ${libhogan} -s hogan=hogan,${tmpdir}/h1,16M,wal=0
+}
 
-vinyl v1 -jail "-jnone" -arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/h1,16M,wal=0,sync=0" -vcl { backend none none; } -start
-vinyl v2 -jail "-jnone" -arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/h2,16M,wal=1,sync=1" -vcl { backend none none; } -start
+shell -err -expect "unknown option \"wal=1\"" {
+	exec timeout 20 vinyld -F -n ${tmpdir}/v2 -a 127.0.0.1:0 -b none \
+	    -E ${libhogan} -s hogan=hogan,${tmpdir}/h2,16M,wal=1
+}
 
-shell -err -expect "sync=1 needs wal=1" {
+shell -err -expect "unknown option \"sync=0\"" {
 	exec timeout 20 vinyld -F -n ${tmpdir}/v3 -a 127.0.0.1:0 -b none \
-	    -E ${libhogan} -s hogan=hogan,${tmpdir}/h3,16M,wal=0,sync=1
+	    -E ${libhogan} -s hogan=hogan,${tmpdir}/h3,16M,sync=0
 }
 
-shell -err -expect "sync=1 needs wal=1" {
+shell -err -expect "unknown option \"sync=1\"" {
 	exec timeout 20 vinyld -F -n ${tmpdir}/v4 -a 127.0.0.1:0 -b none \
-	    -E ${libhogan} -s hogan=hogan,${tmpdir}/h4,16M,sync=1,wal=0
+	    -E ${libhogan} -s hogan=hogan,${tmpdir}/h4,16M,sync=1
 }
 
-shell -err -expect "unknown option \"wal=2\"" {
+shell -err -expect "unknown option \"wal_sync_once=0\"" {
 	exec timeout 20 vinyld -F -n ${tmpdir}/v5 -a 127.0.0.1:0 -b none \
-	    -E ${libhogan} -s hogan=hogan,${tmpdir}/h5,16M,wal=2
+	    -E ${libhogan} -s hogan=hogan,${tmpdir}/h5,16M,wal_sync_once=0
+}
+
+shell -err -expect "unknown option \"wal_sync_once=1\"" {
+	exec timeout 20 vinyld -F -n ${tmpdir}/v6 -a 127.0.0.1:0 -b none \
+	    -E ${libhogan} -s hogan=hogan,${tmpdir}/h6,16M,wal_sync_once=1
 }

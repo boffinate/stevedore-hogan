@@ -1,12 +1,9 @@
-vtest "hogan: a tag purge fails during a write outage and a durable retry survives a crash"
+vtest "hogan: a tag purge fails during a write outage and a durable retry survives a restart"
 
 # A failure of the history write must publish nothing. Retrying after recovery
-# must survive an immediate cache-process crash, independently of save sync=.
-# wal=1, because without the log the crash loses the old /a's save together
-# with the history, and the restart fetches a new /a either way. The crash
-# leaves the marker, and test_restore_unclean restores the store anyway: the
-# log brings back the old /a's records, and the loader skips them only if
-# the retry's history reached disk.
+# must survive a restart cleanly. With the outage ended and the store closed
+# cleanly, the marker goes and the next start restores the history and sees /a
+# stale.
 
 server s1 {
 	rxreq
@@ -16,7 +13,7 @@ server s1 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,wal=1,test_tag_gen_fail=${tmpdir}/wfail,test_restore_unclean=1" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_tag_gen_fail=${tmpdir}/wfail" \
 	-vcl+backend {
 		import hogan from "${vmodhogan}";
 
@@ -71,9 +68,8 @@ client c1 {
 } -run
 vinyl v1 -expect HOGAN.hogan.c_tag_purge_complete == 1
 
-shell {kill -9 $(pgrep -P ${v1_pid})}
-vinyl v1 -wait-stopped
-shell {test -f ${tmpdir}/hogan.db/hogan.open}
+vinyl v1 -stop
+shell {test ! -e ${tmpdir}/hogan.db/hogan.open}
 server s1 {
 	rxreq
 	expect req.url == "/a"
@@ -89,4 +85,3 @@ client c1 {
 } -run
 server s1 -wait
 vinyl v1 -expect MAIN.backend_req == 1
-vinyl v1 -expectexit 0x40
