@@ -228,14 +228,14 @@ static int hogan_walk_sleep(struct hogan_sc *sc, double s)
 		dl.tv_sec++;
 		dl.tv_nsec -= 1000000000L;
 	}
-	PTOK(pthread_mutex_lock(&sc->walk_mtx));
+	PTOK(pthread_mutex_lock(&sc->tags.walk_mtx));
 	while (!hogan_closing(sc)) {
-		r = pthread_cond_timedwait(&sc->walk_cond, &sc->walk_mtx, &dl);
+		r = pthread_cond_timedwait(&sc->tags.walk_cond, &sc->tags.walk_mtx, &dl);
 		if (r == ETIMEDOUT)
 			break;
 		PTOK(r);
 	}
-	PTOK(pthread_mutex_unlock(&sc->walk_mtx));
+	PTOK(pthread_mutex_unlock(&sc->tags.walk_mtx));
 	return hogan_closing(sc);
 }
 
@@ -447,23 +447,23 @@ static const char *hogan_walk_blocked(struct hogan_sc *sc, int order, int *error
 	if (hogan_closing(sc))
 		return "the store is closing";
 	if (!order)
-		PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
-	if (sc->tag_uncertain)
+		PTOK(pthread_mutex_lock(&sc->tags.view_mtx));
+	if (sc->tags.uncertain)
 		why = "the history is fenced";
-	else if (sc->tag_startup_unready)
+	else if (sc->tags.startup_unready)
 		why = "the store is not ready";
 	if (!order)
-		PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
+		PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));
 	if (why != NULL)
 		return why;
-	PTOK(pthread_mutex_lock(&sc->q_mtx));
-	if (sc->q_lost || !sc->q_running)
+	PTOK(pthread_mutex_lock(&sc->q.mtx));
+	if (sc->q.lost || !sc->q.running)
 		why = "the writer has stopped";
-	else if (sc->q_failing) {
+	else if (sc->q.failing) {
 		why = "the writer is failing";
 		*error = 1;
 	}
-	PTOK(pthread_mutex_unlock(&sc->q_mtx));
+	PTOK(pthread_mutex_unlock(&sc->q.mtx));
 	return why;
 }
 
@@ -481,7 +481,7 @@ static int hogan_walk_eval(struct hogan_walk *w, uint64_t id, const struct hg_di
 	int	 marked = 0, full = 0;
 
 	for (i = 0; i < n; i++) {
-		if (!hg_map_get(w->sc->tag_gen, &d[i], &generation) || id >= generation)
+		if (!hg_map_get(w->sc->tags.gen, &d[i], &generation) || id >= generation)
 			continue;
 		marked = 1;
 		if (!hogan_walk_set_add(&w->set, &d[i]))
@@ -560,10 +560,10 @@ static int hogan_walk_pace(struct hogan_walk *w)
 		max = sc->test_walk_backlog;
 #endif
 	for (;;) {
-		PTOK(pthread_mutex_lock(&sc->q_mtx));
-		queued = sc->q_len;
-		failing = sc->q_failing;
-		PTOK(pthread_mutex_unlock(&sc->q_mtx));
+		PTOK(pthread_mutex_lock(&sc->q.mtx));
+		queued = sc->q.len;
+		failing = sc->q.failing;
+		PTOK(pthread_mutex_unlock(&sc->q.mtx));
 		if (failing) {
 			hogan_walk_stop(w, "the writer is failing", 1);
 			return 1;
@@ -597,7 +597,7 @@ static int hogan_walk_kill(struct hogan_walk *w, uint64_t id)
 	struct objcore	*oc;
 	int		 nokill = 0;
 
-	if (sc->walk < HOGAN_WALK_KILL) {
+	if (sc->cfg.walk < HOGAN_WALK_KILL) {
 		if (hogan_reg_has(sc, id))
 			w->resolved++;
 		else
@@ -656,16 +656,16 @@ static const rocksdb_snapshot_t *hogan_walk_start(struct hogan_walk *w)
 	unsigned		  b, i;
 	int			  by_floor;
 
-	PTOK(pthread_mutex_lock(&sc->tag_order_mtx));
+	PTOK(pthread_mutex_lock(&sc->tags.order_mtx));
 	t0 = VTIM_mono();
 	w->cut = sc->next_id;
 	snap = hogan_walk_snapshot(sc);
-	floor = hg_map_floor(sc->tag_gen);
-	w->rebuilds = hg_map_rebuilds(sc->tag_gen);
+	floor = hg_map_floor(sc->tags.gen);
+	w->rebuilds = hg_map_rebuilds(sc->tags.gen);
 	/* The chains directly: hogan_tag_pending_link_locked() feeds the
 	 * pending lookup probe that tests count. */
 	for (b = 0; b < HOGAN_PENDING_BUCKETS; b++) {
-		for (p = sc->tag_pending[b]; p != NULL; p = p->next) {
+		for (p = sc->tags.pending[b]; p != NULL; p = p->next) {
 			if (!hogan_walk_room(w, p->set->n)) {
 				hogan_walk_spoil(w, "out of memory", 1);
 				continue;
@@ -682,7 +682,7 @@ static const rocksdb_snapshot_t *hogan_walk_start(struct hogan_walk *w)
 		}
 	}
 	w->start_us = (uint64_t)((VTIM_mono() - t0) * 1e6);
-	PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
+	PTOK(pthread_mutex_unlock(&sc->tags.order_mtx));
 	return snap;
 }
 
@@ -694,7 +694,7 @@ static uint64_t hogan_walk_fence(struct hogan_walk *w)
 	struct hogan_rec *r;
 	uint64_t	  fence;
 
-	if (w->sc->walk != HOGAN_WALK_ON)
+	if (w->sc->cfg.walk != HOGAN_WALK_ON)
 		return 0;
 	ALLOC_OBJ(r, HOGAN_REC_MAGIC);
 	if (r == NULL) {
@@ -722,11 +722,11 @@ static int hogan_walk_fenced(struct hogan_walk *w, uint64_t fence)
 	int		 done, failing, lost;
 
 	for (;;) {
-		PTOK(pthread_mutex_lock(&sc->q_mtx));
-		done = sc->walk_fenced >= fence;
-		failing = sc->q_failing;
-		lost = sc->q_lost || !sc->q_running;
-		PTOK(pthread_mutex_unlock(&sc->q_mtx));
+		PTOK(pthread_mutex_lock(&sc->q.mtx));
+		done = sc->q.walk_fenced >= fence;
+		failing = sc->q.failing;
+		lost = sc->q.lost || !sc->q.running;
+		PTOK(pthread_mutex_unlock(&sc->q.mtx));
 		if (done)
 			return 1;
 		if (lost) {
@@ -861,9 +861,9 @@ static void hogan_walk_scan(struct hogan_walk *w, const rocksdb_snapshot_t *snap
 		}
 
 		nstale = 0;
-		PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
+		PTOK(pthread_mutex_lock(&sc->tags.view_mtx));
 		t1 = VTIM_mono();
-		floor = hg_map_floor(sc->tag_gen);
+		floor = hg_map_floor(sc->tags.gen);
 		for (i = 0; i < n; i++) {
 			rec = &w->rec[i];
 			if (!hogan_walk_eval(
@@ -873,7 +873,7 @@ static void hogan_walk_scan(struct hogan_walk *w, const rocksdb_snapshot_t *snap
 			w->stale_id[nstale++] = rec->id;
 		}
 		held_us = (uint64_t)((VTIM_mono() - t1) * 1e6);
-		PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
+		PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));
 		if (held_us > w->view_max_us)
 			w->view_max_us = held_us;
 		waited = w->waited;
@@ -989,7 +989,7 @@ static int hogan_walk_judge_one(const struct hg_digest *d, uint64_t generation, 
 	switch (hogan_walk_verdict(w, d, generation, j->lowest, j->high)) {
 	case HWV_RETIRE:
 		w->would_retire++;
-		if (w->sc->walk != HOGAN_WALK_ON)
+		if (w->sc->cfg.walk != HOGAN_WALK_ON)
 			break;
 		assert(w->nret < HOGAN_WALK_RETIRE);
 		w->ret[w->nret].d = *d;
@@ -1000,7 +1000,7 @@ static int hogan_walk_judge_one(const struct hg_digest *d, uint64_t generation, 
 		break;
 	case HWV_HELD_FETCH:
 		w->held_fetch++;
-		if (w->sc->walk == HOGAN_WALK_ON)
+		if (w->sc->cfg.walk == HOGAN_WALK_ON)
 			hogan_walk_hold(w, d, generation);
 		break;
 	default:
@@ -1025,7 +1025,7 @@ static int hogan_walk_late(struct hogan_walk *w, const struct hogan_walk_judge *
 		/* A purge since the pass may have given the tag a new
 		 * generation, which the pass did not judge; a trim may have
 		 * removed the entry. */
-		if (!hg_map_get(w->sc->tag_gen, &e->d, &generation))
+		if (!hg_map_get(w->sc->tags.gen, &e->d, &generation))
 			continue;
 		switch (hogan_walk_verdict(w, &e->d, generation, j->lowest, j->high)) {
 		case HWV_RETIRE:
@@ -1083,10 +1083,10 @@ static int hogan_walk_retire(struct hogan_walk *w, int late)
 	}
 	HOGAN_WALK_GATE(sc, "written");
 	HOGAN_CHANGE_HELD(sc);
-	PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
+	PTOK(pthread_mutex_lock(&sc->tags.view_mtx));
 	for (i = 0; i < w->nret; i++)
-		AN(hg_map_remove(sc->tag_gen, &w->ret[i].d, NULL));
-	PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
+		AN(hg_map_remove(sc->tags.gen, &w->ret[i].d, NULL));
+	PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));
 	w->retired += w->nret;
 	HSTAT_ADD(sc, c_walk_retired, w->nret);
 	if (late)
@@ -1103,7 +1103,7 @@ static int hogan_walk_retire(struct hogan_walk *w, int late)
 static int hogan_walk_unseen(const struct hogan_walk *w)
 {
 
-	return w->seen - w->retired < hg_map_count(w->sc->tag_gen);
+	return w->seen - w->retired < hg_map_count(w->sc->tags.gen);
 }
 
 /* With tag_order_mtx held, before a hold of the look: a purge that grew
@@ -1117,7 +1117,7 @@ static int hogan_walk_unseen(const struct hogan_walk *w)
  * a bounded number of times. */
 static void hogan_walk_rebuilt(struct hogan_walk *w, size_t *pos)
 {
-	uint64_t rebuilds = hg_map_rebuilds(w->sc->tag_gen);
+	uint64_t rebuilds = hg_map_rebuilds(w->sc->tags.gen);
 
 	if (rebuilds == w->rebuilds)
 		return;
@@ -1146,7 +1146,7 @@ static int hogan_walk_run(struct hogan_walk *w, size_t *pos, int late)
 	int			  error, more = 0, retired = 0;
 
 	hogan_change_lock(sc);
-	PTOK(pthread_mutex_lock(&sc->tag_order_mtx));
+	PTOK(pthread_mutex_lock(&sc->tags.order_mtx));
 	t0 = VTIM_mono();
 	w->nret = 0;
 	/* A failed purge leaves durability uncertain even with its conservative
@@ -1155,18 +1155,18 @@ static int hogan_walk_run(struct hogan_walk *w, size_t *pos, int late)
 		hogan_walk_stop(w, why, error);
 		goto done;
 	}
-	fs = VTAILQ_FIRST(&sc->tag_fetches);
+	fs = VTAILQ_FIRST(&sc->tags.fetches);
 	j.w = w;
 	j.lowest = fs == NULL ? UINT64_MAX : fs->reservation;
-	j.high = sc->tag_gen_high;
+	j.high = sc->tags.gen_high;
 	if (!late)
 		hogan_walk_rebuilt(w, pos);
 	if (late)
 		more = hogan_walk_late(w, &j);
 	else if (hogan_walk_unseen(w)) {
 		*pos =
-		    hg_map_visit_run(sc->tag_gen, *pos, HOGAN_WALK_RUN, hogan_walk_judge_one, &j);
-		more = *pos < hg_map_slots(sc->tag_gen);
+		    hg_map_visit_run(sc->tags.gen, *pos, HOGAN_WALK_RUN, hogan_walk_judge_one, &j);
+		more = *pos < hg_map_slots(sc->tags.gen);
 	}
 	if (w->nret > 0) {
 		retired = hogan_walk_retire(w, late);
@@ -1177,7 +1177,7 @@ static int hogan_walk_run(struct hogan_walk *w, size_t *pos, int late)
 		more = hogan_walk_unseen(w);
 done:
 	w->hold = VTIM_mono() - t0;
-	PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
+	PTOK(pthread_mutex_unlock(&sc->tags.order_mtx));
 	hogan_change_unlock(sc);
 	if (!late) {
 		us = (uint64_t)(w->hold * 1e6);
@@ -1206,7 +1206,7 @@ static int hogan_walk_give_way(struct hogan_walk *w)
 	vtim_mono t0;
 	int	  closing;
 
-	if (__atomic_load_n(&w->sc->order_waiting, __ATOMIC_RELAXED) == 0)
+	if (__atomic_load_n(&w->sc->tags.order_waiting, __ATOMIC_RELAXED) == 0)
 		return 0;
 	t0 = VTIM_mono();
 	closing = hogan_walk_sleep(w->sc, HOGAN_WALK_PACE * w->hold);
@@ -1229,13 +1229,13 @@ static void hogan_walk_fit(struct hogan_walk *w)
 	size_t		 slots;
 
 	hogan_change_lock(sc);
-	PTOK(pthread_mutex_lock(&sc->tag_order_mtx));
+	PTOK(pthread_mutex_lock(&sc->tags.order_mtx));
 	t0 = VTIM_mono();
-	slots = hg_map_shrink_slots(sc->tag_gen);
+	slots = hg_map_shrink_slots(sc->tags.gen);
 	if (slots != 0)
 		(void)hogan_tag_gen_rebuild(sc, slots);
 	us = (uint64_t)((VTIM_mono() - t0) * 1e6);
-	PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
+	PTOK(pthread_mutex_unlock(&sc->tags.order_mtx));
 	hogan_change_unlock(sc);
 	if (us > w->order_max_us)
 		w->order_max_us = us;
@@ -1282,7 +1282,7 @@ static void hogan_walk_settle(struct hogan_walk *w, uint64_t fence)
 	size_t	  pos = 0;
 	vtim_mono t0;
 
-	if (w->sc->walk == HOGAN_WALK_ON && !w->clears_nothing) {
+	if (w->sc->cfg.walk == HOGAN_WALK_ON && !w->clears_nothing) {
 		if (!hogan_walk_fenced(w, fence))
 			return;
 		HOGAN_WALK_GATE(w->sc, "synced");
@@ -1394,7 +1394,7 @@ static void hogan_walk_publish(const struct hogan_walk *w, double len)
 	sc->stats->g_walk_history_paused_us = w->history_paused_us;
 	__atomic_store_n(&sc->stats->g_walk_running, 0, __ATOMIC_RELEASE);
 	entries[0] = '\0';
-	if (sc->walk != HOGAN_WALK_KILL)
+	if (sc->cfg.walk != HOGAN_WALK_KILL)
 		bprintf(entries,
 		    "; entries: %ju would be retired, %ju held "
 		    "by a fetch",
@@ -1410,7 +1410,7 @@ static void hogan_walk_publish(const struct hogan_walk *w, double len)
 	    w->clears_nothing ? "; clears nothing: " : "", w->clears_nothing ? w->why : "");
 	/* A line of its own: VSL cuts records at vsl_reclen, and the one
 	 * above has to keep its reason. */
-	if (sc->walk == HOGAN_WALK_ON)
+	if (sc->cfg.walk == HOGAN_WALK_ON)
 		hogan_walk_log(w, SLT_Debug,
 		    "hogan walk: %ju entries retired, "
 		    "%ju left for the retry, %ju not remembered",
@@ -1449,7 +1449,7 @@ static int hogan_walk_pass(struct hogan_walk *w)
 	/* walk=kill never retires, so its look would only count, and in a
 	 * store purged for a long time it takes tag_order_mtx hundreds of
 	 * times a pass, each time behind purges and fetch starts. */
-	if (!w->stopped && sc->walk != HOGAN_WALK_KILL)
+	if (!w->stopped && sc->cfg.walk != HOGAN_WALK_KILL)
 		hogan_walk_settle(w, fence);
 	if (w->stopped || w->clears_nothing)
 		w->nheld = 0;
@@ -1513,12 +1513,12 @@ static int hogan_walk_next(struct hogan_walk *w)
 	hogan_walk_retry(w);
 	if (w->clears_nothing || w->retired != retired)
 		w->confirm = 1;
-	poll = sc->walk_base < 1.0 ? sc->walk_base : 1.0;
-	PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
-	high = sc->tag_gen_high;
-	count = hg_map_count(sc->tag_gen);
-	limit = hg_map_capacity(sc->tag_gen);
-	PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
+	poll = sc->cfg.walk_base < 1.0 ? sc->cfg.walk_base : 1.0;
+	PTOK(pthread_mutex_lock(&sc->tags.view_mtx));
+	high = sc->tags.gen_high;
+	count = hg_map_count(sc->tags.gen);
+	limit = hg_map_capacity(sc->tags.gen);
+	PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));
 	/* Generations start above 0, so a store that was never purged has
 	 * nothing to look for. */
 	purged = high != 0 && high >= w->last_cut;
@@ -1526,22 +1526,22 @@ static int hogan_walk_next(struct hogan_walk *w)
 		w->backoff = 1;
 	else if (!w->confirm)
 		return hogan_walk_sleep(sc, poll);
-	wait = sc->walk_base;
+	wait = sc->cfg.walk_base;
 	if (wait < HOGAN_WALK_SLOW * w->last_work)
 		wait = HOGAN_WALK_SLOW * w->last_work;
 	if (!purged)
 		wait *= w->backoff;
-	if (sc->walk == HOGAN_WALK_ON && count > limit / 2 && (!w->last_full || w->retired > 0) &&
-	    wait > HOGAN_WALK_FULL_WAIT)
+	if (sc->cfg.walk == HOGAN_WALK_ON && count > limit / 2 &&
+	    (!w->last_full || w->retired > 0) && wait > HOGAN_WALK_FULL_WAIT)
 		wait = HOGAN_WALK_FULL_WAIT;
 	left = w->last_end + wait - VTIM_mono();
 	if (left > 0)
 		return hogan_walk_sleep(sc, left < poll ? left : poll);
 	if (!hogan_walk_pass(w))
 		return hogan_walk_sleep(sc, poll);
-	PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
-	w->last_full = hg_map_count(sc->tag_gen) > limit / 2;
-	PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
+	PTOK(pthread_mutex_lock(&sc->tags.view_mtx));
+	w->last_full = hg_map_count(sc->tags.gen) > limit / 2;
+	PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));
 	if (w->killed > 0 || w->retired > 0)
 		w->backoff = 1;
 	else if (!purged && w->backoff < HOGAN_WALK_BACKOFF_MAX)
@@ -1588,10 +1588,10 @@ static void *hogan_walker(struct worker *wrk, void *priv)
 
 	CHECK_OBJ_NOTNULL(wrk, WORKER_MAGIC);
 	CAST_OBJ_NOTNULL(sc, priv, HOGAN_SC_MAGIC);
-	AN(sc->tag_gen);
+	AN(sc->tags.gen);
 	/* Started once the loader has ended. No pass runs after a load that
 	 * failed, which may have left stale records behind. */
-	if (sc->tag_load_failed) {
+	if (sc->load.tag_load_failed) {
 		hogan_log(wrk, "hogan walk: no passes, the loader failed");
 		return NULL;
 	}
@@ -1615,7 +1615,7 @@ static void *hogan_walker(struct worker *wrk, void *priv)
 	AN(w->dig);
 	w->qid = malloc(HOGAN_WALK_QUEUED_MAX * sizeof *w->qid);
 	AN(w->qid);
-	if (sc->walk == HOGAN_WALK_ON) {
+	if (sc->cfg.walk == HOGAN_WALK_ON) {
 		w->ret = malloc(HOGAN_WALK_RETIRE * sizeof *w->ret);
 		AN(w->ret);
 		w->wopt = rocksdb_writeoptions_create();
@@ -1651,8 +1651,8 @@ static void *hogan_walker(struct worker *wrk, void *priv)
 static void hogan_walk_join(struct hogan_sc *sc)
 {
 
-	if (!sc->walker_started || sc->walker_joined)
+	if (!sc->tags.walker_started || sc->tags.walker_joined)
 		return;
-	PTOK(pthread_join(sc->walker, NULL));
-	sc->walker_joined = 1;
+	PTOK(pthread_join(sc->tags.walker, NULL));
+	sc->tags.walker_joined = 1;
 }

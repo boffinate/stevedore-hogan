@@ -143,7 +143,9 @@ $(BUILDDIR)/VSC_hogan.c $(BUILDDIR)/VSC_hogan.h: \
 
 $(BUILDDIR)/hogan_storage.o: $(HOGAN_SRCDIR)src/hogan_storage.c \
 	$(HOGAN_SRCDIR)src/hogan_api.h $(HOGAN_SRCDIR)src/hogan_tags.h \
-	$(HOGAN_SRCDIR)src/hogan_vary.h $(HOGAN_SRCDIR)src/hogan_purge.inc \
+	$(HOGAN_SRCDIR)src/hogan_vary.h $(HOGAN_SRCDIR)src/hogan_codec.inc \
+	$(HOGAN_SRCDIR)src/hogan_files.inc $(HOGAN_SRCDIR)src/hogan_disk.inc \
+	$(HOGAN_SRCDIR)src/hogan_options.inc $(HOGAN_SRCDIR)src/hogan_purge.inc \
 	$(HOGAN_SRCDIR)src/hogan_stale.inc $(HOGAN_SRCDIR)src/hogan_walk.inc \
     $(BUILDDIR)/VSC_hogan.h $(FLAGS_STAMP)
 	$(CC) $(ALL_CFLAGS) -c -o $@ $<

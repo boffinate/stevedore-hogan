@@ -601,74 +601,366 @@ struct hogan_bannew {
 	uint64_t  seq;
 };
 
-struct hogan_sc {
-	unsigned magic;
 #define HOGAN_SC_MAGIC 0x686f6761
-	char	 *path;
-	VCL_BYTES mem_max;
-	size_t	  memtable;
-	size_t	  blockcache;
-	uint64_t  min_blob;
-	int	  direct_reads;
-	int	  direct_writes;
-	int	  blob_gc;
-	double	  gc_cutoff;
-	int	  max_open_files;
-	/* The caps; 0 when off. */
-	uint64_t cap_objects;
-	uint64_t cap_disk;
-	uint64_t live_target; /* cap_disk x HOGAN_FILL */
-	uint64_t too_big;
-	/* Atomic. The objects with records on disk and the sum of their
-	 * hogan_fixed_charge(): what the loader restored, plus each save and
-	 * less each delete once the writer has written it. A clean stop
-	 * writes them to HOGAN_CLOSED, for the next start to skip the
-	 * capacity scan when they fit. */
-	uint64_t rec_objects;
-	uint64_t rec_bytes;
-	/* What hogan_store_open() and hogan_db_open() made of HOGAN_CLOSED:
-	 * one of these, and the figures when it is usable. */
-	unsigned closed_state;
+
 #define HOGAN_CLOSED_NONE    0 /* no file */
 #define HOGAN_CLOSED_OK	     1
 #define HOGAN_CLOSED_BAD     2 /* unreadable */
 #define HOGAN_CLOSED_UNCLEAN 3 /* the marker was there */
 #define HOGAN_CLOSED_CHANGED 4 /* the store was written after it */
-	uint64_t closed_seq;
-	uint64_t closed_objects;
-	uint64_t closed_bytes;
-	/* Atomic. The blocks of the database directory at the last scan,
-	 * the batch bytes written since that scan started, and the reserve.
-	 * The gauges thread sets the first and the last, and takes what it
-	 * saw of the second off again once the scan is published. */
-	uint64_t disk_scanned;
-	uint64_t disk_written;
-	/* Atomic: the filesystem has less free space than one body
-	 * compaction needs, so saves stop whatever disk= says. */
-	int fs_short;
-	/* Atomic: an object was refused for disk= since the gauges thread
-	 * last looked. The refusals count the object's own size and the
-	 * scan does not, so without this every new object could be refused
-	 * while the scan said saves go on, and no forced compaction or last
-	 * resort would follow. */
-	int refused;
-	/* The gauges thread's own: when a shortage was last logged, and
-	 * whether its end is still to be logged. */
-	vtim_mono fs_logged;
-	int	  fs_said;
-	uint64_t  disk_reserve;
-	/* Running average of the record bytes of recent saves: the expected
-	 * size of a new object without a Content-Length. Atomic; a lost
-	 * update between two fetches does not matter. */
-	uint64_t avg_bytes;
-	/* Objects not saved: a finished one is kept while u_bytes stays
-	 * within unsaved_keep, and a new one created during a stop is
-	 * admitted, and its body grows, while u_bytes + u_fetch stays within
-	 * unsaved_max. Both sums are under q_mtx. */
-	uint64_t unsaved_keep;
-	uint64_t unsaved_max;
-	uint64_t u_bytes;
-	uint64_t u_fetch;
+
+#define HOGAN_WALK_OFF	 0
+#define HOGAN_WALK_COUNT 1
+#define HOGAN_WALK_KILL	 2
+#define HOGAN_WALK_ON	 3
+
+#define HC_IDLE	 1 /* deletes in a quiet cache */
+#define HC_FORCE 2 /* saves stopped */
+#define HC_FLUSH 3 /* saves stopped, filesystem short */
+
+#define HOGAN_OBJ_CFS 3
+
+struct hogan_sc {
+	unsigned		magic;
+	const struct stevedore *stv;
+	struct VSC_hogan       *stats;
+
+	struct lock mtx;
+	VCL_BYTES   mem_alloc;
+
+	pthread_mutex_t res_mtx;
+	VTAILQ_HEAD(, hogan_res) res_list;
+
+	/* See struct hogan_reg. Never held while calling into RocksDB. */
+	struct hogan_reg reg[HOGAN_REG_BUCKETS];
+
+	/* Serialise reloads of one object, its eviction (trylocked) and the
+	 * OEV_EXPIRE mark. Held across a RocksDB
+	 * read and hogan_alloc_ram(). An attribute reload takes it under
+	 * oh->mtx, so whoever holds it must never wait for an oh->mtx. */
+	pthread_mutex_t	     stripes[HOGAN_STRIPES];
+	struct hogan_mstripe meta_stripes[HOGAN_STRIPES];
+
+	uint64_t next_id;
+	/* Writer thread only: the mark as queued in a batch, and as last
+	 * written. A failed batch puts the first back to the second. */
+	uint64_t id_mark;
+	uint64_t id_mark_written;
+	/* The next ban+ key's sequence number. Taken in hogan_baninfo(),
+	 * which Vinyl calls under ban_mtx, so the order of the keys is the
+	 * order of the bans in Vinyl's list. */
+	uint64_t ban_seq;
+	/* The newest HOGAN_BAN_RING bans reported with BI_NEW, oldest
+	 * overwritten first; ring_n counts every one ever added, and
+	 * ring_gone_t is the latest time of any overwritten. Under ring_mtx,
+	 * a leaf taken under ban_mtx by hogan_baninfo(). */
+	pthread_mutex_t	    ring_mtx;
+	struct hogan_bannew ring[HOGAN_BAN_RING];
+	uint64_t	    ring_n;
+	vtim_real	    ring_gone_t;
+	int		    closing;
+
+	rocksdb_t			    *db;
+	rocksdb_options_t		    *dbopt;
+	rocksdb_options_t		    *defaultopt;
+	rocksdb_options_t		    *metaopt;
+	rocksdb_options_t		    *fixedopt;
+	rocksdb_options_t		    *fixedcfopt;
+	rocksdb_options_t		    *bodyopt;
+	rocksdb_cache_t			    *cache;
+	rocksdb_block_based_table_options_t *bbto;
+	rocksdb_column_family_handle_t	    *cf_default;
+	rocksdb_column_family_handle_t	    *cf_meta;
+	rocksdb_column_family_handle_t	    *cf_fixed;
+	rocksdb_column_family_handle_t	    *cf_body;
+	rocksdb_column_family_handle_t	    *cf_tag_gen;
+	/* Immutable entries live until the store has stopped every object and
+	 * worker. A full table falls back to the object's inline representation. */
+	struct hogan_vary *vary;
+	/* Every column family keyed by object id. Deletes and clears go
+	 * through this list, never through the handles one by one. */
+	rocksdb_column_family_handle_t *obj_cfs[HOGAN_OBJ_CFS];
+	rocksdb_writeoptions_t	       *wopt;
+	/* For writes made after the writer has gone; see hogan_unclean(). */
+	rocksdb_writeoptions_t *wopt_sync;
+	rocksdb_readoptions_t  *ropt;
+
+	struct {
+		char	 *path;
+		VCL_BYTES mem_max;
+		size_t	  memtable;
+		size_t	  blockcache;
+		uint64_t  min_blob;
+		int	  direct_reads;
+		int	  direct_writes;
+		int	  blob_gc;
+		double	  gc_cutoff;
+		int	  max_open_files;
+		/* The caps; 0 when off. */
+		uint64_t cap_objects;
+		uint64_t cap_disk;
+		uint64_t live_target; /* cap_disk x HOGAN_FILL */
+		uint64_t too_big;
+		uint64_t unsaved_keep;
+		uint64_t unsaved_max;
+		unsigned sst_index;
+		/* RocksDB tuning (hogan_tuning_arg()); hogan_init() sets the
+		 * defaults. */
+		/* Bloom filter bits per key for table files above the last level;
+		 * 0 for no filters. */
+		unsigned read_filter;
+		/* L0 index and filter blocks stay pinned in their table readers. */
+		unsigned read_pin_l0;
+		/* Flush threads; compactions keep the three that four jobs give. */
+		unsigned flush_threads;
+		/* What memtable= is divided by for the buffers of meta, fixed and
+		 * tag_gen. */
+		unsigned small_memtable_div;
+		/* Full body memtables waiting for a flush before writes stop. */
+		unsigned body_memtables;
+		unsigned linger; /* µs */
+		size_t	 q_cap;
+		unsigned compact_idle; /* s */
+		/* tags= enables exact response-header tags for this store. Pending sets
+		 * remain visible until their atomic save batch commits. */
+		char	*tags_header;
+		unsigned tag_max_count;
+		size_t	 tag_max_bytes;
+		uint64_t tag_pending_limit;
+		uint64_t tag_history_cap;
+		/* The history table's smallest size in slots; 0 for hg_map_new()'s. */
+		size_t	 tag_history_min;
+		unsigned tag_fetch_limit;
+		int	 tag_readiness_required;
+		/* walk=: the background pass over the saved tag records. */
+		unsigned walk;
+		int	 walk_set;
+		/* Seconds; see hogan_walk_next(). */
+		double walk_base;
+	} cfg;
+
+	/* Write-behind queue. A leaf lock: nothing else is taken while it is
+	 * held. */
+	struct {
+		pthread_mutex_t mtx;
+		pthread_cond_t	work; /* writer waits for records */
+		pthread_cond_t	done; /* copies done, room freed */
+		VTAILQ_HEAD(, hogan_rec) list;
+		unsigned	len; /* records in queue */
+		struct timespec first_t; /* CLOCK_MONOTONIC, when len
+						 * last left 0 */
+		/* Producers signal work only when the writer can be waiting for
+		 * them: idle on an empty queue, or lingering and the batch is full
+		 * or someone waits for room. Every wait clears its flag after. */
+		int w_idle;
+		int w_linger;
+		/* Pausing before it writes a failed batch again. */
+		int w_backoff;
+		/* The writer's last batch write failed and it is trying again. */
+		int	 failing;
+		unsigned waiters; /* producers waiting for room */
+		/* An attribute reload went over mem_max: the writer drops the
+		 * overshoot before it waits again. */
+		int	  reclaim;
+		size_t	  bytes; /* record bytes of saves queued,
+						 * not copied */
+		unsigned  items; /* queued or not yet written */
+		int	  stop;
+		int	  running;
+		pthread_t writer;
+		uint64_t  batch_seq; /* writer thread only */
+		/* Set by the writer once a batch has been given up while stopping;
+		 * others read it under q.mtx after q.running has gone to 0. */
+		int lost;
+		/* The number of the newest walker fence written, by a batch that
+		 * came after no batch given up. Under q.mtx. */
+		uint64_t walk_fenced;
+		/* The ban list export still in the queue, not yet taken by the
+		 * writer; there is at most one. Under q.mtx. */
+		struct hogan_rec *bans;
+		/* The highest bound of a ban list export put in a batch, 0 for none.
+		 * Writer only until q.running is 0, then under q.mtx. */
+		uint64_t bans_bound;
+		/* Once q.running is 0, held from taking an export to writing it, so
+		 * that two are written in the order they were taken. Taken before
+		 * q.mtx. */
+		pthread_mutex_t bans_mtx;
+		/* One past the highest ban key that failed to write and that no
+		 * written export holds yet, 0 for none. Under q.mtx. */
+		uint64_t ban_unsaved;
+		/* Every batch up to this one is written to the memtables, which reads
+		 * see as well. Atomic. */
+		uint64_t written_seq;
+		/* Objects not saved: a finished one is kept while u_bytes stays
+		 * within unsaved_keep, and a new one created during a stop is
+		 * admitted, and its body grows, while u_bytes + u_fetch stays within
+		 * unsaved_max. Both sums are under q.mtx. */
+		uint64_t u_bytes;
+		uint64_t u_fetch;
+	} q;
+
+	struct {
+		/* Atomic. The objects with records on disk and the sum of their
+		 * hogan_fixed_charge(): what the loader restored, plus each save and
+		 * less each delete once the writer has written it. A clean stop
+		 * writes them to HOGAN_CLOSED, for the next start to skip the
+		 * capacity scan when they fit. */
+		uint64_t rec_objects;
+		uint64_t rec_bytes;
+		/* Atomic. The blocks of the database directory at the last scan,
+		 * the batch bytes written since that scan started, and the reserve.
+		 * The gauges thread sets the first and the last, and takes what it
+		 * saw of the second off again once the scan is published. */
+		uint64_t scanned;
+		uint64_t written;
+		/* Atomic: the filesystem has less free space than one body
+		 * compaction needs, so saves stop whatever disk= says. */
+		int fs_short;
+		/* Atomic: an object was refused for disk= since the gauges thread
+		 * last looked. The refusals count the object's own size and the
+		 * scan does not, so without this every new object could be refused
+		 * while the scan said saves go on, and no forced compaction or last
+		 * resort would follow. */
+		int refused;
+		/* The gauges thread's own: when a shortage was last logged, and
+		 * whether its end is still to be logged. */
+		vtim_mono fs_logged;
+		int	  fs_said;
+		uint64_t  reserve;
+		/* Running average of the record bytes of recent saves: the expected
+		 * size of a new object without a Content-Length. Atomic; a lost
+		 * update between two fetches does not matter. */
+		uint64_t avg_bytes;
+		/* The RocksDB gauges get a thread of their own: the writer blocks
+		 * inside rocksdb_write() during a write stall, which is when they
+		 * matter most. */
+		pthread_t	gauges;
+		pthread_mutex_t g_mtx;
+		pthread_cond_t	g_cond;
+		int		g_stop;
+		/* disk=: flushes and compactions asked for so that deletes free
+		 * space, on a thread of their own because both calls block. Under
+		 * g_mtx. */
+		pthread_t      compactor;
+		pthread_cond_t c_cond;
+		int	       c_want;
+		int	       c_busy;
+		vtim_mono      c_done;
+		uint64_t       c_del_seen; /* del_seq at the last request */
+		/* Seconds from one request to the next, and for a forced request
+		 * still to be judged, the scanned bytes when it was made. */
+		double	 c_gap;
+		uint64_t c_forced_from;
+		int	 c_forced_judge;
+		/* stuck_bytes when the last request was made. */
+		uint64_t c_stuck_seen;
+		/* Atomic: saves are stopped and compaction is not freeing anything
+		 * (hogan_compact_maybe()), and the bytes allocobj has nuked for it. */
+		int	 stuck;
+		uint64_t stuck_bytes;
+		/* Atomic, set by the writer: when it last saved an object, in ms of
+		 * VTIM_mono(), and how many deletes it has written. */
+		uint64_t last_save_ms;
+		uint64_t del_seq;
+		/* The gauges thread's own: the last scan could not read the
+		 * directory, and when the last scan began. */
+		int	  scan_failed;
+		vtim_mono scan_t;
+	} disk;
+
+	struct {
+		/* What hogan_store_open() and hogan_db_open() made of HOGAN_CLOSED:
+		 * one of these, and the figures when it is usable. */
+		unsigned closed_state;
+		uint64_t closed_seq;
+		uint64_t closed_objects;
+		uint64_t closed_bytes;
+		/* next_id when the database was opened, above every record then on
+		 * disk. Nothing this run creates is saved before the loader ends. */
+		uint64_t  load_hi;
+		int	  tag_load_failed;
+		pthread_t loader;
+		/* Read by hogan_open() before BAN_Compile(): the newest ban, its
+		 * time, and the time of the newest ban that still has tests (0 for
+		 * none). load_ban is used by the loader only, which runs inside
+		 * hogan_open(), under the hold on the ban list that Vinyl keeps until
+		 * BAN_Compile(). */
+		struct ban *load_ban;
+		vtim_real   load_ban_t;
+		vtim_real   load_pending_t;
+		/* The marker; see hogan_store_open(). dir_fd is the database
+		 * directory, held open and flock()ed for the life of the child. */
+		int dir_fd;
+		/* A leaf. unclean: something this run wrote may not be on disk, so
+		 * the marker stays. marker_gone: a clean stop has removed it. */
+		pthread_mutex_t marker_mtx;
+		int		unclean;
+		int		marker_gone;
+		/* Every id issued is below this, as the marker says. Under
+		 * tags.order_mtx once fetches can start. */
+		uint64_t id_promised;
+		/* This start emptied the store, and the old marker's promise, where
+		 * its ids start. */
+		int	 wiped;
+		uint64_t wipe_next_id;
+		/* Files moved aside by a wipe and not yet deleted; only the
+		 * wiper changes it once it runs. */
+		uint64_t  wipe_files;
+		int	  wiper_started;
+		int	  wiper_stop; /* atomic */
+		pthread_t wiper;
+	} load;
+
+	struct {
+		uint64_t pending_bytes;
+		unsigned fetch_count;
+		/* The lock order is tags.change_mtx, tags.order_mtx, tags.view_mtx.
+		 *
+		 * Whoever changes the purge history in RAM holds tags.change_mtx
+		 * throughout: the purge writer for the whole of a purge, and the
+		 * walker for each hold in which it may retire entries or shrink the
+		 * table, never across a pause between holds. Every change is also
+		 * made under tags.order_mtx and tags.view_mtx, so readers under either
+		 * see none half made. tags.change_mtx lets the purge writer read the
+		 * history with tags.order_mtx free, to choose a trim's entries while
+		 * fetches go on. Start-up loads the history before any of these threads runs.
+		 *
+		 * Order serializes reservations and RAM publication. Change keeps the
+		 * published invalidation stable until its durable write finishes; view
+		 * protects readers without holding them behind that write. */
+		pthread_mutex_t change_mtx;
+		pthread_mutex_t order_mtx;
+		/* Threads waiting in hogan_order_lock() or hogan_change_lock(). */
+		unsigned	order_waiting;
+		pthread_mutex_t view_mtx;
+		uint64_t	epoch;
+		uint64_t	gen_high;
+		uint64_t	purge_counter;
+		/* Raised before an ambiguous history write is reported. This is a
+		 * process-local fence; a new child still needs external replay before
+		 * deployment can put its restored store back into cache service. */
+		int	       uncertain;
+		int	       startup_unready;
+		char	       incarnation[33];
+		struct hg_map *gen;
+		VTAILQ_HEAD(, hogan_fetch_state) fetches;
+		struct hogan_tag_pending **pending;
+		pthread_mutex_t		   purge_mtx;
+		pthread_cond_t		   purge_cond;
+		VTAILQ_HEAD(, hogan_purge_job) purges;
+		unsigned  purge_count;
+		int	  purge_stop;
+		int	  purge_started;
+		pthread_t purger;
+		int	  walker_started;
+		int	  walker_joined;
+		pthread_t walker;
+		/* The walker sleeps on walk_cond, which hogan_close() signals once
+		 * closing is set, so that no sleep holds up a stop. */
+		pthread_mutex_t walk_mtx;
+		pthread_cond_t	walk_cond;
+	} tags;
+
 #ifdef HOGAN_DEBUG
 	uint64_t test_read_fail;
 	uint64_t test_reads; /* atomic */
@@ -718,281 +1010,6 @@ struct hogan_sc {
 	size_t	 test_tag_trim;
 	char	*test_tag_trim_gate;
 #endif
-
-	const struct stevedore *stv;
-	struct VSC_hogan       *stats;
-	/* tags= enables exact response-header tags for this store. Pending sets
-	 * remain visible until their atomic save batch commits. */
-	char	*tags_header;
-	unsigned sst_index;
-	/* RocksDB tuning (hogan_tuning_arg()); hogan_init() sets the
-	 * defaults. */
-	/* Bloom filter bits per key for table files above the last level;
-	 * 0 for no filters. */
-	unsigned read_filter;
-	/* L0 index and filter blocks stay pinned in their table readers. */
-	unsigned read_pin_l0;
-	/* Flush threads; compactions keep the three that four jobs give. */
-	unsigned flush_threads;
-	/* What memtable= is divided by for the buffers of meta, fixed and
-	 * tag_gen. */
-	unsigned small_memtable_div;
-	/* Full body memtables waiting for a flush before writes stop. */
-	unsigned body_memtables;
-	unsigned tag_max_count;
-	size_t	 tag_max_bytes;
-	uint64_t tag_pending_bytes;
-	uint64_t tag_pending_limit;
-	uint64_t tag_history_cap;
-	/* The history table's smallest size in slots; 0 for hg_map_new()'s. */
-	size_t	 tag_history_min;
-	unsigned tag_fetch_count;
-	unsigned tag_fetch_limit;
-	/* The lock order is tag_change_mtx, tag_order_mtx, tag_view_mtx.
-	 *
-	 * Whoever changes the purge history in RAM holds tag_change_mtx
-	 * throughout: the purge writer for the whole of a purge, and the
-	 * walker for each hold in which it may retire entries or shrink the
-	 * table, never across a pause between holds. Every change is also
-	 * made under tag_order_mtx and tag_view_mtx, so readers under either
-	 * see none half made. tag_change_mtx lets the purge writer read the history
-	 * with tag_order_mtx free, to choose a trim's entries while fetches
-	 * go on. Start-up loads the history before any of these threads runs.
-	 *
-	 * Order serializes reservations and RAM publication. Change keeps the
-	 * published invalidation stable until its durable write finishes; view
-	 * protects readers without holding them behind that write. */
-	pthread_mutex_t tag_change_mtx;
-	pthread_mutex_t tag_order_mtx;
-	/* Threads waiting in hogan_order_lock() or hogan_change_lock(). */
-	unsigned	order_waiting;
-	pthread_mutex_t tag_view_mtx;
-	uint64_t	tag_epoch;
-	uint64_t	tag_gen_high;
-	uint64_t	tag_purge_counter;
-	/* Raised before an ambiguous history write is reported. This is a
-	 * process-local fence; a new child still needs external replay before
-	 * deployment can put its restored store back into cache service. */
-	int	       tag_uncertain;
-	int	       tag_readiness_required;
-	int	       tag_startup_unready;
-	char	       tag_incarnation[33];
-	struct hg_map *tag_gen;
-	VTAILQ_HEAD(, hogan_fetch_state) tag_fetches;
-	struct hogan_tag_pending **tag_pending;
-	pthread_mutex_t		   tag_purge_mtx;
-	pthread_cond_t		   tag_purge_cond;
-	VTAILQ_HEAD(, hogan_purge_job) tag_purges;
-	unsigned  tag_purge_count;
-	int	  tag_purge_stop;
-	int	  tag_purge_started;
-	pthread_t tag_purger;
-	/* walk=: the background pass over the saved tag records. */
-	unsigned walk;
-#define HOGAN_WALK_OFF	 0
-#define HOGAN_WALK_COUNT 1
-#define HOGAN_WALK_KILL	 2
-#define HOGAN_WALK_ON	 3
-	int walk_set;
-	/* Seconds; see hogan_walk_next(). */
-	double	  walk_base;
-	int	  walker_started;
-	int	  walker_joined;
-	pthread_t walker;
-	/* The walker sleeps on walk_cond, which hogan_close() signals once
-	 * closing is set, so that no sleep holds up a stop. */
-	pthread_mutex_t walk_mtx;
-	pthread_cond_t	walk_cond;
-
-	struct lock mtx;
-	VCL_BYTES   mem_alloc;
-
-	pthread_mutex_t res_mtx;
-	VTAILQ_HEAD(, hogan_res) res_list;
-
-	/* See struct hogan_reg. Never held while calling into RocksDB. */
-	struct hogan_reg reg[HOGAN_REG_BUCKETS];
-
-	/* Serialise reloads of one object, its eviction (trylocked) and the
-	 * OEV_EXPIRE mark. Held across a RocksDB
-	 * read and hogan_alloc_ram(). An attribute reload takes it under
-	 * oh->mtx, so whoever holds it must never wait for an oh->mtx. */
-	pthread_mutex_t	     stripes[HOGAN_STRIPES];
-	struct hogan_mstripe meta_stripes[HOGAN_STRIPES];
-
-	uint64_t next_id;
-	/* Writer thread only: the mark as queued in a batch, and as last
-	 * written. A failed batch puts the first back to the second. */
-	uint64_t id_mark;
-	uint64_t id_mark_written;
-	/* next_id when the database was opened, above every record then on
-	 * disk. Nothing this run creates is saved before the loader ends. */
-	uint64_t load_hi;
-	int	 tag_load_failed;
-	/* The next ban+ key's sequence number. Taken in hogan_baninfo(),
-	 * which Vinyl calls under ban_mtx, so the order of the keys is the
-	 * order of the bans in Vinyl's list. */
-	uint64_t ban_seq;
-	/* The newest HOGAN_BAN_RING bans reported with BI_NEW, oldest
-	 * overwritten first; ring_n counts every one ever added, and
-	 * ring_gone_t is the latest time of any overwritten. Under ring_mtx,
-	 * a leaf taken under ban_mtx by hogan_baninfo(). */
-	pthread_mutex_t	    ring_mtx;
-	struct hogan_bannew ring[HOGAN_BAN_RING];
-	uint64_t	    ring_n;
-	vtim_real	    ring_gone_t;
-	int		    closing;
-	pthread_t	    loader;
-	/* Read by hogan_open() before BAN_Compile(): the newest ban, its
-	 * time, and the time of the newest ban that still has tests (0 for
-	 * none). load_ban is used by the loader only, which runs inside
-	 * hogan_open(), under the hold on the ban list that Vinyl keeps until
-	 * BAN_Compile(). */
-	struct ban *load_ban;
-	vtim_real   load_ban_t;
-	vtim_real   load_pending_t;
-
-	/* Write-behind queue. A leaf lock: nothing else is taken while it is
-	 * held. */
-	pthread_mutex_t q_mtx;
-	pthread_cond_t	q_work; /* writer waits for records */
-	pthread_cond_t	q_done; /* copies done, room freed */
-	VTAILQ_HEAD(, hogan_rec) queue;
-	unsigned	q_len; /* records in queue */
-	struct timespec q_first_t; /* CLOCK_MONOTONIC, when q_len
-						 * last left 0 */
-	unsigned	linger; /* µs */
-	/* Producers signal q_work only when the writer can be waiting for
-	 * them: idle on an empty queue, or lingering and the batch is full
-	 * or someone waits for room. Every wait clears its flag after. */
-	int w_idle;
-	int w_linger;
-	/* Pausing before it writes a failed batch again. */
-	int w_backoff;
-	/* The writer's last batch write failed and it is trying again. */
-	int	 q_failing;
-	unsigned q_waiters; /* producers waiting for room */
-	/* An attribute reload went over mem_max: the writer drops the
-	 * overshoot before it waits again. */
-	int	  q_reclaim;
-	size_t	  q_cap;
-	size_t	  q_bytes; /* record bytes of saves queued,
-						 * not copied */
-	unsigned  q_items; /* queued or not yet written */
-	int	  q_stop;
-	int	  q_running;
-	pthread_t writer;
-	uint64_t  batch_seq; /* writer thread only */
-	/* Set by the writer once a batch has been given up while stopping;
-	 * others read it under q_mtx after q_running has gone to 0. */
-	int q_lost;
-	/* The number of the newest walker fence written, by a batch that
-	 * came after no batch given up. Under q_mtx. */
-	uint64_t walk_fenced;
-	/* The ban list export still in the queue, not yet taken by the
-	 * writer; there is at most one. Under q_mtx. */
-	struct hogan_rec *q_bans;
-	/* The highest bound of a ban list export put in a batch, 0 for none.
-	 * Writer only until q_running is 0, then under q_mtx. */
-	uint64_t bans_bound;
-	/* Once q_running is 0, held from taking an export to writing it, so
-	 * that two are written in the order they were taken. Taken before
-	 * q_mtx. */
-	pthread_mutex_t bans_mtx;
-
-	/* The RocksDB gauges get a thread of their own: the writer blocks
-	 * inside rocksdb_write() during a write stall, which is when they
-	 * matter most. */
-	pthread_t	gauges;
-	pthread_mutex_t g_mtx;
-	pthread_cond_t	g_cond;
-	int		g_stop;
-	/* disk=: flushes and compactions asked for so that deletes free
-	 * space, on a thread of their own because both calls block. Under
-	 * g_mtx. */
-	pthread_t      compactor;
-	pthread_cond_t c_cond;
-	int	       c_want;
-#define HC_IDLE	 1 /* deletes in a quiet cache */
-#define HC_FORCE 2 /* saves stopped */
-#define HC_FLUSH 3 /* saves stopped, filesystem short */
-	int	  c_busy;
-	vtim_mono c_done;
-	uint64_t  c_del_seen; /* del_seq at the last request */
-	/* Seconds from one request to the next, and for a forced request
-	 * still to be judged, the scanned bytes when it was made. */
-	double	 c_gap;
-	uint64_t c_forced_from;
-	int	 c_forced_judge;
-	/* stuck_bytes when the last request was made. */
-	uint64_t c_stuck_seen;
-	/* Atomic: saves are stopped and compaction is not freeing anything
-	 * (hogan_compact_maybe()), and the bytes allocobj has nuked for it. */
-	int	 stuck;
-	uint64_t stuck_bytes;
-	unsigned compact_idle; /* s */
-	/* Atomic, set by the writer: when it last saved an object, in ms of
-	 * VTIM_mono(), and how many deletes it has written. */
-	uint64_t last_save_ms;
-	uint64_t del_seq;
-	/* The gauges thread's own: the last scan could not read the
-	 * directory, and when the last scan began. */
-	int	  scan_failed;
-	vtim_mono scan_t;
-	/* Every batch up to this one is written to the memtables, which reads
-	 * see as well. Atomic. */
-	uint64_t written_seq;
-
-	rocksdb_t			    *db;
-	rocksdb_options_t		    *dbopt;
-	rocksdb_options_t		    *defaultopt;
-	rocksdb_options_t		    *metaopt;
-	rocksdb_options_t		    *fixedopt;
-	rocksdb_options_t		    *fixedcfopt;
-	rocksdb_options_t		    *bodyopt;
-	rocksdb_cache_t			    *cache;
-	rocksdb_block_based_table_options_t *bbto;
-	rocksdb_column_family_handle_t	    *cf_default;
-	rocksdb_column_family_handle_t	    *cf_meta;
-	rocksdb_column_family_handle_t	    *cf_fixed;
-	rocksdb_column_family_handle_t	    *cf_body;
-	rocksdb_column_family_handle_t	    *cf_tag_gen;
-	/* Immutable entries live until the store has stopped every object and
-	 * worker. A full table falls back to the object's inline representation. */
-	struct hogan_vary *vary;
-	/* Every column family keyed by object id. Deletes and clears go
-	 * through this list, never through the handles one by one. */
-#define HOGAN_OBJ_CFS 3
-	rocksdb_column_family_handle_t *obj_cfs[HOGAN_OBJ_CFS];
-	rocksdb_writeoptions_t	       *wopt;
-	/* For writes made after the writer has gone; see hogan_unclean(). */
-	rocksdb_writeoptions_t *wopt_sync;
-	rocksdb_readoptions_t  *ropt;
-
-	/* The marker; see hogan_store_open(). dir_fd is the database
-	 * directory, held open and flock()ed for the life of the child. */
-	int dir_fd;
-	/* A leaf. unclean: something this run wrote may not be on disk, so
-	 * the marker stays. marker_gone: a clean stop has removed it. */
-	pthread_mutex_t marker_mtx;
-	int		unclean;
-	int		marker_gone;
-	/* Every id issued is below this, as the marker says. Under
-	 * tag_order_mtx once fetches can start. */
-	uint64_t id_promised;
-	/* This start emptied the store, and the old marker's promise, where
-	 * its ids start. */
-	int	 wiped;
-	uint64_t wipe_next_id;
-	/* Files moved aside by a wipe and not yet deleted; only the
-	 * wiper changes it once it runs. */
-	uint64_t  wipe_files;
-	int	  wiper_started;
-	int	  wiper_stop; /* atomic */
-	pthread_t wiper;
-	/* One past the highest ban key that failed to write and that no
-	 * written export holds yet, 0 for none. Under q_mtx. */
-	uint64_t ban_unsaved;
 };
 
 struct hogan_st {
@@ -1028,16 +1045,16 @@ static void hogan_order_lock(struct hogan_sc *sc)
 #endif
 	int r;
 
-	r = pthread_mutex_trylock(&sc->tag_order_mtx);
+	r = pthread_mutex_trylock(&sc->tags.order_mtx);
 	if (r == 0)
 		return;
 	assert(r == EBUSY);
 #ifdef HOGAN_DEBUG
 	t0 = VTIM_mono();
 #endif
-	(void)__atomic_add_fetch(&sc->order_waiting, 1, __ATOMIC_RELAXED);
-	PTOK(pthread_mutex_lock(&sc->tag_order_mtx));
-	(void)__atomic_sub_fetch(&sc->order_waiting, 1, __ATOMIC_RELAXED);
+	(void)__atomic_add_fetch(&sc->tags.order_waiting, 1, __ATOMIC_RELAXED);
+	PTOK(pthread_mutex_lock(&sc->tags.order_mtx));
+	(void)__atomic_sub_fetch(&sc->tags.order_waiting, 1, __ATOMIC_RELAXED);
 #ifdef HOGAN_DEBUG
 	us = (uint64_t)((VTIM_mono() - t0) * 1e6);
 	if (us > sc->stats->g_test_order_wait_max_us)
@@ -1064,15 +1081,15 @@ static void hogan_change_lock(struct hogan_sc *sc)
 {
 	int r;
 
-	r = pthread_mutex_trylock(&sc->tag_change_mtx);
+	r = pthread_mutex_trylock(&sc->tags.change_mtx);
 	if (r != 0) {
 		assert(r == EBUSY);
 #ifdef HOGAN_DEBUG
 		(void)__atomic_add_fetch(&sc->stats->c_test_change_wait, 1, __ATOMIC_RELAXED);
 #endif
-		(void)__atomic_add_fetch(&sc->order_waiting, 1, __ATOMIC_RELAXED);
-		PTOK(pthread_mutex_lock(&sc->tag_change_mtx));
-		(void)__atomic_sub_fetch(&sc->order_waiting, 1, __ATOMIC_RELAXED);
+		(void)__atomic_add_fetch(&sc->tags.order_waiting, 1, __ATOMIC_RELAXED);
+		PTOK(pthread_mutex_lock(&sc->tags.change_mtx));
+		(void)__atomic_sub_fetch(&sc->tags.order_waiting, 1, __ATOMIC_RELAXED);
 	}
 #ifdef HOGAN_DEBUG
 	hogan_change_holder = sc;
@@ -1085,7 +1102,7 @@ static void hogan_change_unlock(struct hogan_sc *sc)
 #ifdef HOGAN_DEBUG
 	hogan_change_holder = NULL;
 #endif
-	PTOK(pthread_mutex_unlock(&sc->tag_change_mtx));
+	PTOK(pthread_mutex_unlock(&sc->tags.change_mtx));
 }
 
 _Static_assert(sizeof(struct hogan_st) == 80, "hogan_st grew");
@@ -1165,14 +1182,7 @@ _Static_assert(sizeof(struct hogan_meta) == 40, "hogan_meta size");
 _Static_assert(sizeof(struct hogan_fixed) == 64, "hogan_fixed size");
 _Static_assert(sizeof(struct hogan_attr) == 56, "hogan_attr size");
 
-/* The key and value bytes of one object's three records: what it counts in
- * g_live_bytes once its save is queued. */
-static inline uint64_t hogan_rec_bytes(uint64_t body_len, unsigned vary_len, uint64_t attr_len)
-{
-
-	return 3 * 8 + sizeof(struct hogan_meta) + sizeof(struct hogan_fixed) + vary_len + 4 +
-	    sizeof(struct hogan_attr) + attr_len + body_len;
-}
+#include "hogan_codec.inc"
 
 static inline uint64_t	  hogan_mix(uint64_t);
 static struct obj_methods hogan_methods;
@@ -1184,8 +1194,6 @@ static int hogan_tag_set_stale_locked(
     const struct hogan_sc *, uint64_t, const struct hogan_tagset *);
 static int hogan_tag_digests_stale_locked(
     const struct hogan_sc *, uint64_t, const struct hg_digest *, unsigned);
-static int hogan_fixed_tags(
-    const char *, size_t, struct hogan_fixed *, const struct hg_digest **, unsigned *);
 static int hogan_tag_304_source_stale_locked(struct hogan_sc *, struct objcore *);
 
 /* VMOD entry points live in the extension so every VMOD instance observes
@@ -1208,11 +1216,11 @@ int hogan_tag_ready(const char *store)
 	int		 ready;
 
 	sc = hogan_tag_store(store);
-	if (sc == NULL || sc->tags_header == NULL || !sc->tag_purge_started)
+	if (sc == NULL || sc->cfg.tags_header == NULL || !sc->tags.purge_started)
 		return 0;
-	PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
-	ready = !sc->tag_uncertain && !sc->tag_startup_unready;
-	PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
+	PTOK(pthread_mutex_lock(&sc->tags.view_mtx));
+	ready = !sc->tags.uncertain && !sc->tags.startup_unready;
+	PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));
 	return ready;
 }
 
@@ -1221,9 +1229,9 @@ const char *hogan_tag_incarnation(const char *store)
 	struct hogan_sc *sc;
 
 	sc = hogan_tag_store(store);
-	if (sc == NULL || !sc->tag_readiness_required)
+	if (sc == NULL || !sc->cfg.tag_readiness_required)
 		return NULL;
-	return sc->tag_incarnation;
+	return sc->tags.incarnation;
 }
 
 int hogan_tag_reconcile(const char *store, const char *incarnation)
@@ -1232,22 +1240,22 @@ int hogan_tag_reconcile(const char *store, const char *incarnation)
 	int		 result = -1;
 
 	sc = hogan_tag_store(store);
-	if (sc == NULL || incarnation == NULL || !sc->tag_readiness_required)
+	if (sc == NULL || incarnation == NULL || !sc->cfg.tag_readiness_required)
 		return -1;
 	/* Publication and admission hold tag_order_mtx before tag_view_mtx. The
 	 * reconciliation transition uses the same order so a fetch cannot slip
 	 * between the external assertion and the new readiness epoch. */
 	hogan_order_lock(sc);
-	PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
-	if (!sc->tag_uncertain && sc->tag_startup_unready && sc->tag_epoch != UINT64_MAX &&
-	    !strcmp(sc->tag_incarnation, incarnation)) {
-		sc->tag_startup_unready = 0;
+	PTOK(pthread_mutex_lock(&sc->tags.view_mtx));
+	if (!sc->tags.uncertain && sc->tags.startup_unready && sc->tags.epoch != UINT64_MAX &&
+	    !strcmp(sc->tags.incarnation, incarnation)) {
+		sc->tags.startup_unready = 0;
 		sc->stats->g_tag_startup_unready = 0;
-		sc->tag_epoch++;
+		sc->tags.epoch++;
 		result = 0;
 	}
-	PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
-	PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
+	PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));
+	PTOK(pthread_mutex_unlock(&sc->tags.order_mtx));
 	return result;
 }
 
@@ -1279,27 +1287,6 @@ const char *hogan_tag_object_id(const struct vrt_ctx *ctx)
 	    oc->stobj->stevedore->methods != &hogan_methods)
 		return NULL;
 	return WS_Printf(ctx->ws, "%ju", (uintmax_t)hogan_ho(oc)->id);
-}
-
-static inline void hogan_key(uint64_t id, char key[8])
-{
-	int i;
-
-	/* Big-endian, so RocksDB order matches allocation order. */
-	for (i = 7; i >= 0; i--) {
-		key[i] = (char)(id & 0xff);
-		id >>= 8;
-	}
-}
-
-static inline uint64_t hogan_key_id(const char *key)
-{
-	uint64_t id = 0;
-	int	 i;
-
-	for (i = 0; i < 8; i++)
-		id = (id << 8) | (uint8_t)key[i];
-	return id;
 }
 
 static inline unsigned hogan_flags(const struct hogan_obj *ho)
@@ -1587,10 +1574,10 @@ static void v_matchproto_(vmod_priv_fini_f) hogan_tag_fetch_fini(VRT_CTX, void *
 	hogan_test_gate(fs->sc->test_fetch_end_gate);
 #endif
 	hogan_order_lock(fs->sc);
-	VTAILQ_REMOVE(&fs->sc->tag_fetches, fs, list);
-	AN(fs->sc->tag_fetch_count);
-	fs->sc->tag_fetch_count--;
-	PTOK(pthread_mutex_unlock(&fs->sc->tag_order_mtx));
+	VTAILQ_REMOVE(&fs->sc->tags.fetches, fs, list);
+	AN(fs->sc->tags.fetch_count);
+	fs->sc->tags.fetch_count--;
+	PTOK(pthread_mutex_unlock(&fs->sc->tags.order_mtx));
 	free(fs);
 }
 
@@ -1609,7 +1596,7 @@ static int hogan_tag_begin_fetch_inner(const struct vrt_ctx *ctx, const char *st
 	if (ctx == NULL || ctx->bo == NULL)
 		return 1;
 	sc = hogan_tag_store(store);
-	if (sc == NULL || sc->tags_header == NULL)
+	if (sc == NULL || sc->cfg.tags_header == NULL)
 		return 1;
 	vp = VRT_priv_task(ctx, &hogan_tag_priv_key);
 	if (vp == NULL)
@@ -1624,22 +1611,22 @@ static int hogan_tag_begin_fetch_inner(const struct vrt_ctx *ctx, const char *st
 	fs->sc = sc;
 	fs->bo = ctx->bo;
 	hogan_order_lock(sc);
-	if (sc->tag_uncertain || sc->tag_startup_unready ||
-	    sc->tag_fetch_count == sc->tag_fetch_limit) {
-		PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
+	if (sc->tags.uncertain || sc->tags.startup_unready ||
+	    sc->tags.fetch_count == sc->cfg.tag_fetch_limit) {
+		PTOK(pthread_mutex_unlock(&sc->tags.order_mtx));
 		free(fs);
 		return 1;
 	}
 	if (sc->next_id == UINT64_MAX) {
-		PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
+		PTOK(pthread_mutex_unlock(&sc->tags.order_mtx));
 		free(fs);
 		return 1;
 	}
 	hogan_id_promise_locked(sc, 1);
 	fs->reservation = sc->next_id++;
-	VTAILQ_INSERT_TAIL(&sc->tag_fetches, fs, list);
-	sc->tag_fetch_count++;
-	PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
+	VTAILQ_INSERT_TAIL(&sc->tags.fetches, fs, list);
+	sc->tags.fetch_count++;
+	PTOK(pthread_mutex_unlock(&sc->tags.order_mtx));
 	vp->priv = fs;
 	vp->methods = &hogan_tag_fetch_methods;
 	return 0;
@@ -1650,7 +1637,7 @@ static struct hogan_fetch_state *hogan_tag_fetch_locked(
 {
 	struct hogan_fetch_state *fs;
 
-	VTAILQ_FOREACH (fs, &sc->tag_fetches, list)
+	VTAILQ_FOREACH (fs, &sc->tags.fetches, list)
 		if (fs->bo == bo)
 			return fs;
 	return NULL;
@@ -1710,11 +1697,11 @@ static struct hogan_tag_pending **hogan_tag_pending_link_locked(
 
 	(void)drop;
 	/* Untagged saves still ask whether a pending tag set exists. */
-	if (sc->tag_pending == NULL) {
+	if (sc->tags.pending == NULL) {
 		HOGAN_PENDING_PROBE_DONE(sc, drop);
 		return NULL;
 	}
-	link = &sc->tag_pending[hogan_tag_pending_bucket(sc, id)];
+	link = &sc->tags.pending[hogan_tag_pending_bucket(sc, id)];
 	while (*link != NULL) {
 		HOGAN_PENDING_PROBE_STEP();
 		if ((*link)->id == id)
@@ -1760,23 +1747,23 @@ static int hogan_tag_pending_add(struct hogan_sc *sc, uint64_t id, uint64_t rese
 	p->bytes = bytes;
 	p->set = set;
 	hogan_order_lock(sc);
-	if (bytes > sc->tag_pending_limit || sc->tag_uncertain || sc->tag_startup_unready ||
-	    sc->tag_pending_bytes > sc->tag_pending_limit - bytes ||
+	if (bytes > sc->cfg.tag_pending_limit || sc->tags.uncertain || sc->tags.startup_unready ||
+	    sc->tags.pending_bytes > sc->cfg.tag_pending_limit - bytes ||
 	    hogan_tag_set_stale_locked(sc, reservation, set) ||
 	    (bo != NULL && bo->was_304 && hogan_tag_304_source_stale_locked(sc, bo->stale_oc))) {
-		PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
+		PTOK(pthread_mutex_unlock(&sc->tags.order_mtx));
 		free(p);
 		return 0;
 	}
-	PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
-	AN(sc->tag_pending);
+	PTOK(pthread_mutex_lock(&sc->tags.view_mtx));
+	AN(sc->tags.pending);
 	bucket = hogan_tag_pending_bucket(sc, id);
-	p->next = sc->tag_pending[bucket];
-	sc->tag_pending[bucket] = p;
-	sc->tag_pending_bytes += bytes;
-	sc->stats->g_tag_pending_bytes = sc->tag_pending_bytes;
-	PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
-	PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
+	p->next = sc->tags.pending[bucket];
+	sc->tags.pending[bucket] = p;
+	sc->tags.pending_bytes += bytes;
+	sc->stats->g_tag_pending_bytes = sc->tags.pending_bytes;
+	PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));
+	PTOK(pthread_mutex_unlock(&sc->tags.order_mtx));
 	return 1;
 }
 
@@ -1788,15 +1775,15 @@ static int hogan_tag_pending_drop(struct hogan_sc *sc, uint64_t id)
 	struct hogan_tag_pending *p = NULL, **link;
 
 	hogan_order_lock(sc);
-	PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
+	PTOK(pthread_mutex_lock(&sc->tags.view_mtx));
 	link = hogan_tag_pending_link_locked(sc, id, 1);
 	if (link != NULL && (p = *link) != NULL) {
 		*link = p->next;
-		sc->tag_pending_bytes -= p->bytes;
-		sc->stats->g_tag_pending_bytes = sc->tag_pending_bytes;
+		sc->tags.pending_bytes -= p->bytes;
+		sc->stats->g_tag_pending_bytes = sc->tags.pending_bytes;
 	}
-	PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
-	PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
+	PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));
+	PTOK(pthread_mutex_unlock(&sc->tags.order_mtx));
 	if (p == NULL)
 		return 0;
 	hogan_tagset_free(p->set);
@@ -1815,20 +1802,20 @@ static unsigned hogan_tag_pending_drop_batch(
 	unsigned		  dropped_n = 0, i;
 
 	hogan_order_lock(sc);
-	PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
+	PTOK(pthread_mutex_lock(&sc->tags.view_mtx));
 	for (i = 0; i < nids; i++) {
 		link = hogan_tag_pending_link_locked(sc, ids[i], 1);
 		if (link == NULL || (p = *link) == NULL)
 			continue;
 		*link = p->next;
-		sc->tag_pending_bytes -= p->bytes;
+		sc->tags.pending_bytes -= p->bytes;
 		p->next = dropped;
 		dropped = p;
 		dropped_n++;
 	}
-	sc->stats->g_tag_pending_bytes = sc->tag_pending_bytes;
-	PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
-	PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
+	sc->stats->g_tag_pending_bytes = sc->tags.pending_bytes;
+	PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));
+	PTOK(pthread_mutex_unlock(&sc->tags.order_mtx));
 	while ((p = dropped) != NULL) {
 		dropped = p->next;
 		hogan_tagset_free(p->set);
@@ -1846,13 +1833,13 @@ static int hogan_tag_set_stale_locked(
 	struct hg_digest digest;
 	uint64_t	 generation;
 
-	if (sc->tag_gen == NULL)
+	if (sc->tags.gen == NULL)
 		return 0;
-	if (id < hg_map_floor(sc->tag_gen))
+	if (id < hg_map_floor(sc->tags.gen))
 		return 1;
 	for (unsigned i = 0; i < set->n; i++) {
 		hg_digest_tag(set->tag[i].ptr, set->tag[i].len, &digest);
-		if (hg_map_get(sc->tag_gen, &digest, &generation) && id < generation)
+		if (hg_map_get(sc->tags.gen, &digest, &generation) && id < generation)
 			return 1;
 	}
 	return 0;
@@ -1863,12 +1850,12 @@ static int hogan_tag_digests_stale_locked(
 {
 	uint64_t generation;
 
-	if (sc->tag_gen == NULL)
+	if (sc->tags.gen == NULL)
 		return 0;
-	if (id < hg_map_floor(sc->tag_gen))
+	if (id < hg_map_floor(sc->tags.gen))
 		return 1;
 	for (unsigned i = 0; i < n; i++)
-		if (hg_map_get(sc->tag_gen, &digests[i], &generation) && id < generation)
+		if (hg_map_get(sc->tags.gen, &digests[i], &generation) && id < generation)
 			return 1;
 	return 0;
 }
@@ -1880,13 +1867,13 @@ static const char *hogan_tag_header(
 	size_t	    name_len;
 
 	*multiple = 0;
-	if (sc->tags_header == NULL)
+	if (sc->cfg.tags_header == NULL)
 		return NULL;
-	name_len = strlen(sc->tags_header);
+	name_len = strlen(sc->cfg.tags_header);
 	while (HTTP_IterHdrPack(wrk, oc, &h)) {
 		colon = strchr(h, ':');
 		if (colon == NULL || (size_t)(colon - h) != name_len ||
-		    strncasecmp(h, sc->tags_header, name_len))
+		    strncasecmp(h, sc->cfg.tags_header, name_len))
 			continue;
 		if (value != NULL) {
 			*multiple = 1;
@@ -1912,7 +1899,7 @@ static int hogan_tag_register(
 	uint64_t		  reservation;
 	int			  multiple;
 
-	if (sc->tags_header == NULL)
+	if (sc->cfg.tags_header == NULL)
 		return 1;
 	value = hogan_tag_header(wrk, oc, sc, &multiple);
 	if (multiple)
@@ -1923,10 +1910,11 @@ static int hogan_tag_register(
 		hogan_order_lock(sc);
 		stale = bo != NULL && bo->was_304 &&
 		    hogan_tag_304_source_stale_locked(sc, bo->stale_oc);
-		PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
+		PTOK(pthread_mutex_unlock(&sc->tags.order_mtx));
 		return !stale;
 	}
-	set = hogan_tags_parse(value, strlen(value), sc->tag_max_count, sc->tag_max_bytes, &err);
+	set = hogan_tags_parse(
+	    value, strlen(value), sc->cfg.tag_max_count, sc->cfg.tag_max_bytes, &err);
 	free(err);
 	if (set == NULL || set->n == 0) {
 		hogan_tagset_free(set);
@@ -1935,14 +1923,14 @@ static int hogan_tag_register(
 	bo = THR_GetBusyobj();
 	hogan_order_lock(sc);
 	fs = bo == NULL ? NULL : hogan_tag_fetch_locked(sc, bo);
-	if (sc->tag_uncertain || sc->tag_startup_unready || fs == NULL ||
+	if (sc->tags.uncertain || sc->tags.startup_unready || fs == NULL ||
 	    fs->bo->fetch_objcore != oc || fs->reservation == 0 || ho->id != fs->reservation ||
 	    (bo->was_304 && bo->stale_oc != NULL && (bo->stale_oc->flags & OC_F_DYING)) ||
 	    hogan_tag_set_stale_locked(sc, fs->reservation, set))
 		reservation = UINT64_MAX;
 	else
 		reservation = fs->reservation;
-	PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
+	PTOK(pthread_mutex_unlock(&sc->tags.order_mtx));
 	if (reservation == UINT64_MAX || !hogan_tag_pending_add(sc, ho->id, reservation, set, bo)) {
 		hogan_tagset_free(set);
 		return 0;
@@ -1973,12 +1961,12 @@ static void hogan_space_locked(struct hogan_sc *sc)
 {
 
 	sc->stats->g_bytes = (uint64_t)sc->mem_alloc;
-	if (sc->mem_alloc < sc->mem_max) {
-		sc->stats->g_space = (uint64_t)(sc->mem_max - sc->mem_alloc);
+	if (sc->mem_alloc < sc->cfg.mem_max) {
+		sc->stats->g_space = (uint64_t)(sc->cfg.mem_max - sc->mem_alloc);
 		sc->stats->g_overcommit_bytes = 0;
 	} else {
 		sc->stats->g_space = 0;
-		sc->stats->g_overcommit_bytes = (uint64_t)(sc->mem_alloc - sc->mem_max);
+		sc->stats->g_overcommit_bytes = (uint64_t)(sc->mem_alloc - sc->cfg.mem_max);
 	}
 }
 
@@ -2024,7 +2012,7 @@ static struct storage *hogan_alloc_ram(
 		Lck_Lock(&sc->mtx);
 		if (attempt == 0)
 			sc->stats->c_req++;
-		if (sc->mem_alloc + (VCL_BYTES)size <= sc->mem_max) {
+		if (sc->mem_alloc + (VCL_BYTES)size <= sc->cfg.mem_max) {
 			ok = 1;
 		} else if (mode == HA_NOEVICT || (last && mode == HA_FORCE)) {
 			ok = 1;
@@ -2044,11 +2032,11 @@ static struct storage *hogan_alloc_ram(
 		if (ok) {
 			sc->mem_alloc += size;
 			hogan_space_locked(sc);
-		} else if (sc->mem_alloc > sc->mem_max) {
+		} else if (sc->mem_alloc > sc->cfg.mem_max) {
 			/* Drop the overshoot too. Otherwise each allocation
 			 * only drops its own size, and the overshoot stays
 			 * until objects are freed. */
-			want += (size_t)(sc->mem_alloc - sc->mem_max);
+			want += (size_t)(sc->mem_alloc - sc->cfg.mem_max);
 		}
 		Lck_Unlock(&sc->mtx);
 		if (ok)
@@ -2179,7 +2167,7 @@ static void hogan_res_attach_digests(
 	 * free cannot uncharge before mem_alloc reflects these bytes. */
 	Lck_Lock(&sc->mtx);
 	sc->mem_alloc += (VCL_BYTES)sz;
-	over = (sc->mem_alloc > sc->mem_max);
+	over = (sc->mem_alloc > sc->cfg.mem_max);
 	hogan_space_locked(sc);
 	Lck_Unlock(&sc->mtx);
 
@@ -2213,7 +2201,7 @@ static VCL_BYTES hogan_free_space(const struct stevedore *stv)
 	CAST_OBJ_NOTNULL(sc, stv->priv, HOGAN_SC_MAGIC);
 	/* Read once, unlocked: a forced reload can put it past mem_max. */
 	used = __atomic_load_n(&sc->mem_alloc, __ATOMIC_RELAXED);
-	return used < sc->mem_max ? sc->mem_max - used : 0;
+	return used < sc->cfg.mem_max ? sc->cfg.mem_max - used : 0;
 }
 
 /*--------------------------------------------------------------------
@@ -2293,7 +2281,7 @@ static size_t hogan_evict(struct hogan_sc *sc, size_t want, int *more)
 	uint64_t	   written;
 	int		   body, seen = 0;
 
-	written = __atomic_load_n(&sc->written_seq, __ATOMIC_ACQUIRE);
+	written = __atomic_load_n(&sc->q.written_seq, __ATOMIC_ACQUIRE);
 
 	VTAILQ_INIT(&victims);
 	PTOK(pthread_mutex_lock(&sc->res_mtx));
@@ -2488,9 +2476,9 @@ static void hogan_test_step(struct hogan_sc *sc)
 	for (;;) {
 		if (unlink(path) == 0 || access(on, F_OK) != 0)
 			break;
-		PTOK(pthread_mutex_lock(&sc->q_mtx));
-		stop = sc->q_stop;
-		PTOK(pthread_mutex_unlock(&sc->q_mtx));
+		PTOK(pthread_mutex_lock(&sc->q.mtx));
+		stop = sc->q.stop;
+		PTOK(pthread_mutex_unlock(&sc->q.mtx));
 		if (stop)
 			break;
 		(void)usleep(10000);
@@ -2605,78 +2593,6 @@ static int hogan_saved_same(const struct hogan_obj *ho, const struct objcore *oc
 	    hogan_saved_hash(oc->t_origin, oc->ttl, oc->grace, oc->keep, ban_t);
 }
 
-static void hogan_meta_build(struct hogan_meta *m, const struct objcore *oc, vtim_real ban_t)
-{
-
-	CHECK_OBJ_NOTNULL(oc, OBJCORE_MAGIC);
-	memset(m, 0, sizeof *m);
-	m->magic = HOGAN_META_MAGIC;
-	m->version = HOGAN_FORMAT_VERSION;
-	EXP_COPY(m, oc);
-	m->ban_t = ban_t;
-}
-
-/* The loader's verdict on a CF meta value. */
-enum hogan_rec_check {
-	HRC_OK,
-	HRC_BAD, /* this record only: drop the object */
-	HRC_FORMAT, /* written in another format: clear the database */
-};
-
-static enum hogan_rec_check hogan_meta_check(const char *val, size_t len, struct hogan_meta *m)
-{
-
-	/* Format 1 kept magic and version at the same offsets. Only a
-	 * recognisable "HGMn" record clears the database: a damaged record
-	 * that merely fails the magic would otherwise take every later
-	 * object with it. */
-	if (len < 8)
-		return HRC_BAD;
-	memcpy(m, val, 8);
-	if (m->magic != HOGAN_META_MAGIC || m->version != HOGAN_FORMAT_VERSION)
-		return (m->magic & 0x00ffffff) == (HOGAN_META_MAGIC & 0x00ffffff) ? HRC_FORMAT
-										  : HRC_BAD;
-	if (len != sizeof *m)
-		return HRC_BAD;
-	memcpy(m, val, sizeof *m);
-	return HRC_OK;
-}
-
-/* Returns the Vary bytes inside val, or NULL if the record is unusable, and
- * the tag digests in *digests and *n. */
-static const uint8_t *hogan_fixed_parse(const char *val, size_t len, struct hogan_fixed *f,
-    const struct hg_digest **digests, unsigned *n)
-{
-
-	if (len < sizeof *f)
-		return NULL;
-	memcpy(f, val, sizeof *f);
-	if (f->magic != HOGAN_FIXED_MAGIC || f->version != HOGAN_FORMAT_VERSION ||
-	    len < sizeof *f + f->vary_len ||
-	    hg_packed_decode((const uint8_t *)val + sizeof *f + f->vary_len,
-		len - sizeof *f - f->vary_len, digests, n) != 0 ||
-	    (f->flags & ~1U) != 0 || ((f->flags & 1) != (*n != 0)))
-		return NULL;
-	return (const uint8_t *)val + sizeof *f;
-}
-
-static int hogan_fixed_tags(const char *val, size_t len, struct hogan_fixed *f,
-    const struct hg_digest **digests, unsigned *n)
-{
-
-	return hogan_fixed_parse(val, len, f, digests, n) == NULL ? -1 : 0;
-}
-
-/* What a saved object counts in g_live_bytes and against disk=, from its
- * fixed record of len bytes: the restore and the capacity scan must agree
- * on it. */
-static uint64_t hogan_fixed_charge(const struct hogan_fixed *f, size_t len)
-{
-
-	return hogan_rec_bytes(vbe64dec(f->fa_len), f->vary_len, f->attr_len) + len - sizeof *f -
-	    f->vary_len - 4;
-}
-
 /* What the 304 source check needs of the source object, copied while
  * something keeps the object alive, so that the check can run after that
  * guarantee is gone: an object's ID never changes. */
@@ -2716,9 +2632,9 @@ static int hogan_tag_304_src_stale_locked(struct hogan_sc *sc, const struct hoga
 	size_t			  len;
 	unsigned		  n;
 
-	if (sc->tag_uncertain || sc->tag_startup_unready)
+	if (sc->tags.uncertain || sc->tags.startup_unready)
 		return 1;
-	if (sc->tag_gen == NULL)
+	if (sc->tags.gen == NULL)
 		return 0;
 	if (!src->present)
 		return 0;
@@ -2726,12 +2642,12 @@ static int hogan_tag_304_src_stale_locked(struct hogan_sc *sc, const struct hoga
 		return 1;
 	if (src->stv != sc->stv || src->id == 0)
 		return 0;
-	if (src->id < hg_map_floor(sc->tag_gen))
+	if (src->id < hg_map_floor(sc->tags.gen))
 		return 1;
 	pending = hogan_tag_pending_find_locked(sc, src->id);
 	if (pending != NULL)
 		return hogan_tag_set_stale_locked(sc, src->id, pending->set);
-	if (!src->tagged || src->id > sc->tag_gen_high)
+	if (!src->tagged || src->id > sc->tags.gen_high)
 		return 0;
 	hogan_key(src->id, key);
 	value = rocksdb_get_cf(sc->db, sc->ropt, sc->cf_fixed, key, sizeof key, &len, &err);
@@ -2803,7 +2719,7 @@ static void hogan_db_delete(struct hogan_sc *sc, uint64_t id)
 	/* For the compaction request in a quiet cache, like the writer's
 	 * deletes: the loader's deletes have no saves behind them. */
 	if (err == NULL)
-		__atomic_add_fetch(&sc->del_seq, 1, __ATOMIC_RELAXED);
+		__atomic_add_fetch(&sc->disk.del_seq, 1, __ATOMIC_RELAXED);
 	if (err != NULL) {
 		HSTAT_ADD(sc, c_persist_fail, 1);
 		rocksdb_free(err);
@@ -2878,9 +2794,9 @@ static void hogan_unsaved_gauges_locked(struct hogan_sc *sc)
 {
 	uint64_t t;
 
-	sc->stats->g_unsaved_bytes = sc->u_bytes;
-	sc->stats->g_unsaved_fetch_bytes = sc->u_fetch;
-	t = sc->u_bytes + sc->u_fetch;
+	sc->stats->g_unsaved_bytes = sc->q.u_bytes;
+	sc->stats->g_unsaved_fetch_bytes = sc->q.u_fetch;
+	t = sc->q.u_bytes + sc->q.u_fetch;
 	if (t > sc->stats->g_unsaved_peak)
 		sc->stats->g_unsaved_peak = t;
 }
@@ -2893,8 +2809,8 @@ static int hogan_unrefuse_locked(struct hogan_sc *sc, struct hogan_obj *ho)
 
 	if (!(hogan_flags(ho) & HO_F_REFUSED))
 		return 0;
-	assert(sc->u_fetch >= ho->charged);
-	sc->u_fetch -= ho->charged;
+	assert(sc->q.u_fetch >= ho->charged);
+	sc->q.u_fetch -= ho->charged;
 	ho->charged = 0;
 	hogan_flag_clear(ho, HO_F_REFUSED);
 	hogan_unsaved_gauges_locked(sc);
@@ -2914,14 +2830,14 @@ static int hogan_disk_full(struct hogan_sc *sc, uint64_t bytes)
 {
 	uint64_t w, b;
 
-	if (sc->cap_disk == 0)
+	if (sc->cfg.cap_disk == 0)
 		return 0;
-	if (__atomic_load_n(&sc->fs_short, __ATOMIC_RELAXED))
+	if (__atomic_load_n(&sc->disk.fs_short, __ATOMIC_RELAXED))
 		return 1;
-	w = __atomic_load_n(&sc->disk_written, __ATOMIC_ACQUIRE);
-	b = __atomic_load_n(&sc->disk_scanned, __ATOMIC_ACQUIRE) + w +
-	    __atomic_load_n(&sc->disk_reserve, __ATOMIC_RELAXED) + bytes;
-	return b >= sc->cap_disk;
+	w = __atomic_load_n(&sc->disk.written, __ATOMIC_ACQUIRE);
+	b = __atomic_load_n(&sc->disk.scanned, __ATOMIC_ACQUIRE) + w +
+	    __atomic_load_n(&sc->disk.reserve, __ATOMIC_RELAXED) + bytes;
+	return b >= sc->cfg.cap_disk;
 }
 
 /*--------------------------------------------------------------------
@@ -2944,15 +2860,15 @@ static int hogan_disk_full(struct hogan_sc *sc, uint64_t bytes)
 static int hogan_enqueue_locked(struct hogan_sc *sc, struct hogan_rec *r)
 {
 
-	if (sc->q_len == 0 && sc->linger > 0)
-		AZ(clock_gettime(CLOCK_MONOTONIC, &sc->q_first_t));
-	VTAILQ_INSERT_TAIL(&sc->queue, r, list);
-	sc->q_len++;
-	sc->q_items++;
-	sc->stats->g_queue_items = sc->q_items;
+	if (sc->q.len == 0 && sc->cfg.linger > 0)
+		AZ(clock_gettime(CLOCK_MONOTONIC, &sc->q.first_t));
+	VTAILQ_INSERT_TAIL(&sc->q.list, r, list);
+	sc->q.len++;
+	sc->q.items++;
+	sc->stats->g_queue_items = sc->q.items;
 	/* The writer only waits in those two places; a signal while it is
 	 * copying or writing would be a futex call per record for nothing. */
-	return sc->w_idle || (sc->w_linger && sc->q_len >= HOGAN_BATCH);
+	return sc->q.w_idle || (sc->q.w_linger && sc->q.len >= HOGAN_BATCH);
 }
 
 /* Writer, with q_mtx held and records queued: let a short batch fill for
@@ -2964,27 +2880,27 @@ static void hogan_linger(struct hogan_sc *sc)
 	struct timespec dl;
 	int		r;
 
-	if (sc->linger == 0)
+	if (sc->cfg.linger == 0)
 		return;
-	dl = sc->q_first_t;
-	dl.tv_sec += sc->linger / 1000000;
-	dl.tv_nsec += (long)(sc->linger % 1000000) * 1000;
+	dl = sc->q.first_t;
+	dl.tv_sec += sc->cfg.linger / 1000000;
+	dl.tv_nsec += (long)(sc->cfg.linger % 1000000) * 1000;
 	if (dl.tv_nsec >= 1000000000) {
 		dl.tv_sec++;
 		dl.tv_nsec -= 1000000000;
 	}
 	for (;;) {
-		if (sc->q_len >= HOGAN_BATCH) {
+		if (sc->q.len >= HOGAN_BATCH) {
 			sc->stats->c_batch_full++;
 			return;
 		}
-		if (sc->q_stop || sc->q_waiters > 0 || sc->q_len == 0) {
+		if (sc->q.stop || sc->q.waiters > 0 || sc->q.len == 0) {
 			sc->stats->c_linger_cut++;
 			return;
 		}
-		sc->w_linger = 1;
-		r = pthread_cond_timedwait(&sc->q_work, &sc->q_mtx, &dl);
-		sc->w_linger = 0;
+		sc->q.w_linger = 1;
+		r = pthread_cond_timedwait(&sc->q.work, &sc->q.mtx, &dl);
+		sc->q.w_linger = 0;
 		if (r == ETIMEDOUT) {
 			sc->stats->c_linger_timeout++;
 			return;
@@ -3002,15 +2918,15 @@ static int hogan_enqueue(struct hogan_sc *sc, struct hogan_rec *r, int *wake)
 {
 	int ok, w = 0;
 
-	PTOK(pthread_mutex_lock(&sc->q_mtx));
-	ok = sc->q_running;
+	PTOK(pthread_mutex_lock(&sc->q.mtx));
+	ok = sc->q.running;
 	if (ok)
 		w = hogan_enqueue_locked(sc, r);
-	PTOK(pthread_mutex_unlock(&sc->q_mtx));
+	PTOK(pthread_mutex_unlock(&sc->q.mtx));
 	if (wake != NULL)
 		*wake = w;
 	else if (w)
-		PTOK(pthread_cond_signal(&sc->q_work));
+		PTOK(pthread_cond_signal(&sc->q.work));
 	return ok;
 }
 
@@ -3018,7 +2934,7 @@ static inline void hogan_wake(struct hogan_sc *sc, int wake)
 {
 
 	if (wake)
-		PTOK(pthread_cond_signal(&sc->q_work));
+		PTOK(pthread_cond_signal(&sc->q.work));
 }
 
 /* Copy one object into the batch. Its qstate is HQ_COPYING, so objfree and
@@ -3110,9 +3026,9 @@ static int64_t hogan_batch_save(
 	memcpy(fixed.fa_vxid, ho->fa_vxid, sizeof fixed.fa_vxid);
 	fixed.vary_len = hogan_vary_len(sc, ho);
 	fixed.fa_flags = ho->fa_flags;
-	PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
+	PTOK(pthread_mutex_lock(&sc->tags.view_mtx));
 	pending = hogan_tag_pending_find_locked(sc, ho->id);
-	PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
+	PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));
 	if (pending != NULL)
 		fixed.flags |= 1;
 	assert((uint64_t)attr.headers_len + attr.esidata_len <= UINT32_MAX);
@@ -3224,9 +3140,9 @@ static int hogan_bans_take(struct hogan_sc *sc, const struct hogan_rec *r)
 
 	CHECK_OBJ_NOTNULL(r, HOGAN_REC_MAGIC);
 	assert(r->kind == HR_BANS);
-	if (sc->q_lost || r->u.bans.bound < sc->bans_bound)
+	if (sc->q.lost || r->u.bans.bound < sc->q.bans_bound)
 		return 0;
-	sc->bans_bound = r->u.bans.bound;
+	sc->q.bans_bound = r->u.bans.bound;
 	return 1;
 }
 
@@ -3258,8 +3174,8 @@ static void hogan_reclaim(struct hogan_sc *sc)
 	size_t over = 0;
 
 	Lck_Lock(&sc->mtx);
-	if (sc->mem_alloc > sc->mem_max)
-		over = (size_t)(sc->mem_alloc - sc->mem_max);
+	if (sc->mem_alloc > sc->cfg.mem_max)
+		over = (size_t)(sc->mem_alloc - sc->cfg.mem_max);
 	Lck_Unlock(&sc->mtx);
 	if (over == 0)
 		return;
@@ -3273,13 +3189,13 @@ static void hogan_reclaim(struct hogan_sc *sc)
 static void hogan_reclaim_wake(struct hogan_sc *sc)
 {
 
-	PTOK(pthread_mutex_lock(&sc->q_mtx));
-	if (!sc->q_reclaim) {
-		sc->q_reclaim = 1;
-		if (sc->w_idle || sc->w_backoff)
-			PTOK(pthread_cond_signal(&sc->q_work));
+	PTOK(pthread_mutex_lock(&sc->q.mtx));
+	if (!sc->q.reclaim) {
+		sc->q.reclaim = 1;
+		if (sc->q.w_idle || sc->q.w_backoff)
+			PTOK(pthread_cond_signal(&sc->q.work));
 	}
-	PTOK(pthread_mutex_unlock(&sc->q_mtx));
+	PTOK(pthread_mutex_unlock(&sc->q.mtx));
 }
 
 #define HOGAN_BACKOFF_MAX_MS 1000
@@ -3326,13 +3242,13 @@ static char *hogan_batch_write(struct hogan_sc *sc, rocksdb_writebatch_t *wb)
 		if (err == NULL)
 			break;
 		HSTAT_ADD(sc, c_write_fail, 1);
-		PTOK(pthread_mutex_lock(&sc->q_mtx));
-		stop = sc->q_stop;
+		PTOK(pthread_mutex_lock(&sc->q.mtx));
+		stop = sc->q.stop;
 		if (!stop && fails == 0) {
-			sc->q_failing = 1;
+			sc->q.failing = 1;
 			sc->stats->g_write_failing = 1;
 		}
-		PTOK(pthread_mutex_unlock(&sc->q_mtx));
+		PTOK(pthread_mutex_unlock(&sc->q.mtx));
 		if (stop)
 			return err;
 		if (fails++ == 0) {
@@ -3341,7 +3257,7 @@ static char *hogan_batch_write(struct hogan_sc *sc, rocksdb_writebatch_t *wb)
 			    "again: %s\n",
 			    err);
 			/* Saves waiting for room stop waiting (hogan_bocdone()). */
-			PTOK(pthread_cond_broadcast(&sc->q_done));
+			PTOK(pthread_cond_broadcast(&sc->q.done));
 		}
 		rocksdb_free(err);
 		AZ(clock_gettime(CLOCK_MONOTONIC, &dl));
@@ -3351,33 +3267,33 @@ static char *hogan_batch_write(struct hogan_sc *sc, rocksdb_writebatch_t *wb)
 			dl.tv_sec++;
 			dl.tv_nsec -= 1000000000;
 		}
-		PTOK(pthread_mutex_lock(&sc->q_mtx));
-		sc->w_backoff = 1;
+		PTOK(pthread_mutex_lock(&sc->q.mtx));
+		sc->q.w_backoff = 1;
 		for (;;) {
-			if (sc->q_reclaim) {
-				sc->q_reclaim = 0;
-				PTOK(pthread_mutex_unlock(&sc->q_mtx));
+			if (sc->q.reclaim) {
+				sc->q.reclaim = 0;
+				PTOK(pthread_mutex_unlock(&sc->q.mtx));
 				hogan_reclaim(sc);
-				PTOK(pthread_mutex_lock(&sc->q_mtx));
+				PTOK(pthread_mutex_lock(&sc->q.mtx));
 				continue;
 			}
-			if (sc->q_stop)
+			if (sc->q.stop)
 				break;
-			r = pthread_cond_timedwait(&sc->q_work, &sc->q_mtx, &dl);
+			r = pthread_cond_timedwait(&sc->q.work, &sc->q.mtx, &dl);
 			if (r == ETIMEDOUT)
 				break;
 			PTOK(r);
 		}
-		sc->w_backoff = 0;
-		PTOK(pthread_mutex_unlock(&sc->q_mtx));
+		sc->q.w_backoff = 0;
+		PTOK(pthread_mutex_unlock(&sc->q.mtx));
 		if (ms < HOGAN_BACKOFF_MAX_MS)
 			ms *= 2;
 	}
 	if (fails > 0) {
-		PTOK(pthread_mutex_lock(&sc->q_mtx));
-		sc->q_failing = 0;
+		PTOK(pthread_mutex_lock(&sc->q.mtx));
+		sc->q.failing = 0;
 		sc->stats->g_write_failing = 0;
-		PTOK(pthread_mutex_unlock(&sc->q_mtx));
+		PTOK(pthread_mutex_unlock(&sc->q.mtx));
 		HSTAT_ADD(sc, c_write_recover, 1);
 		fprintf(stderr, "hogan: batch written after %u failed tries\n", fails);
 	}
@@ -3411,33 +3327,33 @@ static void *hogan_writer(void *priv)
 	VTAILQ_INIT(&batch);
 
 	for (;;) {
-		PTOK(pthread_mutex_lock(&sc->q_mtx));
-		while (VTAILQ_EMPTY(&sc->queue) && !sc->q_stop && !sc->q_reclaim) {
-			sc->w_idle = 1;
-			PTOK(pthread_cond_wait(&sc->q_work, &sc->q_mtx));
-			sc->w_idle = 0;
+		PTOK(pthread_mutex_lock(&sc->q.mtx));
+		while (VTAILQ_EMPTY(&sc->q.list) && !sc->q.stop && !sc->q.reclaim) {
+			sc->q.w_idle = 1;
+			PTOK(pthread_cond_wait(&sc->q.work, &sc->q.mtx));
+			sc->q.w_idle = 0;
 		}
-		if (sc->q_reclaim) {
+		if (sc->q.reclaim) {
 			/* One try per request, whatever it frees: when what
 			 * is listed is all in use or not yet on disk, trying
 			 * again at once would spin. */
-			sc->q_reclaim = 0;
-			PTOK(pthread_mutex_unlock(&sc->q_mtx));
+			sc->q.reclaim = 0;
+			PTOK(pthread_mutex_unlock(&sc->q.mtx));
 			hogan_reclaim(sc);
 			continue;
 		}
-		if (!VTAILQ_EMPTY(&sc->queue))
+		if (!VTAILQ_EMPTY(&sc->q.list))
 			hogan_linger(sc);
 		/* Every record may have been cancelled while lingering. */
-		if (VTAILQ_EMPTY(&sc->queue) && !sc->q_stop) {
-			PTOK(pthread_mutex_unlock(&sc->q_mtx));
+		if (VTAILQ_EMPTY(&sc->q.list) && !sc->q.stop) {
+			PTOK(pthread_mutex_unlock(&sc->q.mtx));
 			continue;
 		}
-		if (VTAILQ_EMPTY(&sc->queue)) {
+		if (VTAILQ_EMPTY(&sc->q.list)) {
 			/* Stopping, and everything is written. */
-			sc->q_running = 0;
-			PTOK(pthread_cond_broadcast(&sc->q_done));
-			PTOK(pthread_mutex_unlock(&sc->q_mtx));
+			sc->q.running = 0;
+			PTOK(pthread_cond_broadcast(&sc->q.done));
+			PTOK(pthread_mutex_unlock(&sc->q.mtx));
 			break;
 		}
 		/* Past HOGAN_BATCH only while every record, the next one
@@ -3447,17 +3363,17 @@ static void *hogan_writer(void *priv)
 		 * batch to fill. */
 		nrec = nother = 0;
 		onlymeta = 1;
-		while ((r = VTAILQ_FIRST(&sc->queue)) != NULL) {
+		while ((r = VTAILQ_FIRST(&sc->q.list)) != NULL) {
 			if (r->kind != HR_META)
 				onlymeta = 0;
 			if (nrec >= (onlymeta ? HOGAN_META_BATCH : HOGAN_BATCH))
 				break;
 			if (r->kind != HR_META)
 				nother++;
-			VTAILQ_REMOVE(&sc->queue, r, list);
+			VTAILQ_REMOVE(&sc->q.list, r, list);
 			VTAILQ_INSERT_TAIL(&batch, r, list);
-			if (r == sc->q_bans)
-				sc->q_bans = NULL;
+			if (r == sc->q.bans)
+				sc->q.bans = NULL;
 			if (r->kind == HR_SAVE) {
 				ho = hogan_ho(r->u.save.oc);
 				assert(hogan_res_of(r->u.save.oc)->save == r);
@@ -3470,10 +3386,10 @@ static void *hogan_writer(void *priv)
 		assert(nother == 0 || nrec <= HOGAN_BATCH);
 		/* Records left behind keep q_first_t: they have waited at
 		 * least that long, so the next batch does not linger. */
-		sc->q_len -= nrec;
-		PTOK(pthread_mutex_unlock(&sc->q_mtx));
+		sc->q.len -= nrec;
+		PTOK(pthread_mutex_unlock(&sc->q.mtx));
 
-		seq = ++sc->batch_seq;
+		seq = ++sc->q.batch_seq;
 		wb = rocksdb_writebatch_create();
 		nsave = nmeta = ndel = nfail = nbans = nbskip = nfence = 0;
 		ncancel = 0;
@@ -3566,7 +3482,7 @@ static void *hogan_writer(void *priv)
 		 * is the writer's last look at them. The records themselves
 		 * are freed after unlocking: free() can enter the kernel, and
 		 * a writer that lost the CPU there held up every producer. */
-		PTOK(pthread_mutex_lock(&sc->q_mtx));
+		PTOK(pthread_mutex_lock(&sc->q.mtx));
 		VTAILQ_FOREACH (r, &batch, list) {
 			if (r->kind != HR_SAVE)
 				continue;
@@ -3578,11 +3494,11 @@ static void *hogan_writer(void *priv)
 			else
 				hogan_charge_saved_locked(sc, ho, r->u.save.qbytes);
 		}
-		assert(sc->q_bytes >= queued_bytes);
-		sc->q_bytes -= queued_bytes;
-		sc->stats->g_queue_bytes = sc->q_bytes;
-		PTOK(pthread_mutex_unlock(&sc->q_mtx));
-		PTOK(pthread_cond_broadcast(&sc->q_done));
+		assert(sc->q.bytes >= queued_bytes);
+		sc->q.bytes -= queued_bytes;
+		sc->stats->g_queue_bytes = sc->q.bytes;
+		PTOK(pthread_mutex_unlock(&sc->q.mtx));
+		PTOK(pthread_cond_broadcast(&sc->q.done));
 		VTAILQ_FOREACH_SAFE (r, &batch, list, r2) {
 			VTAILQ_REMOVE(&batch, r, list);
 			if (r->kind == HR_BANS)
@@ -3595,24 +3511,24 @@ static void *hogan_writer(void *priv)
 		 * writes it again later; the reserve covers the flush. With
 		 * wal=0 only the flush writes it, so this counts it early. */
 		(void)rocksdb_writebatch_data(wb, &wbsize);
-		__atomic_add_fetch(&sc->disk_written, (uint64_t)wbsize, __ATOMIC_RELEASE);
+		__atomic_add_fetch(&sc->disk.written, (uint64_t)wbsize, __ATOMIC_RELEASE);
 		rocksdb_writebatch_destroy(wb);
 
 		/* g_queue_items counts records until they are written, so a
 		 * test that waits for zero before kill -9 knows what survives. */
-		PTOK(pthread_mutex_lock(&sc->q_mtx));
-		sc->q_items -= nrec;
-		sc->stats->g_queue_items = sc->q_items;
+		PTOK(pthread_mutex_lock(&sc->q.mtx));
+		sc->q.items -= nrec;
+		sc->stats->g_queue_items = sc->q.items;
 		/* A batch given up earlier may have held a delete queued
 		 * before this fence, so no later fence counts as written. */
-		if (err == NULL && !sc->q_lost && fence > sc->walk_fenced)
-			sc->walk_fenced = fence;
+		if (err == NULL && !sc->q.lost && fence > sc->q.walk_fenced)
+			sc->q.walk_fenced = fence;
 		/* The export holds every ban numbered below its bound that is
 		 * still in Vinyl's list. */
-		if (err == NULL && sc->ban_unsaved != 0 && sc->ban_unsaved <= bans_bound)
-			sc->ban_unsaved = 0;
-		PTOK(pthread_cond_broadcast(&sc->q_done));
-		PTOK(pthread_mutex_unlock(&sc->q_mtx));
+		if (err == NULL && sc->q.ban_unsaved != 0 && sc->q.ban_unsaved <= bans_bound)
+			sc->q.ban_unsaved = 0;
+		PTOK(pthread_cond_broadcast(&sc->q.done));
+		PTOK(pthread_mutex_unlock(&sc->q.mtx));
 		HSTAT_ADD(sc, c_batch, 1);
 		if (err != NULL) {
 			/* Given up while stopping. written_seq stays where it
@@ -3627,7 +3543,7 @@ static void *hogan_writer(void *priv)
 			HSTAT_ADD(sc, c_cancel, ncancel);
 			HSTAT_ADD(sc, c_ban_export_skip, nbans + nbskip);
 			sc->id_mark = sc->id_mark_written;
-			sc->q_lost = 1;
+			sc->q.lost = 1;
 			hogan_unclean(sc,
 			    "a write batch was given up while "
 			    "stopping");
@@ -3644,18 +3560,18 @@ static void *hogan_writer(void *priv)
 		for (unsigned u = 0; u < ntag_saved; u++)
 			HSTAT_ADD(sc, c_tag_save, 1);
 		sc->id_mark_written = sc->id_mark;
-		if (!sc->q_lost)
-			__atomic_store_n(&sc->written_seq, seq, __ATOMIC_RELEASE);
+		if (!sc->q.lost)
+			__atomic_store_n(&sc->q.written_seq, seq, __ATOMIC_RELEASE);
 		if (nsave > 0)
-			__atomic_store_n(
-			    &sc->last_save_ms, (uint64_t)(VTIM_mono() * 1e3), __ATOMIC_RELAXED);
+			__atomic_store_n(&sc->disk.last_save_ms, (uint64_t)(VTIM_mono() * 1e3),
+			    __ATOMIC_RELAXED);
 		if (ndel > 0)
-			__atomic_add_fetch(&sc->del_seq, ndel, __ATOMIC_RELAXED);
+			__atomic_add_fetch(&sc->disk.del_seq, ndel, __ATOMIC_RELAXED);
 		/* Modulo 2^64: a batch can delete more than it saves. */
 		(void)__atomic_add_fetch(
-		    &sc->rec_objects, (uint64_t)nsave - ndel, __ATOMIC_RELAXED);
+		    &sc->disk.rec_objects, (uint64_t)nsave - ndel, __ATOMIC_RELAXED);
 		(void)__atomic_add_fetch(
-		    &sc->rec_bytes, saved_charge - deleted_charge, __ATOMIC_RELAXED);
+		    &sc->disk.rec_bytes, saved_charge - deleted_charge, __ATOMIC_RELAXED);
 		HSTAT_ADD(sc, c_persist, nsave);
 		HSTAT_ADD(sc, c_persist_bytes, saved_bytes);
 		HSTAT_ADD(sc, c_meta_update, nmeta);
@@ -3686,11 +3602,11 @@ static int hogan_q_detach(struct hogan_sc *sc, struct objcore *oc, struct hogan_
 	uint64_t	  len;
 	int		  saved;
 
-	PTOK(pthread_mutex_lock(&sc->q_mtx));
+	PTOK(pthread_mutex_lock(&sc->q.mtx));
 	if (ho->qstate == HQ_COPYING)
 		sc->stats->c_copy_wait++;
 	while (ho->qstate == HQ_COPYING)
-		PTOK(pthread_cond_wait(&sc->q_done, &sc->q_mtx));
+		PTOK(pthread_cond_wait(&sc->q.done, &sc->q.mtx));
 	if (ho->qstate == HQ_QUEUED) {
 		/* A queued object has not been listed yet, so its body and
 		 * its hogan_res are still there. */
@@ -3700,18 +3616,18 @@ static int hogan_q_detach(struct hogan_sc *sc, struct objcore *oc, struct hogan_
 		assert(r->kind == HR_SAVE);
 		assert(r->u.save.oc == oc);
 		hogan_res_of(oc)->save = NULL;
-		VTAILQ_REMOVE(&sc->queue, r, list);
-		sc->q_len--;
-		sc->q_items--;
-		sc->stats->g_queue_items = sc->q_items;
+		VTAILQ_REMOVE(&sc->q.list, r, list);
+		sc->q.len--;
+		sc->q.items--;
+		sc->stats->g_queue_items = sc->q.items;
 		len = r->u.save.qbytes;
-		assert(sc->q_bytes >= len);
-		sc->q_bytes -= len;
-		sc->stats->g_queue_bytes = sc->q_bytes;
+		assert(sc->q.bytes >= len);
+		sc->q.bytes -= len;
+		sc->stats->g_queue_bytes = sc->q.bytes;
 		ho->qstate = HQ_NONE;
 		/* Atomic: the writer counts cancels outside q_mtx. */
 		HSTAT_ADD(sc, c_cancel, 1);
-		PTOK(pthread_cond_broadcast(&sc->q_done));
+		PTOK(pthread_cond_broadcast(&sc->q.done));
 	}
 	saved = ho->qstate == HQ_SAVED;
 	hogan_uncount_locked(sc, ho, nuked);
@@ -3720,8 +3636,8 @@ static int hogan_q_detach(struct hogan_sc *sc, struct objcore *oc, struct hogan_
 			keep = 0;
 		else if (keep > ho->charged)
 			keep = ho->charged;
-		assert(sc->u_bytes >= ho->charged);
-		sc->u_bytes -= ho->charged - keep;
+		assert(sc->q.u_bytes >= ho->charged);
+		sc->q.u_bytes -= ho->charged - keep;
 		ho->charged = keep;
 		if (!slim)
 			hogan_flag_clear(ho, HO_F_UNSAVED);
@@ -3729,7 +3645,7 @@ static int hogan_q_detach(struct hogan_sc *sc, struct objcore *oc, struct hogan_
 	}
 	if (!slim && hogan_unrefuse_locked(sc, ho))
 		HSTAT_ADD(sc, c_unsaved_dropped, 1);
-	PTOK(pthread_mutex_unlock(&sc->q_mtx));
+	PTOK(pthread_mutex_unlock(&sc->q.mtx));
 	if (r != NULL)
 		FREE_OBJ(r);
 	return saved;
@@ -4168,26 +4084,26 @@ static int hogan_allocobj_unsaved(struct worker *wrk, const struct stevedore *st
 	int ok, sl;
 
 	bytes += sizeof(struct object) + PRNDUP(wsl);
-	PTOK(pthread_mutex_lock(&sc->q_mtx));
-	if (sc->u_bytes + sc->u_fetch + bytes > sc->unsaved_max) {
-		PTOK(pthread_mutex_unlock(&sc->q_mtx));
+	PTOK(pthread_mutex_lock(&sc->q.mtx));
+	if (sc->q.u_bytes + sc->q.u_fetch + bytes > sc->cfg.unsaved_max) {
+		PTOK(pthread_mutex_unlock(&sc->q.mtx));
 		HSTAT_ADD(sc, c_unsaved_transient, 1);
 		return 0;
 	}
-	sc->u_fetch += bytes;
+	sc->q.u_fetch += bytes;
 	hogan_unsaved_gauges_locked(sc);
-	PTOK(pthread_mutex_unlock(&sc->q_mtx));
+	PTOK(pthread_mutex_unlock(&sc->q.mtx));
 
 	sl = wrk->strangelove;
 	wrk->strangelove = 0;
 	ok = SML_allocobj(wrk, stv, oc, wsl);
 	wrk->strangelove = sl;
 	if (!ok) {
-		PTOK(pthread_mutex_lock(&sc->q_mtx));
-		assert(sc->u_fetch >= bytes);
-		sc->u_fetch -= bytes;
+		PTOK(pthread_mutex_lock(&sc->q.mtx));
+		assert(sc->q.u_fetch >= bytes);
+		sc->q.u_fetch -= bytes;
 		hogan_unsaved_gauges_locked(sc);
-		PTOK(pthread_mutex_unlock(&sc->q_mtx));
+		PTOK(pthread_mutex_unlock(&sc->q.mtx));
 		HSTAT_ADD(sc, c_unsaved_transient, 1);
 		return 0;
 	}
@@ -4238,7 +4154,7 @@ static int v_matchproto_(storage_allocobj_f) hogan_allocobj(
 	if (cl >= 0) {
 		bytes = hogan_rec_bytes((uint64_t)cl, 0, wsl);
 	} else {
-		bytes = __atomic_load_n(&sc->avg_bytes, __ATOMIC_RELAXED);
+		bytes = __atomic_load_n(&sc->disk.avg_bytes, __ATOMIC_RELAXED);
 		floor = hogan_rec_bytes(cache_param->fetch_chunksize, 0, wsl);
 		if (bytes < floor)
 			bytes = floor;
@@ -4247,7 +4163,7 @@ static int v_matchproto_(storage_allocobj_f) hogan_allocobj(
 	/* Refused before it takes any RAM, so the fetch's vbf_allocobj()
 	 * stores it in Transient storage with its TTL cut to shortlived and
 	 * no grace or keep. Kept in RAM, it could hold most of it. */
-	if (sc->cap_disk > 0 && cl >= 0 && bytes > sc->too_big) {
+	if (sc->cfg.cap_disk > 0 && cl >= 0 && bytes > sc->cfg.too_big) {
 		HSTAT_ADD(sc, c_too_big, 1);
 		return 0;
 	}
@@ -4275,7 +4191,7 @@ static int v_matchproto_(storage_allocobj_f) hogan_allocobj(
 	}
 	if (hogan_disk_full(sc, bytes)) {
 		HSTAT_ADD(sc, c_disk_full, 1);
-		__atomic_store_n(&sc->refused, 1, __ATOMIC_RELAXED);
+		__atomic_store_n(&sc->disk.refused, 1, __ATOMIC_RELAXED);
 		/* The last resort. While saves are stopped no object is
 		 * saved, so none is nuked and nothing makes garbage; if
 		 * the directory is over the line with little garbage in it,
@@ -4293,10 +4209,10 @@ static int v_matchproto_(storage_allocobj_f) hogan_allocobj(
 		 * it leaves no garbage. */
 		n = __atomic_load_n(&sc->stats->g_objects, __ATOMIC_RELAXED);
 		live = __atomic_load_n(&sc->stats->g_live_bytes, __ATOMIC_RELAXED);
-		if (__atomic_load_n(&sc->stuck, __ATOMIC_RELAXED) && cache_param->nuke_limit > 0 &&
-		    n > 0 && LRU_NukeOne(wrk, stv->lru)) {
+		if (__atomic_load_n(&sc->disk.stuck, __ATOMIC_RELAXED) &&
+		    cache_param->nuke_limit > 0 && n > 0 && LRU_NukeOne(wrk, stv->lru)) {
 			HSTAT_ADD(sc, c_cap_nuke_stuck, 1);
-			__atomic_add_fetch(&sc->stuck_bytes, live / n, __ATOMIC_RELAXED);
+			__atomic_add_fetch(&sc->disk.stuck_bytes, live / n, __ATOMIC_RELAXED);
 		}
 		return hogan_allocobj_unsaved(wrk, stv, sc, oc, wsl, bytes);
 	}
@@ -4307,14 +4223,14 @@ static int v_matchproto_(storage_allocobj_f) hogan_allocobj(
 	HSTAT_ADD(sc, g_live_bytes, bytes);
 	hogan_admit.oc = oc;
 	hogan_admit.bytes = bytes;
-	if (sc->cap_objects == 0 && sc->cap_disk == 0)
+	if (sc->cfg.cap_objects == 0 && sc->cfg.cap_disk == 0)
 		return 1;
 
 	for (;;) {
 		n = __atomic_load_n(&sc->stats->g_objects, __ATOMIC_RELAXED);
 		live = __atomic_load_n(&sc->stats->g_live_bytes, __ATOMIC_RELAXED);
-		obj_over = sc->cap_objects > 0 && n > sc->cap_objects;
-		disk_over = sc->cap_disk > 0 && live > sc->live_target;
+		obj_over = sc->cfg.cap_objects > 0 && n > sc->cfg.cap_objects;
+		disk_over = sc->cfg.cap_disk > 0 && live > sc->cfg.live_target;
 		if (!obj_over && !disk_over)
 			break;
 		/* Every candidate in use, or nuke_limit reached. Failing the
@@ -4373,11 +4289,11 @@ static void hogan_stub_new(struct objcore *oc)
 			/* Without a hogan_obj the object cannot be told
 			 * apart from one to save, so its body may make SML
 			 * nuke after all. */
-			PTOK(pthread_mutex_lock(&sc->q_mtx));
-			assert(sc->u_fetch >= bytes);
-			sc->u_fetch -= bytes;
+			PTOK(pthread_mutex_lock(&sc->q.mtx));
+			assert(sc->q.u_fetch >= bytes);
+			sc->q.u_fetch -= bytes;
 			hogan_unsaved_gauges_locked(sc);
-			PTOK(pthread_mutex_unlock(&sc->q_mtx));
+			PTOK(pthread_mutex_unlock(&sc->q.mtx));
 			HSTAT_ADD(sc, c_unsaved_dropped, 1);
 		} else if (admitted) {
 			HSTAT_SUB(sc, g_objects, 1);
@@ -4397,7 +4313,7 @@ static void hogan_stub_new(struct objcore *oc)
 	/* A tagged fetch reserved this id before reading the origin. Transfer it
 	 * exactly once so a purge that completed during the fetch still wins. */
 	fs = NULL;
-	if (sc->tags_header != NULL) {
+	if (sc->cfg.tags_header != NULL) {
 		struct busyobj *bo = THR_GetBusyobj();
 		hogan_order_lock(sc);
 		if (bo != NULL)
@@ -4408,24 +4324,24 @@ static void hogan_stub_new(struct objcore *oc)
 			hogan_id_promise_locked(sc, 1);
 			ho->id = sc->next_id++;
 		}
-		PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
+		PTOK(pthread_mutex_unlock(&sc->tags.order_mtx));
 	} else {
 		hogan_order_lock(sc);
 		if (sc->next_id != UINT64_MAX) {
 			hogan_id_promise_locked(sc, 1);
 			ho->id = sc->next_id++;
 		}
-		PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
+		PTOK(pthread_mutex_unlock(&sc->tags.order_mtx));
 	}
 	if (ho->id == 0) {
 		free(ho);
 		free(res);
 		if (unsaved) {
-			PTOK(pthread_mutex_lock(&sc->q_mtx));
-			assert(sc->u_fetch >= bytes);
-			sc->u_fetch -= bytes;
+			PTOK(pthread_mutex_lock(&sc->q.mtx));
+			assert(sc->q.u_fetch >= bytes);
+			sc->q.u_fetch -= bytes;
 			hogan_unsaved_gauges_locked(sc);
-			PTOK(pthread_mutex_unlock(&sc->q_mtx));
+			PTOK(pthread_mutex_unlock(&sc->q.mtx));
 			hogan_grow.oc = NULL;
 			HSTAT_ADD(sc, c_unsaved_dropped, 1);
 		} else if (admitted) {
@@ -4512,18 +4428,18 @@ static int v_matchproto_(objgetspace_f)
 	}
 	need = hogan_grow.ram + want;
 
-	PTOK(pthread_mutex_lock(&sc->q_mtx));
+	PTOK(pthread_mutex_lock(&sc->q.mtx));
 	before = ho->charged;
 	add = need > before ? need - before : 0;
-	if (add > 0 && sc->u_bytes + sc->u_fetch + add > sc->unsaved_max) {
-		PTOK(pthread_mutex_unlock(&sc->q_mtx));
+	if (add > 0 && sc->q.u_bytes + sc->q.u_fetch + add > sc->cfg.unsaved_max) {
+		PTOK(pthread_mutex_unlock(&sc->q.mtx));
 		HSTAT_ADD(sc, c_unsaved_fail, 1);
 		return 0;
 	}
-	sc->u_fetch += add;
+	sc->q.u_fetch += add;
 	ho->charged += add;
 	hogan_unsaved_gauges_locked(sc);
-	PTOK(pthread_mutex_unlock(&sc->q_mtx));
+	PTOK(pthread_mutex_unlock(&sc->q.mtx));
 
 	sl = wrk->strangelove;
 	wrk->strangelove = 0;
@@ -4534,12 +4450,12 @@ static int v_matchproto_(objgetspace_f)
 		hogan_grow.ram += st2->space;
 
 	need = hogan_grow.ram > before ? hogan_grow.ram : before;
-	PTOK(pthread_mutex_lock(&sc->q_mtx));
+	PTOK(pthread_mutex_lock(&sc->q.mtx));
 	assert(ho->charged >= need);
-	sc->u_fetch -= ho->charged - need;
+	sc->q.u_fetch -= ho->charged - need;
 	ho->charged = need;
 	hogan_unsaved_gauges_locked(sc);
-	PTOK(pthread_mutex_unlock(&sc->q_mtx));
+	PTOK(pthread_mutex_unlock(&sc->q.mtx));
 	if (!r)
 		HSTAT_ADD(sc, c_unsaved_fail, 1);
 	return r;
@@ -4589,11 +4505,11 @@ static void *hogan_setattr_esi_unsaved(
 	add = o->aa_esidata->space;
 	if (hogan_grow.oc == oc)
 		hogan_grow.ram += add;
-	PTOK(pthread_mutex_lock(&sc->q_mtx));
-	sc->u_fetch += add;
+	PTOK(pthread_mutex_lock(&sc->q.mtx));
+	sc->q.u_fetch += add;
 	ho->charged += add;
 	hogan_unsaved_gauges_locked(sc);
-	PTOK(pthread_mutex_unlock(&sc->q_mtx));
+	PTOK(pthread_mutex_unlock(&sc->q.mtx));
 	return r;
 }
 
@@ -4907,11 +4823,11 @@ static void v_matchproto_(objbocdone_f)
 	    (uint64_t)o->va_headers_len + (o->aa_esidata != NULL ? o->aa_esidata->len : 0));
 	if (hogan_flags(ho) & HO_F_TAGGED) {
 		struct hogan_tag_pending *pending;
-		PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
+		PTOK(pthread_mutex_lock(&sc->tags.view_mtx));
 		pending = hogan_tag_pending_find_locked(sc, ho->id);
 		if (pending != NULL)
 			bytes += HG_DIGEST_LEN * pending->set->n;
-		PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
+		PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));
 	}
 	/* Without a Content-Length, this is the first time the size is
 	 * known. Left out of the average: one such body would raise the
@@ -4920,19 +4836,19 @@ static void v_matchproto_(objbocdone_f)
 	 * The late counters are for objects created while saves ran; the
 	 * outcome of one created during a stop is in the c_unsaved_*
 	 * counters, so each object is counted once. */
-	if (sc->cap_disk > 0 && bytes > sc->too_big) {
+	if (sc->cfg.cap_disk > 0 && bytes > sc->cfg.too_big) {
 		if (!refused)
 			HSTAT_ADD(sc, c_late_too_big, 1);
 		unsaved = 1;
 		goto nosave;
 	}
-	avg = __atomic_load_n(&sc->avg_bytes, __ATOMIC_RELAXED);
+	avg = __atomic_load_n(&sc->disk.avg_bytes, __ATOMIC_RELAXED);
 	__atomic_store_n(
-	    &sc->avg_bytes, avg == 0 ? bytes : avg - avg / 16 + bytes / 16, __ATOMIC_RELAXED);
+	    &sc->disk.avg_bytes, avg == 0 ? bytes : avg - avg / 16 + bytes / 16, __ATOMIC_RELAXED);
 	if (hogan_disk_full(sc, bytes)) {
 		if (!refused)
 			HSTAT_ADD(sc, c_late_disk_full, 1);
-		__atomic_store_n(&sc->refused, 1, __ATOMIC_RELAXED);
+		__atomic_store_n(&sc->disk.refused, 1, __ATOMIC_RELAXED);
 		unsaved = 1;
 		goto nosave;
 	}
@@ -4951,10 +4867,10 @@ static void v_matchproto_(objbocdone_f)
 	r->u.save.oc = oc;
 	r->u.save.copied = 0;
 
-	PTOK(pthread_mutex_lock(&sc->q_mtx));
+	PTOK(pthread_mutex_lock(&sc->q.mtx));
 	/* Restored objects arrive here from the loader as HQ_SAVED. */
-	if (ho->qstate != HQ_NONE || !sc->q_running || (hogan_flags(ho) & HO_F_TAG_INVALID)) {
-		PTOK(pthread_mutex_unlock(&sc->q_mtx));
+	if (ho->qstate != HQ_NONE || !sc->q.running || (hogan_flags(ho) & HO_F_TAG_INVALID)) {
+		PTOK(pthread_mutex_unlock(&sc->q.mtx));
 		FREE_OBJ(r);
 		goto nosave;
 	}
@@ -4967,37 +4883,37 @@ static void v_matchproto_(objbocdone_f)
 	 * body alone: with disk= the reserve's two queue= are meant to cover
 	 * every save in flight, and saves of headers only would otherwise
 	 * never wait. */
-	while (
-	    sc->q_bytes > 0 && sc->q_bytes + bytes > sc->q_cap && sc->q_running && !sc->q_failing) {
+	while (sc->q.bytes > 0 && sc->q.bytes + bytes > sc->cfg.q_cap && sc->q.running &&
+	    !sc->q.failing) {
 		if (!waited++)
 			sc->stats->c_queue_wait++;
-		sc->q_waiters++;
-		if (sc->w_linger)
-			PTOK(pthread_cond_signal(&sc->q_work));
-		PTOK(pthread_cond_wait(&sc->q_done, &sc->q_mtx));
-		sc->q_waiters--;
+		sc->q.waiters++;
+		if (sc->q.w_linger)
+			PTOK(pthread_cond_signal(&sc->q.work));
+		PTOK(pthread_cond_wait(&sc->q.done, &sc->q.mtx));
+		sc->q.waiters--;
 	}
-	if (!sc->q_running || ho->qstate != HQ_NONE || (hogan_flags(ho) & HO_F_TAG_INVALID)) {
-		PTOK(pthread_mutex_unlock(&sc->q_mtx));
+	if (!sc->q.running || ho->qstate != HQ_NONE || (hogan_flags(ho) & HO_F_TAG_INVALID)) {
+		PTOK(pthread_mutex_unlock(&sc->q.mtx));
 		FREE_OBJ(r);
 		goto nosave;
 	}
 	/* Again after the wait: behind a slow writer many saves can wait
 	 * here, and saves may have stopped meanwhile. */
 	if (waited && hogan_disk_full(sc, bytes)) {
-		PTOK(pthread_mutex_unlock(&sc->q_mtx));
+		PTOK(pthread_mutex_unlock(&sc->q.mtx));
 		FREE_OBJ(r);
 		if (!refused)
 			HSTAT_ADD(sc, c_late_disk_full, 1);
-		__atomic_store_n(&sc->refused, 1, __ATOMIC_RELAXED);
+		__atomic_store_n(&sc->disk.refused, 1, __ATOMIC_RELAXED);
 		unsaved = 1;
 		goto nosave;
 	}
 	/* The writer cannot write. Waiting would hold this thread, and every
 	 * fetch that finishes after it, for as long as RocksDB refuses. The
 	 * object is not saved instead. */
-	if (sc->q_failing && sc->q_bytes > 0 && sc->q_bytes + bytes > sc->q_cap) {
-		PTOK(pthread_mutex_unlock(&sc->q_mtx));
+	if (sc->q.failing && sc->q.bytes > 0 && sc->q.bytes + bytes > sc->cfg.q_cap) {
+		PTOK(pthread_mutex_unlock(&sc->q.mtx));
 		FREE_OBJ(r);
 		if (!refused)
 			HSTAT_ADD(sc, c_persist_fail, 1);
@@ -5017,13 +4933,13 @@ static void v_matchproto_(objbocdone_f)
 	hogan_res_of(oc)->save = r;
 	ho->qstate = HQ_QUEUED;
 	r->u.save.qbytes = bytes;
-	sc->q_bytes += bytes;
-	sc->stats->g_queue_bytes = sc->q_bytes;
+	sc->q.bytes += bytes;
+	sc->stats->g_queue_bytes = sc->q.bytes;
 	/* Counted at the queue, not at the write: the bytes are known now,
 	 * and queue= bounds how far ahead of the disk this runs. */
 	hogan_charge_locked(sc, ho, bytes);
 	wake = hogan_enqueue_locked(sc, r);
-	PTOK(pthread_mutex_unlock(&sc->q_mtx));
+	PTOK(pthread_mutex_unlock(&sc->q.mtx));
 	hogan_wake(sc, wake);
 	return;
 
@@ -5032,15 +4948,15 @@ nosave:
 	 * that a lookup reloaded before this ran is already saved, and is
 	 * left as it is. The keep decision is taken under q_mtx with the
 	 * charge, so it reflects this object's bytes and no later ones. */
-	PTOK(pthread_mutex_lock(&sc->q_mtx));
+	PTOK(pthread_mutex_lock(&sc->q.mtx));
 	if (unsaved && ho->qstate == HQ_NONE) {
 		(void)hogan_unrefuse_locked(sc, ho);
 		hogan_uncount_locked(sc, ho, 0);
 		ho->charged = hogan_obj_ram(o);
 		hogan_flag_set(ho, HO_F_UNSAVED);
-		sc->u_bytes += ho->charged;
+		sc->q.u_bytes += ho->charged;
 		hogan_unsaved_gauges_locked(sc);
-		keep = sc->u_bytes <= sc->unsaved_keep;
+		keep = sc->q.u_bytes <= sc->cfg.unsaved_keep;
 	} else {
 		unsaved = 0;
 		if (hogan_unrefuse_locked(sc, ho))
@@ -5048,7 +4964,7 @@ nosave:
 		if (ho->qstate == HQ_NONE)
 			hogan_charge_locked(sc, ho, 0);
 	}
-	PTOK(pthread_mutex_unlock(&sc->q_mtx));
+	PTOK(pthread_mutex_unlock(&sc->q.mtx));
 	if (!unsaved)
 		return;
 	if (!refused)
@@ -5412,7 +5328,7 @@ static void v_matchproto_(obj_event_f)
 	ho = hogan_ho(oc);
 	/* OEV_EXPIRE owns the final expiry reference. Remove the raw pointer
 	 * before that reference can be dropped, so a resolver cannot race free. */
-	if (sc->tags_header != NULL) {
+	if (sc->cfg.tags_header != NULL) {
 		PTOK(pthread_mutex_lock(&sc->meta_stripes[ho->id % HOGAN_STRIPES].mtx));
 		hogan_flag_set(ho, HO_F_TAG_INVALID);
 		PTOK(pthread_mutex_unlock(&sc->meta_stripes[ho->id % HOGAN_STRIPES].mtx));
@@ -5656,10 +5572,10 @@ static int hogan_pub_fetch(
 		if (stv->methods != &hogan_methods)
 			continue;
 		CAST_OBJ_NOTNULL(sc, stv->priv, HOGAN_SC_MAGIC);
-		if (sc->tags_header == NULL)
+		if (sc->cfg.tags_header == NULL)
 			continue;
 		hogan_order_lock(sc);
-		VTAILQ_FOREACH (fs, &sc->tag_fetches, list)
+		VTAILQ_FOREACH (fs, &sc->tags.fetches, list)
 			if (bo != NULL ? fs->bo == bo : fs->bo->fetch_objcore == oc)
 				break;
 		if (fs != NULL) {
@@ -5671,7 +5587,7 @@ static int hogan_pub_fetch(
 					hogan_304_src_copy(&pf->src, fs->bo->stale_oc);
 			}
 		}
-		PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
+		PTOK(pthread_mutex_unlock(&sc->tags.order_mtx));
 		if (fs != NULL)
 			return 1;
 	}
@@ -5712,18 +5628,18 @@ static enum hogan_pub hogan_pub_judge(
 	enum hogan_pub	     v = HOGAN_PUB_KEEP;
 	int		     multiple = 0, tags, unready;
 
-	AN(sc->tags_header);
+	AN(sc->cfg.tags_header);
 	tags = hogan_pub_tags_apply(sc, oc);
 	if (tags)
 		value = hogan_tag_header(wrk, oc, sc, &multiple);
 	/* Parsed before the lock: it allocates. */
 	if (value != NULL && !multiple && pf->sc == sc) {
 		set = hogan_tags_parse(
-		    value, strlen(value), sc->tag_max_count, sc->tag_max_bytes, &err);
+		    value, strlen(value), sc->cfg.tag_max_count, sc->cfg.tag_max_bytes, &err);
 		free(err);
 	}
 	hogan_order_lock(sc);
-	unready = sc->tag_uncertain || sc->tag_startup_unready;
+	unready = sc->tags.uncertain || sc->tags.startup_unready;
 	if (pf->was_304 && pf->src.stv == sc->stv && hogan_tag_304_src_stale_locked(sc, &pf->src))
 		v = HOGAN_PUB_REJECT;
 	else if (unready && oc->stobj->stevedore == sc->stv)
@@ -5734,7 +5650,7 @@ static enum hogan_pub hogan_pub_judge(
 		    hogan_tag_set_stale_locked(sc, pf->reservation, set))
 			v = HOGAN_PUB_REJECT;
 	}
-	PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
+	PTOK(pthread_mutex_unlock(&sc->tags.order_mtx));
 	hogan_tagset_free(set);
 	return v;
 }
@@ -5763,7 +5679,7 @@ static enum hogan_pub hogan_pub_judge_all(
 		if (stv->methods != &hogan_methods)
 			continue;
 		CAST_OBJ_NOTNULL(sc, stv->priv, HOGAN_SC_MAGIC);
-		if (sc->tags_header == NULL)
+		if (sc->cfg.tags_header == NULL)
 			continue;
 		v = hogan_pub_judge(wrk, sc, oc, pf);
 		hogan_pub_apply(sc, oc, v);
@@ -5798,7 +5714,8 @@ static void v_matchproto_(obj_event_f)
 	assert(ev == OEV_INSERT);
 	CAST_OBJ_NOTNULL(sc, priv, HOGAN_SC_MAGIC);
 	CHECK_OBJ_NOTNULL(oc, OBJCORE_MAGIC);
-	if (oc->stobj->stevedore == sc->stv && sc->tags_header != NULL && oc->stobj->priv2 != 0) {
+	if (oc->stobj->stevedore == sc->stv && sc->cfg.tags_header != NULL &&
+	    oc->stobj->priv2 != 0) {
 #ifdef HOGAN_DEBUG
 		hogan_test_gate(sc->test_insert_gate);
 #endif
@@ -5806,7 +5723,7 @@ static void v_matchproto_(obj_event_f)
 		if (!hogan_reg_insert(sc, oc, ho))
 			__atomic_fetch_or(&oc->flags, OC_F_DYING, __ATOMIC_RELEASE);
 	}
-	if (sc->tags_header == NULL)
+	if (sc->cfg.tags_header == NULL)
 		return;
 	bo = THR_GetBusyobj();
 	if (!hogan_oc_stubbed(oc) && bo != NULL && bo->fetch_objcore == oc) {
@@ -5851,7 +5768,7 @@ static void v_matchproto_(objsetstate_f)
 	if (hogan_pub_judge_all(wrk, oc, &pf) != HOGAN_PUB_KEEP)
 		return;
 	sc = hogan_sc_of(oc);
-	if (sc->tags_header == NULL)
+	if (sc->cfg.tags_header == NULL)
 		return;
 	ho = hogan_ho(oc);
 	/* Pending insertion rechecks both the replacement reservation and any
@@ -5915,10 +5832,10 @@ static int v_matchproto_(storage_baninfo_f)
 		HSTAT_ADD(sc, c_ban_fail, 1);
 		/* The export Vinyl now makes must reach disk before a clean
 		 * stop; see hogan_close(). */
-		PTOK(pthread_mutex_lock(&sc->q_mtx));
-		if (sc->ban_unsaved < seq + 1)
-			sc->ban_unsaved = seq + 1;
-		PTOK(pthread_mutex_unlock(&sc->q_mtx));
+		PTOK(pthread_mutex_lock(&sc->q.mtx));
+		if (sc->q.ban_unsaved < seq + 1)
+			sc->q.ban_unsaved = seq + 1;
+		PTOK(pthread_mutex_unlock(&sc->q.mtx));
 		return 1;
 	}
 	return 0;
@@ -6025,23 +5942,23 @@ static void v_matchproto_(storage_banexport_f)
 	 * safe. */
 	old = NULL;
 	wake = 0;
-	PTOK(pthread_mutex_lock(&sc->q_mtx));
-	queued = sc->q_running;
+	PTOK(pthread_mutex_lock(&sc->q.mtx));
+	queued = sc->q.running;
 	if (queued) {
-		if (sc->q_bans != NULL && sc->q_bans->u.bans.bound > r->u.bans.bound) {
+		if (sc->q.bans != NULL && sc->q.bans->u.bans.bound > r->u.bans.bound) {
 			old = r;
 		} else {
-			old = sc->q_bans;
+			old = sc->q.bans;
 			if (old != NULL) {
-				VTAILQ_REMOVE(&sc->queue, old, list);
-				sc->q_len--;
-				sc->q_items--;
+				VTAILQ_REMOVE(&sc->q.list, old, list);
+				sc->q.len--;
+				sc->q.items--;
 			}
-			sc->q_bans = r;
+			sc->q.bans = r;
 			wake = hogan_enqueue_locked(sc, r);
 		}
 	}
-	PTOK(pthread_mutex_unlock(&sc->q_mtx));
+	PTOK(pthread_mutex_unlock(&sc->q.mtx));
 	hogan_wake(sc, wake);
 	if (old != NULL) {
 		HSTAT_ADD(sc, c_ban_export_skip, 1);
@@ -6055,23 +5972,23 @@ static void v_matchproto_(storage_banexport_f)
 	 * nothing reaches this today. bans_mtx keeps to the writer's rule
 	 * that an export is written only after every export taken before
 	 * it, so an older list cannot land on a newer one's deletes. */
-	PTOK(pthread_mutex_lock(&sc->bans_mtx));
-	PTOK(pthread_mutex_lock(&sc->q_mtx));
+	PTOK(pthread_mutex_lock(&sc->q.bans_mtx));
+	PTOK(pthread_mutex_lock(&sc->q.mtx));
 	take = hogan_bans_take(sc, r);
-	PTOK(pthread_mutex_unlock(&sc->q_mtx));
+	PTOK(pthread_mutex_unlock(&sc->q.mtx));
 	if (take) {
 		wb = rocksdb_writebatch_create();
 		hogan_wb_bans(sc, wb, r);
 		rocksdb_write(sc->db, sc->wopt_sync, wb, &err);
 		rocksdb_writebatch_destroy(wb);
 		if (err == NULL) {
-			PTOK(pthread_mutex_lock(&sc->q_mtx));
-			if (sc->ban_unsaved != 0 && sc->ban_unsaved <= r->u.bans.bound)
-				sc->ban_unsaved = 0;
-			PTOK(pthread_mutex_unlock(&sc->q_mtx));
+			PTOK(pthread_mutex_lock(&sc->q.mtx));
+			if (sc->q.ban_unsaved != 0 && sc->q.ban_unsaved <= r->u.bans.bound)
+				sc->q.ban_unsaved = 0;
+			PTOK(pthread_mutex_unlock(&sc->q.mtx));
 		}
 	}
-	PTOK(pthread_mutex_unlock(&sc->bans_mtx));
+	PTOK(pthread_mutex_unlock(&sc->q.bans_mtx));
 	if (!take || err != NULL)
 		HSTAT_ADD(sc, c_ban_export_skip, 1);
 	else
@@ -6143,13 +6060,13 @@ static void hogan_load_bans_read(struct hogan_sc *sc)
 	struct ban *b;
 
 	Lck_Lock(&ban_mtx);
-	sc->load_ban = VTAILQ_FIRST(&ban_head);
-	CHECK_OBJ_NOTNULL(sc->load_ban, BAN_MAGIC);
-	sc->load_ban_t = BAN_Time(sc->load_ban);
-	sc->load_pending_t = 0.0;
+	sc->load.load_ban = VTAILQ_FIRST(&ban_head);
+	CHECK_OBJ_NOTNULL(sc->load.load_ban, BAN_MAGIC);
+	sc->load.load_ban_t = BAN_Time(sc->load.load_ban);
+	sc->load.load_pending_t = 0.0;
 	VTAILQ_FOREACH (b, &ban_head, list) {
 		if (!(b->flags & BANS_FLAG_COMPLETED)) {
-			sc->load_pending_t = BAN_Time(b);
+			sc->load.load_pending_t = BAN_Time(b);
 			break;
 		}
 	}
@@ -6185,7 +6102,7 @@ static int hogan_db_clear(struct hogan_sc *sc, uint64_t lo, uint64_t hi, const c
 	unsigned	      u;
 
 	assert(lo < hi);
-	assert(hi <= sc->load_hi);
+	assert(hi <= sc->load.load_hi);
 	hogan_key(lo, lok);
 	hogan_key(hi, hik);
 	wb = rocksdb_writebatch_create();
@@ -6203,7 +6120,7 @@ static int hogan_db_clear(struct hogan_sc *sc, uint64_t lo, uint64_t hi, const c
 	}
 	fprintf(
 	    stderr, "hogan: %s, deleted ids %ju to %ju\n", why, (uintmax_t)lo, (uintmax_t)(hi - 1));
-	__atomic_add_fetch(&sc->del_seq, 1, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&sc->disk.del_seq, 1, __ATOMIC_RELAXED);
 	return 1;
 }
 
@@ -6223,10 +6140,10 @@ static int hogan_load_delete_flush(struct hogan_sc *sc, rocksdb_writebatch_t **w
 		fprintf(stderr, "hogan: loader deleting %u rejected ids failed: %s\n", *nids, err);
 		rocksdb_free(err);
 		HSTAT_ADD(sc, c_persist_fail, *nids);
-		sc->tag_load_failed = 1;
+		sc->load.tag_load_failed = 1;
 		return 0;
 	}
-	__atomic_add_fetch(&sc->del_seq, *nids, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&sc->disk.del_seq, *nids, __ATOMIC_RELAXED);
 	HSTAT_ADD(sc, c_delete, *nids);
 	rocksdb_writebatch_destroy(wb);
 	*wbp = rocksdb_writebatch_create();
@@ -6288,7 +6205,7 @@ static int hogan_load_iter_ok(struct hogan_sc *sc, rocksdb_iterator_t *it, const
 		return 1;
 	fprintf(stderr, "hogan: loader %s scan failed: %s\n", which, err);
 	rocksdb_free(err);
-	sc->tag_load_failed = 1;
+	sc->load.tag_load_failed = 1;
 	return 0;
 }
 
@@ -6322,9 +6239,9 @@ static const uint8_t *hogan_load_usable(struct hogan_sc *sc, uint64_t id,
 	vary = hogan_fixed_parse(fv, fvl, f, &digests, ntags);
 	if (vary == NULL)
 		return NULL;
-	PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
+	PTOK(pthread_mutex_lock(&sc->tags.view_mtx));
 	stale = hogan_tag_digests_stale_locked(sc, id, digests, *ntags);
-	PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
+	PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));
 	if (stale)
 		return NULL;
 	*ban = BAN_FindBan(m->ban_t);
@@ -6358,10 +6275,10 @@ static uint64_t hogan_load_cut(struct hogan_sc *sc, vtim_real t_now, uint64_t *d
 	int		     have_f;
 
 	*dropped = 0;
-	if (sc->cap_objects == 0 && sc->cap_disk == 0)
+	if (sc->cfg.cap_objects == 0 && sc->cfg.cap_disk == 0)
 		return 0;
-	assert(sc->load_hi > 0);
-	hogan_key(sc->load_hi - 1, key);
+	assert(sc->load.load_hi > 0);
+	hogan_key(sc->load.load_hi - 1, key);
 	it = rocksdb_create_iterator_cf(sc->db, sc->ropt, sc->cf_meta);
 	fit = rocksdb_create_iterator_cf(sc->db, sc->ropt, sc->cf_fixed);
 	rocksdb_iter_seek_for_prev(fit, key, sizeof key);
@@ -6393,8 +6310,8 @@ static uint64_t hogan_load_cut(struct hogan_sc *sc, vtim_real t_now, uint64_t *d
 			continue;
 		n++;
 		bytes += hogan_fixed_charge(&f, fvl);
-		if ((sc->cap_objects > 0 && n > sc->cap_objects) ||
-		    (sc->cap_disk > 0 && bytes > sc->live_target)) {
+		if ((sc->cfg.cap_objects > 0 && n > sc->cfg.cap_objects) ||
+		    (sc->cfg.cap_disk > 0 && bytes > sc->cfg.live_target)) {
 			cut = id + 1;
 			(*dropped)++;
 		}
@@ -6421,22 +6338,22 @@ static int hogan_load_queue(struct hogan_sc *sc, struct hogan_rec *r)
 {
 	int wake;
 
-	PTOK(pthread_mutex_lock(&sc->q_mtx));
-	AN(sc->q_running);
-	if (sc->q_failing && sc->q_len > HOGAN_LOAD_QUEUE) {
-		PTOK(pthread_mutex_unlock(&sc->q_mtx));
+	PTOK(pthread_mutex_lock(&sc->q.mtx));
+	AN(sc->q.running);
+	if (sc->q.failing && sc->q.len > HOGAN_LOAD_QUEUE) {
+		PTOK(pthread_mutex_unlock(&sc->q.mtx));
 		return 0;
 	}
 	wake = hogan_enqueue_locked(sc, r);
 	/* The writer broadcasts q_done when a write first fails. */
-	while (sc->q_len > HOGAN_LOAD_QUEUE && !sc->q_failing) {
+	while (sc->q.len > HOGAN_LOAD_QUEUE && !sc->q.failing) {
 		if (wake) {
-			PTOK(pthread_cond_signal(&sc->q_work));
+			PTOK(pthread_cond_signal(&sc->q.work));
 			wake = 0;
 		}
-		PTOK(pthread_cond_wait(&sc->q_done, &sc->q_mtx));
+		PTOK(pthread_cond_wait(&sc->q.done, &sc->q.mtx));
 	}
-	PTOK(pthread_mutex_unlock(&sc->q_mtx));
+	PTOK(pthread_mutex_unlock(&sc->q.mtx));
 	hogan_wake(sc, wake);
 	return 1;
 }
@@ -6478,16 +6395,16 @@ static int hogan_restore_one(struct worker *wrk, struct hogan_sc *sc, uint64_t i
 	 * object. If the record cannot be allocated or queued, the object
 	 * stays at its saved ban. Queued before HSH_Insert(), so that any
 	 * event for the object queues after it. */
-	if (ban_t >= sc->load_pending_t && ban_t < sc->load_ban_t) {
+	if (ban_t >= sc->load.load_pending_t && ban_t < sc->load.load_ban_t) {
 		ALLOC_OBJ(r, HOGAN_REC_MAGIC);
 		if (r != NULL) {
 			r->kind = HR_META;
 			r->id = id;
 			r->u.meta = *m;
-			r->u.meta.ban_t = sc->load_ban_t;
+			r->u.meta.ban_t = sc->load.load_ban_t;
 			if (hogan_load_queue(sc, r)) {
-				ban = sc->load_ban;
-				ban_t = sc->load_ban_t;
+				ban = sc->load.load_ban;
+				ban_t = sc->load.load_ban_t;
 				*moved = 1;
 			} else
 				FREE_OBJ(r);
@@ -6532,8 +6449,8 @@ static int hogan_restore_one(struct worker *wrk, struct hogan_sc *sc, uint64_t i
 	HSTAT_ADD(sc, g_stub, 1);
 	HSTAT_ADD(sc, g_objects, 1);
 	HSTAT_ADD(sc, g_live_bytes, ho->charged);
-	(void)__atomic_add_fetch(&sc->rec_objects, 1, __ATOMIC_RELAXED);
-	(void)__atomic_add_fetch(&sc->rec_bytes, ho->charged, __ATOMIC_RELAXED);
+	(void)__atomic_add_fetch(&sc->disk.rec_objects, 1, __ATOMIC_RELAXED);
+	(void)__atomic_add_fetch(&sc->disk.rec_bytes, ho->charged, __ATOMIC_RELAXED);
 	oc->refcnt++;
 	HSH_Insert(wrk, f.digest, oc, ban);
 	AN(oc->ban);
@@ -6559,36 +6476,36 @@ static unsigned hogan_load_scan_why(const struct hogan_sc *sc, char *why, size_t
 	const char *s = NULL;
 	unsigned    r;
 
-	if (sc->cap_objects == 0 && sc->cap_disk == 0) {
+	if (sc->cfg.cap_objects == 0 && sc->cfg.cap_disk == 0) {
 		s = "off: no objects= or disk=";
 		r = HOGAN_SCAN_OFF;
-	} else if (sc->closed_state == HOGAN_CLOSED_NONE) {
+	} else if (sc->load.closed_state == HOGAN_CLOSED_NONE) {
 		s = "ran: no figures from a clean stop";
 		r = HOGAN_SCAN_NONE;
-	} else if (sc->closed_state == HOGAN_CLOSED_BAD) {
+	} else if (sc->load.closed_state == HOGAN_CLOSED_BAD) {
 		s = "ran: the figures of the last stop are unreadable";
 		r = HOGAN_SCAN_BAD;
-	} else if (sc->closed_state == HOGAN_CLOSED_UNCLEAN) {
+	} else if (sc->load.closed_state == HOGAN_CLOSED_UNCLEAN) {
 		s = "ran: the last stop was not clean";
 		r = HOGAN_SCAN_BAD;
-	} else if (sc->closed_state == HOGAN_CLOSED_CHANGED) {
+	} else if (sc->load.closed_state == HOGAN_CLOSED_CHANGED) {
 		s = "ran: the store was written after the figures of the "
 		    "last clean stop";
 		r = HOGAN_SCAN_BAD;
 	} else {
-		assert(sc->closed_state == HOGAN_CLOSED_OK);
-		r = (sc->cap_objects > 0 && sc->closed_objects > sc->cap_objects) ||
-			(sc->cap_disk > 0 && sc->closed_bytes > sc->live_target)
+		assert(sc->load.closed_state == HOGAN_CLOSED_OK);
+		r = (sc->cfg.cap_objects > 0 && sc->load.closed_objects > sc->cfg.cap_objects) ||
+			(sc->cfg.cap_disk > 0 && sc->load.closed_bytes > sc->cfg.live_target)
 		    ? HOGAN_SCAN_OVER
 		    : HOGAN_SCAN_SKIP;
 		AN(snprintf(why, len,
 		       "%s: at most %ju objects and %ju bytes "
 		       "at the last clean stop, %s objects=%ju and a live target "
 		       "of %ju bytes for disk=%ju (0 is off)",
-		       r == HOGAN_SCAN_SKIP ? "skipped" : "ran", (uintmax_t)sc->closed_objects,
-		       (uintmax_t)sc->closed_bytes, r == HOGAN_SCAN_SKIP ? "within" : "over",
-		       (uintmax_t)sc->cap_objects, (uintmax_t)sc->live_target,
-		       (uintmax_t)sc->cap_disk) > 0);
+		       r == HOGAN_SCAN_SKIP ? "skipped" : "ran", (uintmax_t)sc->load.closed_objects,
+		       (uintmax_t)sc->load.closed_bytes, r == HOGAN_SCAN_SKIP ? "within" : "over",
+		       (uintmax_t)sc->cfg.cap_objects, (uintmax_t)sc->cfg.live_target,
+		       (uintmax_t)sc->cfg.cap_disk) > 0);
 	}
 	if (s != NULL)
 		AN(snprintf(why, len, "%s", s) > 0);
@@ -6628,7 +6545,7 @@ static void *hogan_loader(struct worker *wrk, void *priv)
 	cut = capped = 0;
 	if (scan != HOGAN_SCAN_OFF && scan != HOGAN_SCAN_SKIP)
 		cut = hogan_load_cut(sc, t_now, &capped);
-	if (sc->tag_load_failed) {
+	if (sc->load.tag_load_failed) {
 		rocksdb_writebatch_destroy(delete_wb);
 		goto loader_done;
 	}
@@ -6638,9 +6555,10 @@ static void *hogan_loader(struct worker *wrk, void *priv)
 			fprintf(stderr,
 			    "hogan: dropped the %ju oldest objects "
 			    "to fit objects=%ju and disk=%ju (0 is off)\n",
-			    (uintmax_t)capped, (uintmax_t)sc->cap_objects, (uintmax_t)sc->cap_disk);
+			    (uintmax_t)capped, (uintmax_t)sc->cfg.cap_objects,
+			    (uintmax_t)sc->cfg.cap_disk);
 		} else {
-			sc->tag_load_failed = 1;
+			sc->load.tag_load_failed = 1;
 			rocksdb_writebatch_destroy(delete_wb);
 			goto loader_done;
 		}
@@ -6674,8 +6592,9 @@ static void *hogan_loader(struct worker *wrk, void *priv)
 		 * is enough to tell. The rest of the range goes in one
 		 * batch rather than one write per object. */
 		if (chk == HRC_FORMAT) {
-			if (!hogan_db_clear(sc, id, sc->load_hi, "records in another format")) {
-				sc->tag_load_failed = 1;
+			if (!hogan_db_clear(
+				sc, id, sc->load.load_hi, "records in another format")) {
+				sc->load.tag_load_failed = 1;
 				delete_failed = 1;
 				break;
 			}
@@ -6753,11 +6672,11 @@ static void *hogan_loader(struct worker *wrk, void *priv)
 loader_done:
 	/* What it could not read or delete stays on disk for the next start
 	 * to trip over again. */
-	if (sc->tag_load_failed)
+	if (sc->load.tag_load_failed)
 		hogan_unclean(sc, "the loader could not read or clean the store");
 	/* load_ban may be retired once BAN_Compile() lets go of the ban
 	 * list. */
-	sc->load_ban = NULL;
+	sc->load.load_ban = NULL;
 	Pool_Sumstat(wrk);
 	/* c_restored is also the test harness's startup completion signal. */
 	HSTAT_ADD(sc, c_restore_newest, moved);
@@ -6782,523 +6701,7 @@ loader_done:
 	return NULL;
 }
 
-/*--------------------------------------------------------------------
- * The marker. HOGAN_MARKER is in the database directory from before
- * hogan's first write of a run until a clean stop removes it, and a stop
- * is clean only once everything the run wrote is on stable storage (see
- * hogan_close()). A start that finds it knows the run before ended some
- * other way: a crash, kill -9, a panic, power loss, or a stop that lost
- * writes. That run's queued deletes, metadata updates and bans may be
- * missing from disk, and restoring the store could bring back an object a
- * purge, a ban or an eviction had removed. The start empties the store
- * instead.
- *
- * Emptying renames every file except the info LOGs into a new directory,
- * and a thread deletes such directories while the cache runs. Start-up
- * then costs one rename per file, whatever the bytes: unlinking tens of GB
- * first could keep the child from answering the manager within
- * cli_timeout. RocksDB skips every name it cannot parse as one of its own
- * files, so it never sees the marker or those directories. The LOGs hold
- * no cache data and say what RocksDB saw before the stop.
- *
- * The marker also says that every object id the run issued is below a
- * bound, so that an emptied store carries on above it: object ids and
- * purge generations share one sequence, and a number that clients or
- * audits have seen is not given to a new object.
- */
-#define HOGAN_MARKER	 "hogan.open"
-#define HOGAN_MARKER_NEW "hogan.open.new"
-#define HOGAN_WIPED	 "hogan-wiped."
-/* How far past next_id the marker's bound is put: each emptied store skips
- * this many ids, and a run rewrites the marker once per this many. */
-#define HOGAN_ID_PROMISE ((uint64_t)1 << 32)
-
-static uint64_t hogan_id_bound(uint64_t id, uint64_t n)
-{
-
-	return id > UINT64_MAX - n ? UINT64_MAX : id + n;
-}
-
-/* A new file renamed over the old one, so that a crash leaves one or the
- * other whole. Returns 0 or an errno. */
-static int hogan_marker_write(const struct hogan_sc *sc, uint64_t below)
-{
-	char	buf[64];
-	ssize_t w;
-	int	fd, l, e = 0;
-
-	l = snprintf(buf, sizeof buf, "hogan store open; ids below %ju\n", (uintmax_t)below);
-	assert(l > 0 && (size_t)l < sizeof buf);
-	fd = openat(sc->dir_fd, HOGAN_MARKER_NEW, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-	if (fd < 0)
-		return errno;
-	errno = 0;
-	w = write(fd, buf, (size_t)l);
-	if (w != l)
-		e = errno != 0 ? errno : EIO;
-	else if (fsync(fd) != 0)
-		e = errno;
-	if (close(fd) != 0 && e == 0)
-		e = errno;
-	if (e == 0 && renameat(sc->dir_fd, HOGAN_MARKER_NEW, sc->dir_fd, HOGAN_MARKER) != 0)
-		e = errno;
-	if (e == 0 && fsync(sc->dir_fd) != 0)
-		e = errno;
-	return e;
-}
-
-/* Whether the marker is there, and its bound in *below, 0 if it cannot be
- * read. A marker that cannot be read still counts. */
-static int hogan_marker_read(const struct hogan_sc *sc, uint64_t *below)
-{
-	char	  buf[64], *p, *end;
-	ssize_t	  n;
-	uintmax_t u;
-	int	  fd;
-
-	*below = 0;
-	fd = openat(sc->dir_fd, HOGAN_MARKER, O_RDONLY | O_CLOEXEC);
-	if (fd < 0)
-		return errno != ENOENT;
-	n = read(fd, buf, sizeof buf - 1);
-	AZ(close(fd));
-	if (n <= 0)
-		return 1;
-	buf[n] = '\0';
-	p = strstr(buf, "ids below ");
-	if (p == NULL)
-		return 1;
-	p += strlen("ids below ");
-	errno = 0;
-	u = strtoumax(p, &end, 10);
-	if (errno == 0 && end != p && *end == '\n')
-		*below = u;
-	return 1;
-}
-
-/* With tag_order_mtx held, before n more ids are issued. */
-static void hogan_id_promise_locked(struct hogan_sc *sc, uint64_t n)
-{
-	uint64_t want;
-	int	 e = 0;
-
-	if (sc->id_promised - sc->next_id >= n)
-		return;
-	want = hogan_id_bound(hogan_id_bound(sc->next_id, n), HOGAN_ID_PROMISE);
-	PTOK(pthread_mutex_lock(&sc->marker_mtx));
-	if (!sc->marker_gone)
-		e = hogan_marker_write(sc, want);
-	PTOK(pthread_mutex_unlock(&sc->marker_mtx));
-	sc->id_promised = want;
-	if (e != 0)
-		fprintf(stderr,
-		    "hogan: cannot raise the id bound in %s/%s: "
-		    "%s; if the store is emptied after a crash, object ids "
-		    "may repeat\n",
-		    sc->path, HOGAN_MARKER, strerror(e));
-}
-
-/* Something this run wrote may not be on disk: the marker must stay, and
- * the next start empties the store. After a clean stop has removed the
- * marker, the writes left are each synchronous (wopt_sync), so only a
- * failed one gets here; it puts the marker back. */
-static void hogan_unclean(struct hogan_sc *sc, const char *why)
-{
-	int first, gone, e = 0;
-
-	PTOK(pthread_mutex_lock(&sc->marker_mtx));
-	first = !sc->unclean;
-	sc->unclean = 1;
-	gone = sc->marker_gone;
-	if (gone) {
-		e = hogan_marker_write(sc, sc->id_promised);
-		if (e == 0)
-			sc->marker_gone = 0;
-	}
-	PTOK(pthread_mutex_unlock(&sc->marker_mtx));
-	sc->stats->g_unclean = 1;
-	if (first)
-		fprintf(stderr, "hogan: %s; the next start empties the store\n", why);
-	if (e != 0)
-		fprintf(stderr,
-		    "hogan: cannot put back %s/%s: %s; the next "
-		    "start may restore a store that lacks this write\n",
-		    sc->path, HOGAN_MARKER, strerror(e));
-}
-
-/* hogan_close(), once nothing is left to write but what Vinyl frees
- * later. */
-static void hogan_marker_remove(struct hogan_sc *sc)
-{
-	int e = 0, unclean;
-
-	PTOK(pthread_mutex_lock(&sc->marker_mtx));
-	unclean = sc->unclean;
-	if (!unclean) {
-		if (unlinkat(sc->dir_fd, HOGAN_MARKER, 0) != 0)
-			e = errno;
-		/* If this is lost the next start empties a good store, which
-		 * is safe. */
-		else if (fsync(sc->dir_fd) != 0)
-			e = errno;
-		sc->marker_gone = 1;
-	}
-	PTOK(pthread_mutex_unlock(&sc->marker_mtx));
-	if (unclean)
-		fprintf(stderr,
-		    "hogan: stopped, but not cleanly; the next "
-		    "start empties the store\n");
-	else if (e != 0)
-		fprintf(stderr,
-		    "hogan: stopped cleanly, but removing %s/%s: "
-		    "%s\n",
-		    sc->path, HOGAN_MARKER, strerror(e));
-	else
-		fprintf(stderr,
-		    "hogan: stopped cleanly; the next start "
-		    "restores the store\n");
-}
-
-/*--------------------------------------------------------------------
- * HOGAN_CLOSED: what a clean stop left on disk, for the next start to skip
- * the capacity scan when it fits objects= and disk=. It holds rec_objects
- * and rec_bytes, which are at least what the scan would count: the scan
- * counts objects that have a fixed record, and those are written only by
- * saves and removed only by deletes, each of which the writer counts once
- * it is written (see hogan_free_delete() for the rest). It also holds
- * RocksDB's latest sequence number, which every write of a later run
- * moves on, so the figures are used only for the store they describe.
- *
- * Written only after a clean stop's last write and flush, while the marker
- * is still there: a crash before the marker goes empties the store, file
- * and all. A start removes it before its first write, although the
- * sequence number would turn it away anyway. Figures that are missing,
- * unreadable or turned away only cost the scan.
- */
-#define HOGAN_CLOSED	 "hogan.closed"
-#define HOGAN_CLOSED_NEW "hogan.closed.new"
-#define HOGAN_CLOSED_FMT "hogan store stopped cleanly; sequence %ju; objects %ju; bytes %ju\n"
-
-/* Reads one number and the text after it, which must follow at once. */
-static int hogan_closed_num(const char **pp, uint64_t *u, const char *after)
-{
-	const char *p = *pp;
-	char	   *end;
-	uintmax_t   v;
-
-	if (*p < '0' || *p > '9')
-		return 0;
-	errno = 0;
-	v = strtoumax(p, &end, 10);
-	if (errno != 0 || strncmp(end, after, strlen(after)))
-		return 0;
-	*u = v;
-	*pp = end + strlen(after);
-	return 1;
-}
-
-/* In hogan_store_open(), when the marker was not there. */
-static void hogan_closed_read(struct hogan_sc *sc)
-{
-	static const char head[] = "hogan store stopped cleanly; sequence ";
-	char		  buf[160];
-	const char	 *p;
-	ssize_t		  n;
-	int		  fd;
-
-	fd = openat(sc->dir_fd, HOGAN_CLOSED, O_RDONLY | O_CLOEXEC);
-	if (fd < 0) {
-		sc->closed_state = errno == ENOENT ? HOGAN_CLOSED_NONE : HOGAN_CLOSED_BAD;
-		return;
-	}
-	n = read(fd, buf, sizeof buf - 1);
-	AZ(close(fd));
-	sc->closed_state = HOGAN_CLOSED_BAD;
-	if (n <= 0)
-		return;
-	buf[n] = '\0';
-	if ((size_t)n != strlen(buf) || strncmp(buf, head, sizeof head - 1))
-		return;
-	p = buf + sizeof head - 1;
-	if (hogan_closed_num(&p, &sc->closed_seq, "; objects ") &&
-	    hogan_closed_num(&p, &sc->closed_objects, "; bytes ") &&
-	    hogan_closed_num(&p, &sc->closed_bytes, "\n") && *p == '\0')
-		sc->closed_state = HOGAN_CLOSED_OK;
-}
-
-/* hogan_close(), after the last write of the run and before the marker
- * goes. A file that cannot be written leaves none, or one an earlier run
- * left after its start failed to remove it, which the sequence number
- * turns away. */
-static void hogan_closed_write(struct hogan_sc *sc)
-{
-	char	buf[160];
-	ssize_t w;
-	int	fd, l, e = 0, unclean;
-
-	PTOK(pthread_mutex_lock(&sc->marker_mtx));
-	unclean = sc->unclean;
-	PTOK(pthread_mutex_unlock(&sc->marker_mtx));
-	if (unclean)
-		return;
-	l = snprintf(buf, sizeof buf, HOGAN_CLOSED_FMT,
-	    (uintmax_t)rocksdb_get_latest_sequence_number(sc->db),
-	    (uintmax_t)__atomic_load_n(&sc->rec_objects, __ATOMIC_RELAXED),
-	    (uintmax_t)__atomic_load_n(&sc->rec_bytes, __ATOMIC_RELAXED));
-	assert(l > 0 && (size_t)l < sizeof buf);
-	fd = openat(sc->dir_fd, HOGAN_CLOSED_NEW, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-	if (fd < 0)
-		e = errno;
-	else {
-		errno = 0;
-		w = write(fd, buf, (size_t)l);
-		if (w != l)
-			e = errno != 0 ? errno : EIO;
-		else if (fsync(fd) != 0)
-			e = errno;
-		if (close(fd) != 0 && e == 0)
-			e = errno;
-		if (e == 0 && renameat(sc->dir_fd, HOGAN_CLOSED_NEW, sc->dir_fd, HOGAN_CLOSED) != 0)
-			e = errno;
-		if (e == 0 && fsync(sc->dir_fd) != 0)
-			e = errno;
-	}
-	if (e != 0)
-		fprintf(stderr,
-		    "hogan: writing %s/%s: %s; the next start with "
-		    "objects= or disk= runs the capacity scan\n",
-		    sc->path, HOGAN_CLOSED, strerror(e));
-}
-
-static int hogan_wipe_moves(const char *name)
-{
-
-	if (!strcmp(name, ".") || !strcmp(name, "..") || !strcmp(name, HOGAN_MARKER) ||
-	    !strcmp(name, HOGAN_MARKER_NEW))
-		return 0;
-	return strcmp(name, "LOG") != 0 && strncmp(name, "LOG.old.", 8) != 0;
-}
-
-/* Moves every file of the old store into a new directory for
- * hogan_wiper(), and returns how many it moved. Directories stay: RocksDB
- * makes none here, and a mount point's lost+found is not ours to move. */
-static unsigned hogan_wipe_move(struct hogan_sc *sc)
-{
-	struct dirent *de;
-	struct stat    st;
-	DIR	      *dir;
-	char	      *sub;
-	size_t	       l;
-	unsigned       n = 0, moved;
-	int	       sfd;
-
-	l = strlen(sc->path) + sizeof "/" HOGAN_WIPED "XXXXXX";
-	sub = malloc(l);
-	AN(sub);
-	AN(snprintf(sub, l, "%s/%sXXXXXX", sc->path, HOGAN_WIPED) > 0);
-	if (mkdtemp(sub) == NULL) {
-		fprintf(stderr, "hogan: mkdtemp(%s): %s\n", sub, strerror(errno));
-		WRONG("hogan: cannot empty the store");
-	}
-	sfd = open(sub, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-	if (sfd < 0) {
-		fprintf(stderr, "hogan: open(%s): %s\n", sub, strerror(errno));
-		WRONG("hogan: cannot empty the store");
-	}
-	/* A rename while the directory is being read can make readdir()
-	 * skip an entry, so it is read again until nothing is moved. */
-	do {
-		moved = 0;
-		dir = opendir(sc->path);
-		if (dir == NULL) {
-			fprintf(stderr, "hogan: opendir(%s): %s\n", sc->path, strerror(errno));
-			WRONG("hogan: cannot empty the store");
-		}
-		/* An error reading the directory must not pass for its end:
-		 * the old store would then be opened as it is. */
-		for (errno = 0; (de = readdir(dir)) != NULL; errno = 0) {
-			if (!hogan_wipe_moves(de->d_name))
-				continue;
-			if (fstatat(sc->dir_fd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
-				if (errno == ENOENT)
-					continue;
-				fprintf(stderr, "hogan: stat %s/%s: %s\n", sc->path, de->d_name,
-				    strerror(errno));
-				WRONG("hogan: cannot empty the store");
-			}
-			if (S_ISDIR(st.st_mode))
-				continue;
-			if (renameat(sc->dir_fd, de->d_name, sfd, de->d_name) != 0) {
-				fprintf(stderr, "hogan: moving %s/%s to %s: %s\n", sc->path,
-				    de->d_name, sub, strerror(errno));
-				WRONG("hogan: cannot empty the store");
-			}
-			moved++;
-		}
-		if (errno != 0) {
-			fprintf(stderr, "hogan: reading %s: %s\n", sc->path, strerror(errno));
-			WRONG("hogan: cannot empty the store");
-		}
-		AZ(closedir(dir));
-		n += moved;
-	} while (moved > 0);
-	/* Not fatal: the marker stays until a clean stop, so a start after
-	 * moves that were lost empties the store again. */
-	if (fsync(sfd) != 0 || fsync(sc->dir_fd) != 0)
-		fprintf(
-		    stderr, "hogan: syncing %s after emptying it: %s\n", sc->path, strerror(errno));
-	AZ(close(sfd));
-	free(sub);
-	return n;
-}
-
-/* Calls f for each directory of moved files, with its descriptor. */
-static void hogan_wipe_each(struct hogan_sc *sc, void (*f)(struct hogan_sc *, int, const char *))
-{
-	struct dirent *de;
-	struct stat    st;
-	DIR	      *dir;
-	int	       fd;
-
-	dir = opendir(sc->path);
-	if (dir == NULL)
-		return;
-	while ((de = readdir(dir)) != NULL) {
-		if (strncmp(de->d_name, HOGAN_WIPED, strlen(HOGAN_WIPED)) ||
-		    fstatat(sc->dir_fd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 ||
-		    !S_ISDIR(st.st_mode))
-			continue;
-		fd = openat(sc->dir_fd, de->d_name, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-		if (fd < 0)
-			continue;
-		f(sc, fd, de->d_name);
-		/* f closes fd. */
-		if (__atomic_load_n(&sc->wiper_stop, __ATOMIC_ACQUIRE))
-			break;
-	}
-	AZ(closedir(dir));
-}
-
-static void hogan_wipe_count_dir(struct hogan_sc *sc, int fd, const char *name)
-{
-	struct dirent *de;
-	struct stat    st;
-	DIR	      *dir;
-
-	(void)name;
-	dir = fdopendir(fd);
-	AN(dir);
-	while ((de = readdir(dir)) != NULL) {
-		if (fstatat(fd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 || S_ISDIR(st.st_mode))
-			continue;
-		sc->wipe_files++;
-	}
-	AZ(closedir(dir));
-}
-
-static void hogan_wipe_dir(struct hogan_sc *sc, int fd, const char *name)
-{
-	struct dirent *de;
-	struct stat    st;
-	DIR	      *dir;
-
-	dir = fdopendir(fd);
-	AN(dir);
-	while ((de = readdir(dir)) != NULL) {
-		if (__atomic_load_n(&sc->wiper_stop, __ATOMIC_ACQUIRE))
-			break;
-		if (fstatat(fd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 || S_ISDIR(st.st_mode))
-			continue;
-		if (unlinkat(fd, de->d_name, 0) != 0) {
-			fprintf(stderr, "hogan: deleting %s/%s/%s: %s\n", sc->path, name,
-			    de->d_name, strerror(errno));
-			continue;
-		}
-		if (sc->wipe_files > 0)
-			sc->stats->g_wipe_files = --sc->wipe_files;
-	}
-	AZ(closedir(dir));
-	/* Fails while files remain, after a stop or an error: the next
-	 * start carries on. */
-	(void)unlinkat(sc->dir_fd, name, AT_REMOVEDIR);
-}
-
-/* Deletes what earlier wipes moved aside, while the cache runs. */
-static void *hogan_wiper(void *priv)
-{
-	struct hogan_sc *sc;
-	vtim_mono	 t0;
-	uint64_t	 files;
-
-	CAST_OBJ_NOTNULL(sc, priv, HOGAN_SC_MAGIC);
-	(void)pthread_setname_np(pthread_self(), "hogan-wipe");
-	t0 = VTIM_mono();
-	files = sc->wipe_files;
-	hogan_wipe_each(sc, hogan_wipe_dir);
-	fprintf(stderr,
-	    "hogan: deleted %ju of %ju files of an emptied store "
-	    "in %.3f s\n",
-	    (uintmax_t)(files - sc->wipe_files), (uintmax_t)files, VTIM_mono() - t0);
-	return NULL;
-}
-
-/* In hogan_open(), before RocksDB opens the directory. */
-static void hogan_store_open(struct hogan_sc *sc)
-{
-	vtim_mono t0;
-	uint64_t  below;
-	unsigned  n;
-	int	  marker;
-
-	sc->dir_fd = open(sc->path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-	if (sc->dir_fd < 0) {
-		fprintf(stderr, "hogan: open(%s): %s\n", sc->path, strerror(errno));
-		WRONG("hogan: cannot open the database directory");
-	}
-	/* RocksDB's own lock is taken only at its open, after a wipe would
-	 * have moved the files of another child still using them. */
-	if (flock(sc->dir_fd, LOCK_EX | LOCK_NB) != 0) {
-		fprintf(stderr, "hogan: %s is in use by another process: %s\n", sc->path,
-		    strerror(errno));
-		WRONG("hogan: the database directory is in use");
-	}
-	PTOK(pthread_mutex_init(&sc->marker_mtx, NULL));
-	marker = hogan_marker_read(sc, &below);
-	if (marker)
-		sc->closed_state = HOGAN_CLOSED_UNCLEAN;
-	else
-		hogan_closed_read(sc);
-	if (unlinkat(sc->dir_fd, HOGAN_CLOSED, 0) != 0 && errno != ENOENT)
-		fprintf(
-		    stderr, "hogan: removing %s/%s: %s\n", sc->path, HOGAN_CLOSED, strerror(errno));
-	if (marker
-#ifdef HOGAN_DEBUG
-	    && !sc->test_restore_unclean
-#endif
-	) {
-		t0 = VTIM_mono();
-		n = hogan_wipe_move(sc);
-		sc->wiped = 1;
-		sc->wipe_next_id = below;
-		sc->stats->g_unclean_wipe = 1;
-		fprintf(stderr,
-		    "hogan: the last stop was not clean: started "
-		    "with an empty store; %u files moved aside in %.3f s, to "
-		    "be deleted in the background\n",
-		    n, VTIM_mono() - t0);
-		if (below == 0)
-			fprintf(stderr,
-			    "hogan: %s/%s holds no id bound: new "
-			    "object ids may repeat ones issued before\n",
-			    sc->path, HOGAN_MARKER);
-	}
-	hogan_wipe_each(sc, hogan_wipe_count_dir);
-	sc->stats->g_wipe_files = sc->wipe_files;
-	if (sc->wipe_files > 0) {
-		PTOK(pthread_create(&sc->wiper, NULL, hogan_wiper, sc));
-		sc->wiper_started = 1;
-	}
-}
+#include "hogan_files.inc"
 
 /*--------------------------------------------------------------------
  * Opening RocksDB, in the cache process: its background threads would not
@@ -7359,9 +6762,9 @@ static void hogan_open_files(struct hogan_sc *sc)
 		m = 20;
 	if (m > INT_MAX)
 		m = INT_MAX;
-	sc->max_open_files = (int)m;
+	sc->cfg.max_open_files = (int)m;
 
-	dir = opendir(sc->path);
+	dir = opendir(sc->cfg.path);
 	if (dir != NULL) {
 		while ((de = readdir(dir)) != NULL) {
 			l = strlen(de->d_name);
@@ -7376,25 +6779,25 @@ static void hogan_open_files(struct hogan_sc *sc)
 	    "hogan: open file limit %ju (was %ju), RocksDB keeps "
 	    "up to %d table and blob files open, about %ju GB of bodies at "
 	    "memtable=%zu; %u such files now\n",
-	    (uintmax_t)rl.rlim_cur, (uintmax_t)was, sc->max_open_files,
-	    (uintmax_t)((m * sc->memtable) >> 30), sc->memtable, files);
+	    (uintmax_t)rl.rlim_cur, (uintmax_t)was, sc->cfg.max_open_files,
+	    (uintmax_t)((m * sc->cfg.memtable) >> 30), sc->cfg.memtable, files);
 	if (e != 0)
 		fprintf(stderr,
 		    "hogan: warning: cannot raise the open file "
 		    "limit to %ju: %s\n",
 		    (uintmax_t)rl.rlim_max, strerror(e));
-	if (sc->max_open_files < HOGAN_FD_LOW)
+	if (sc->cfg.max_open_files < HOGAN_FD_LOW)
 		fprintf(stderr,
 		    "hogan: warning: open file limit %ju is low "
 		    "for memtable=%zu: past %d files, reads reopen them; raise "
 		    "it (ulimit -n) or memtable=\n",
-		    (uintmax_t)rl.rlim_cur, sc->memtable, sc->max_open_files);
-	if (files > (unsigned)sc->max_open_files)
+		    (uintmax_t)rl.rlim_cur, sc->cfg.memtable, sc->cfg.max_open_files);
+	if (files > (unsigned)sc->cfg.max_open_files)
 		fprintf(stderr,
 		    "hogan: warning: %u table and blob files, more "
 		    "than the %d RocksDB may keep open: reads reopen files; "
 		    "raise the open file limit (ulimit -n)\n",
-		    files, sc->max_open_files);
+		    files, sc->cfg.max_open_files);
 }
 
 /* RocksDB refuses to open with direct I/O on a filesystem without O_DIRECT,
@@ -7403,11 +6806,12 @@ static void hogan_open_files(struct hogan_sc *sc)
  * left out, which is better than a wrong one. */
 static void hogan_open_error(const struct hogan_sc *sc, const char *err)
 {
-	int    both = sc->direct_reads && sc->direct_writes;
+	int    both = sc->cfg.direct_reads && sc->cfg.direct_writes;
 	size_t l;
 
-	if ((!sc->direct_reads && !sc->direct_writes) || strstr(err, "Direct I/O") == NULL) {
-		fprintf(stderr, "hogan: rocksdb_open(%s): %s\n", sc->path, err);
+	if ((!sc->cfg.direct_reads && !sc->cfg.direct_writes) ||
+	    strstr(err, "Direct I/O") == NULL) {
+		fprintf(stderr, "hogan: rocksdb_open(%s): %s\n", sc->cfg.path, err);
 		return;
 	}
 	l = strlen(err);
@@ -7416,60 +6820,16 @@ static void hogan_open_error(const struct hogan_sc *sc, const char *err)
 	fprintf(stderr,
 	    "hogan: rocksdb_open(%s): %.*s (%s: this filesystem "
 	    "needs %s)\n",
-	    sc->path, (int)l, err,
-	    both		   ? "direct_reads=1, direct_writes=1"
-		: sc->direct_reads ? "direct_reads=1"
-				   : "direct_writes=1",
-	    both		   ? "direct_reads=0,direct_writes=0"
-		: sc->direct_reads ? "direct_reads=0"
-				   : "direct_writes=0");
+	    sc->cfg.path, (int)l, err,
+	    both		       ? "direct_reads=1, direct_writes=1"
+		: sc->cfg.direct_reads ? "direct_reads=1"
+				       : "direct_writes=1",
+	    both		       ? "direct_reads=0,direct_writes=0"
+		: sc->cfg.direct_reads ? "direct_reads=0"
+				       : "direct_writes=0");
 }
 
-/* With disk=, the size at which RocksDB starts a new info LOG or MANIFEST:
- * both grow without a bound by default, and both count against disk=. */
-static uint64_t hogan_logsz(uint64_t disk)
-{
-	uint64_t l;
-
-	l = disk / 256;
-	if (l < 1 << 20)
-		l = 1 << 20;
-	if (l > 64 << 20)
-		l = 64 << 20;
-	return l;
-}
-
-/* The size of each write buffer of meta, fixed and tag_gen. */
-static uint64_t hogan_small_memtable(const struct hogan_sc *sc)
-{
-
-	return sc->memtable / sc->small_memtable_div;
-}
-
-/* What an empty database takes, measured: the MANIFEST preallocates 4 MiB;
- * the WAL preallocates 1.1 x the largest write buffer, up to
- * max_total_wal_size (4 x memtable), and the default column family keeps
- * RocksDB's 64 MiB write buffer, so this is 64 MiB at a 16M memtable and
- * 256K at 64K; the info LOG, OPTIONS, CURRENT and IDENTITY took about 100K.
- * The WAL is also in HOGAN_FULL_RATIO, which was measured with it, and in
- * the reserve's WAL part, so the minimum counts it more than once. That
- * margin is kept: the ratio was measured with 200K objects, and a cache of
- * small objects has more SST bytes per live byte.
- *
- * The info LOGs grow later, to the files keep_log_file_num keeps, of
- * hogan_logsz() each. That is left out, since at 4M or more it would
- * refuse small disk= sizes that run. The scans count it once it is there,
- * so it brings saves to a stop sooner; just above the minimum, where there
- * is little room for garbage, it can keep them stopped. */
-static uint64_t hogan_disk_floor(uint64_t memtable)
-{
-	uint64_t wal;
-
-	wal = (memtable > 64 << 20 ? memtable : 64 << 20) / 10 * 11;
-	if (wal > 4 * memtable)
-		wal = 4 * memtable;
-	return (4 << 20) + wal + (256 << 10);
-}
+#include "hogan_disk.inc"
 
 static void hogan_db_open(struct hogan_sc *sc)
 {
@@ -7486,17 +6846,17 @@ static void hogan_db_open(struct hogan_sc *sc)
 	unsigned			u;
 	int				i;
 
-	sc->cache = rocksdb_cache_create_lru(sc->blockcache);
+	sc->cache = rocksdb_cache_create_lru(sc->cfg.blockcache);
 	sc->bbto = rocksdb_block_based_options_create();
 	rocksdb_block_based_options_set_block_cache(sc->bbto, sc->cache);
 	rocksdb_block_based_options_set_cache_index_and_filter_blocks(sc->bbto, 1);
-	if (sc->sst_index == 2)
+	if (sc->cfg.sst_index == 2)
 		rocksdb_block_based_options_set_index_type(
 		    sc->bbto, rocksdb_block_based_table_index_type_two_level_index_search);
-	if (sc->read_filter > 0)
+	if (sc->cfg.read_filter > 0)
 		rocksdb_block_based_options_set_filter_policy(
-		    sc->bbto, rocksdb_filterpolicy_create_bloom_full(sc->read_filter));
-	if (sc->read_pin_l0)
+		    sc->bbto, rocksdb_filterpolicy_create_bloom_full(sc->cfg.read_filter));
+	if (sc->cfg.read_pin_l0)
 		rocksdb_block_based_options_set_pin_l0_filter_and_index_blocks_in_cache(
 		    sc->bbto, 1);
 
@@ -7507,26 +6867,26 @@ static void hogan_db_open(struct hogan_sc *sc)
 	rocksdb_options_set_max_background_jobs(sc->dbopt, 4);
 	/* Setting only one of the two would drop the other to 1
 	 * (GetBGJobLimits()); three compactions is what four jobs give. */
-	rocksdb_options_set_max_background_flushes(sc->dbopt, (int)sc->flush_threads);
+	rocksdb_options_set_max_background_flushes(sc->dbopt, (int)sc->cfg.flush_threads);
 	rocksdb_options_set_max_background_compactions(sc->dbopt, 3);
 	rocksdb_options_set_enable_pipelined_write(sc->dbopt, 1);
-	rocksdb_options_set_max_total_wal_size(sc->dbopt, 4 * sc->memtable);
-	rocksdb_options_set_max_open_files(sc->dbopt, sc->max_open_files);
+	rocksdb_options_set_max_total_wal_size(sc->dbopt, 4 * sc->cfg.memtable);
+	rocksdb_options_set_max_open_files(sc->dbopt, sc->cfg.max_open_files);
 	rocksdb_options_set_block_based_table_factory(sc->dbopt, sc->bbto);
 	/* Most reads of a live object find its key in the last level, so a
 	 * filter there would only cost RAM. The filters that matter are those
 	 * of the newer files, which hold a small share of the keys. */
-	if (sc->read_filter > 0)
+	if (sc->cfg.read_filter > 0)
 		rocksdb_options_set_optimize_filters_for_hits(sc->dbopt, 1);
 	/* DB-wide: rocksdb_open_column_families() takes it from dbopt. Set
 	 * before meta and body are copied so their options agree. */
-	rocksdb_options_set_use_direct_reads(sc->dbopt, (unsigned char)sc->direct_reads);
+	rocksdb_options_set_use_direct_reads(sc->dbopt, (unsigned char)sc->cfg.direct_reads);
 	rocksdb_options_set_use_direct_io_for_flush_and_compaction(
-	    sc->dbopt, (unsigned char)sc->direct_writes);
+	    sc->dbopt, (unsigned char)sc->cfg.direct_writes);
 	/* The LOG keeps four files, enough for an hour or more of flush
 	 * and compaction records under load. */
-	if (sc->cap_disk > 0) {
-		logsz = hogan_logsz(sc->cap_disk);
+	if (sc->cfg.cap_disk > 0) {
+		logsz = hogan_logsz(sc->cfg.cap_disk);
 		rocksdb_options_set_max_log_file_size(sc->dbopt, logsz);
 		rocksdb_options_set_keep_log_file_num(sc->dbopt, 4);
 		rocksdb_options_set_max_manifest_file_size(sc->dbopt, logsz);
@@ -7539,7 +6899,7 @@ static void hogan_db_open(struct hogan_sc *sc)
 	 * flushes, and a purge's floor and high-water keys, written each time,
 	 * would fill it to 64M over hours. */
 	sc->defaultopt = rocksdb_options_create_copy(sc->dbopt);
-	rocksdb_options_set_write_buffer_size(sc->defaultopt, sc->memtable / 8);
+	rocksdb_options_set_write_buffer_size(sc->defaultopt, sc->cfg.memtable / 8);
 	rocksdb_options_set_max_write_buffer_number(sc->defaultopt, 2);
 
 	small = hogan_small_memtable(sc);
@@ -7551,7 +6911,7 @@ static void hogan_db_open(struct hogan_sc *sc)
 	sc->fixedopt = rocksdb_options_create_copy(sc->dbopt);
 	rocksdb_options_set_write_buffer_size(sc->fixedopt, small);
 	rocksdb_options_set_max_write_buffer_number(sc->fixedopt, 2);
-	if (sc->sst_index == 1) {
+	if (sc->cfg.sst_index == 1) {
 		rocksdb_block_based_table_options_t *fixed_bbto;
 
 		/* Other metadata families share fixedopt, so only fixed gets this
@@ -7561,10 +6921,10 @@ static void hogan_db_open(struct hogan_sc *sc)
 		rocksdb_block_based_options_set_cache_index_and_filter_blocks(fixed_bbto, 1);
 		rocksdb_block_based_options_set_index_type(
 		    fixed_bbto, rocksdb_block_based_table_index_type_two_level_index_search);
-		if (sc->read_filter > 0)
-			rocksdb_block_based_options_set_filter_policy(
-			    fixed_bbto, rocksdb_filterpolicy_create_bloom_full(sc->read_filter));
-		if (sc->read_pin_l0)
+		if (sc->cfg.read_filter > 0)
+			rocksdb_block_based_options_set_filter_policy(fixed_bbto,
+			    rocksdb_filterpolicy_create_bloom_full(sc->cfg.read_filter));
+		if (sc->cfg.read_pin_l0)
 			rocksdb_block_based_options_set_pin_l0_filter_and_index_blocks_in_cache(
 			    fixed_bbto, 1);
 		sc->fixedcfopt = rocksdb_options_create_copy(sc->fixedopt);
@@ -7573,14 +6933,14 @@ static void hogan_db_open(struct hogan_sc *sc)
 	}
 
 	sc->bodyopt = rocksdb_options_create_copy(sc->dbopt);
-	rocksdb_options_set_write_buffer_size(sc->bodyopt, sc->memtable);
-	rocksdb_options_set_max_write_buffer_number(sc->bodyopt, (int)sc->body_memtables);
+	rocksdb_options_set_write_buffer_size(sc->bodyopt, sc->cfg.memtable);
+	rocksdb_options_set_max_write_buffer_number(sc->bodyopt, (int)sc->cfg.body_memtables);
 	rocksdb_options_set_enable_blob_files(sc->bodyopt, 1);
-	rocksdb_options_set_min_blob_size(sc->bodyopt, sc->min_blob);
+	rocksdb_options_set_min_blob_size(sc->bodyopt, sc->cfg.min_blob);
 	rocksdb_options_set_blob_file_size(sc->bodyopt, 256 << 20);
 	rocksdb_options_set_blob_compression_type(sc->bodyopt, rocksdb_no_compression);
-	rocksdb_options_set_enable_blob_gc(sc->bodyopt, (unsigned char)sc->blob_gc);
-	rocksdb_options_set_blob_gc_age_cutoff(sc->bodyopt, sc->gc_cutoff);
+	rocksdb_options_set_enable_blob_gc(sc->bodyopt, (unsigned char)sc->cfg.blob_gc);
+	rocksdb_options_set_blob_gc_age_cutoff(sc->bodyopt, sc->cfg.gc_cutoff);
 	rocksdb_options_set_blob_gc_force_threshold(sc->bodyopt, 0.5);
 
 	cf_opts[0] = sc->defaultopt;
@@ -7592,7 +6952,8 @@ static void hogan_db_open(struct hogan_sc *sc)
 	/* RocksDB refuses to open a database without naming every column
 	 * family it has, so a database holding a family this build does not
 	 * name, written by an older or a newer build, is refused here. */
-	sc->db = rocksdb_open_column_families(sc->dbopt, sc->path, 5, cf_names, cf_opts, cfh, &err);
+	sc->db =
+	    rocksdb_open_column_families(sc->dbopt, sc->cfg.path, 5, cf_names, cf_opts, cfh, &err);
 	if (err != NULL) {
 		hogan_open_error(sc, err);
 		WRONG("hogan: cannot open RocksDB");
@@ -7609,8 +6970,8 @@ static void hogan_db_open(struct hogan_sc *sc)
 	fprintf(stderr,
 	    "hogan: running with flush_threads=%u small_memtable_div=%u "
 	    "body_memtables=%u read_filter=%u read_pin_l0=%u\n",
-	    sc->flush_threads, sc->small_memtable_div, sc->body_memtables, sc->read_filter,
-	    sc->read_pin_l0);
+	    sc->cfg.flush_threads, sc->cfg.small_memtable_div, sc->cfg.body_memtables,
+	    sc->cfg.read_filter, sc->cfg.read_pin_l0);
 	sc->cf_default = cfh[0];
 	sc->cf_meta = cfh[1];
 	sc->cf_fixed = cfh[2];
@@ -7620,9 +6981,9 @@ static void hogan_db_open(struct hogan_sc *sc)
 	sc->obj_cfs[1] = sc->cf_fixed;
 	sc->obj_cfs[2] = sc->cf_body;
 	/* Before this run's first write. */
-	if (sc->closed_state == HOGAN_CLOSED_OK &&
-	    rocksdb_get_latest_sequence_number(sc->db) != sc->closed_seq)
-		sc->closed_state = HOGAN_CLOSED_CHANGED;
+	if (sc->load.closed_state == HOGAN_CLOSED_OK &&
+	    rocksdb_get_latest_sequence_number(sc->db) != sc->load.closed_seq)
+		sc->load.closed_state = HOGAN_CLOSED_CHANGED;
 
 	sc->wopt = rocksdb_writeoptions_create();
 	rocksdb_writeoptions_set_sync(sc->wopt, 0);
@@ -7633,12 +6994,14 @@ static void hogan_db_open(struct hogan_sc *sc)
 	rocksdb_readoptions_set_verify_checksums(sc->ropt, 1);
 	/* Read before the loader runs, which checks every record's tags
 	 * against it. */
-	if (sc->tags_header != NULL) {
-		uint64_t cap = sc->tag_history_cap == 0 ? sc->cap_objects : sc->tag_history_cap;
+	if (sc->cfg.tags_header != NULL) {
+		uint64_t cap =
+		    sc->cfg.tag_history_cap == 0 ? sc->cfg.cap_objects : sc->cfg.tag_history_cap;
 
-		sc->tag_gen = sc->tag_history_min == 0 ? hg_map_new(cap)
-						       : hg_map_new_min(cap, sc->tag_history_min);
-		AN(sc->tag_gen);
+		sc->tags.gen = sc->cfg.tag_history_min == 0
+		    ? hg_map_new(cap)
+		    : hg_map_new_min(cap, sc->cfg.tag_history_min);
+		AN(sc->tags.gen);
 	}
 	v = rocksdb_get_cf(sc->db, sc->ropt, sc->cf_default, hogan_taggen_floor_key,
 	    sizeof hogan_taggen_floor_key - 1, &vl, &err);
@@ -7651,8 +7014,8 @@ static void hogan_db_open(struct hogan_sc *sc)
 		have_floor = 1;
 		if (history_floor == UINT64_MAX)
 			WRONG("hogan: invalid tag generation floor");
-		if (sc->tag_gen != NULL)
-			hg_map_set_floor(sc->tag_gen, history_floor);
+		if (sc->tags.gen != NULL)
+			hg_map_set_floor(sc->tags.gen, history_floor);
 		rocksdb_free((void *)(uintptr_t)v);
 	}
 	it = rocksdb_create_iterator_cf(sc->db, sc->ropt, sc->cf_tag_gen);
@@ -7671,10 +7034,10 @@ static void hogan_db_open(struct hogan_sc *sc)
 			history_max = generation;
 		/* Growing as it loads leaves the map at the size the loaded
 		 * history needs. */
-		if (sc->tag_gen != NULL &&
-		    hg_map_reserve(sc->tag_gen, hg_map_count(sc->tag_gen) + 1) != 0)
+		if (sc->tags.gen != NULL &&
+		    hg_map_reserve(sc->tags.gen, hg_map_count(sc->tags.gen) + 1) != 0)
 			WRONG("hogan: no memory for the tag generation history");
-		if (sc->tag_gen != NULL && !hg_map_set(sc->tag_gen, &digest, generation))
+		if (sc->tags.gen != NULL && !hg_map_set(sc->tags.gen, &digest, generation))
 			WRONG("hogan: tag generation history exceeds its configured bound");
 	}
 	rocksdb_iter_get_error(it, &err);
@@ -7704,16 +7067,16 @@ static void hogan_db_open(struct hogan_sc *sc)
 	if (v != NULL) {
 		if (vl != 8)
 			WRONG("hogan: invalid tag generation high-water mark");
-		sc->tag_gen_high = hogan_key_id(v);
+		sc->tags.gen_high = hogan_key_id(v);
 		have_high = 1;
-		if (sc->tag_gen_high == 0 || sc->tag_gen_high == UINT64_MAX)
+		if (sc->tags.gen_high == 0 || sc->tags.gen_high == UINT64_MAX)
 			WRONG("hogan: exhausted tag generation sequence");
-		if (sc->tag_gen_high >= sc->next_id)
-			sc->next_id = sc->tag_gen_high + 1;
+		if (sc->tags.gen_high >= sc->next_id)
+			sc->next_id = sc->tags.gen_high + 1;
 		rocksdb_free((void *)(uintptr_t)v);
 	}
-	if (have_floor != have_high || sc->tag_gen_high != history_max ||
-	    sc->tag_gen_high < history_floor)
+	if (have_floor != have_high || sc->tags.gen_high != history_max ||
+	    sc->tags.gen_high < history_floor)
 		WRONG("hogan: tag history exceeds its durable high-water mark");
 	if (history_floor >= sc->next_id)
 		sc->next_id = history_floor + 1;
@@ -7735,14 +7098,15 @@ static void hogan_db_open(struct hogan_sc *sc)
 	}
 	if (sc->next_id == 0)
 		sc->next_id = 1;
-	if (sc->wiped && sc->wipe_next_id > sc->next_id)
-		sc->next_id = sc->wipe_next_id;
+	if (sc->load.wiped && sc->load.wipe_next_id > sc->next_id)
+		sc->next_id = sc->load.wipe_next_id;
 	/* Before hogan's first write of the run. RocksDB has written already,
 	 * in opening, but only to replay what was on disk. */
-	sc->id_promised = hogan_id_bound(sc->next_id, HOGAN_ID_PROMISE);
-	i = hogan_marker_write(sc, sc->id_promised);
+	sc->load.id_promised = hogan_id_bound(sc->next_id, HOGAN_ID_PROMISE);
+	i = hogan_marker_write(sc, sc->load.id_promised);
 	if (i != 0) {
-		fprintf(stderr, "hogan: writing %s/%s: %s\n", sc->path, HOGAN_MARKER, strerror(i));
+		fprintf(
+		    stderr, "hogan: writing %s/%s: %s\n", sc->cfg.path, HOGAN_MARKER, strerror(i));
 		WRONG("hogan: cannot write the marker");
 	}
 	/* Written now if the keys are ahead of it: the loader may clear
@@ -7757,7 +7121,7 @@ static void hogan_db_open(struct hogan_sc *sc)
 			WRONG("hogan: cannot write the id mark");
 		}
 	}
-	sc->load_hi = sc->next_id;
+	sc->load.load_hi = sc->next_id;
 	/* The first save writes the mark a block ahead. */
 	sc->id_mark = sc->next_id;
 	sc->id_mark_written = sc->next_id;
@@ -7766,8 +7130,8 @@ static void hogan_db_open(struct hogan_sc *sc)
 	 * Reset their recoverability before publishing anything under the new
 	 * contract. */
 	{
-		const char	     *header = sc->tags_header != NULL ? sc->tags_header : "";
-		static const char     marker[] = "tags_header";
+		const char	 *header = sc->cfg.tags_header != NULL ? sc->cfg.tags_header : "";
+		static const char marker[] = "tags_header";
 		rocksdb_writebatch_t *change;
 		int		      changed;
 		char		      zero[8], high[8];
@@ -7783,7 +7147,7 @@ static void hogan_db_open(struct hogan_sc *sc)
 		change = rocksdb_writebatch_create();
 		if (changed) {
 			hogan_key(0, zero);
-			hogan_key(sc->load_hi, high);
+			hogan_key(sc->load.load_hi, high);
 			for (u = 0; u < HOGAN_OBJ_CFS; u++)
 				rocksdb_writebatch_delete_range_cf(
 				    change, sc->obj_cfs[u], zero, sizeof zero, high, sizeof high);
@@ -7794,11 +7158,11 @@ static void hogan_db_open(struct hogan_sc *sc)
 		rocksdb_writebatch_destroy(change);
 		if (err != NULL)
 			WRONG("hogan: cannot establish tag header configuration");
-		if (changed && sc->load_hi > 1 && !sc->wiped)
+		if (changed && sc->load.load_hi > 1 && !sc->load.wiped)
 			fprintf(stderr,
 			    "hogan: tag header changed; discarded "
 			    "cached records before id %ju\n",
-			    (uintmax_t)sc->load_hi);
+			    (uintmax_t)sc->load.load_hi);
 	}
 }
 
@@ -7818,124 +7182,6 @@ static uint64_t hogan_prop(
 	return v;
 }
 
-/* Best effort: a file the wiper deletes meanwhile is simply not counted. */
-static uint64_t hogan_wipe_dir_bytes(int pfd, const char *name)
-{
-	struct dirent *de;
-	struct stat    st;
-	uint64_t       sum = 0;
-	DIR	      *dir;
-	int	       fd;
-
-	fd = openat(pfd, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-	if (fd < 0)
-		return 0;
-	dir = fdopendir(fd);
-	if (dir == NULL) {
-		AZ(close(fd));
-		return 0;
-	}
-	while ((de = readdir(dir)) != NULL)
-		if (fstatat(fd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(st.st_mode))
-			sum += (uint64_t)st.st_blocks * 512;
-	AZ(closedir(dir));
-	return sum;
-}
-
-/* The blocks allocated to the files in the database directory, not their
- * sizes: RocksDB preallocates the WAL, by tens of MB past what it has
- * written. Includes the MANIFEST, the OPTIONS files and the info LOGs. */
-static int hogan_disk_scan(const struct hogan_sc *sc, uint64_t *sump)
-{
-	DIR	      *dir;
-	struct dirent *de;
-	struct stat    st;
-	uint64_t       sum = 0;
-	int	       e = 0;
-
-	dir = opendir(sc->path);
-	if (dir == NULL)
-		return errno;
-	for (;;) {
-		errno = 0;
-		de = readdir(dir);
-		if (de == NULL) {
-			e = errno;
-			break;
-		}
-		if (fstatat(dirfd(dir), de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
-			/* RocksDB deletes files between readdir() and the
-			 * stat. Any other error leaves the sum short. */
-			if (errno == ENOENT)
-				continue;
-			e = errno;
-			break;
-		}
-		if (S_ISREG(st.st_mode))
-			sum += (uint64_t)st.st_blocks * 512;
-		/* An emptied store's files take room until hogan_wiper() gets
-		 * to them, and the manager must count them too: a restart
-		 * before then would otherwise find the filesystem short of
-		 * room for disk=. */
-		else if (S_ISDIR(st.st_mode) &&
-		    !strncmp(de->d_name, HOGAN_WIPED, strlen(HOGAN_WIPED)))
-			sum += hogan_wipe_dir_bytes(dirfd(dir), de->d_name);
-	}
-	AZ(closedir(dir));
-	if (e != 0)
-		return e;
-	*sump = sum;
-	return 0;
-}
-
-/* The part of the reserve for one body compaction: 2.25 x gc_cutoff= x the
- * live target, and at least a tenth of it. A compaction's output has no
- * bound in bytes in RocksDB; the blob garbage collection cutoff sets it as
- * a share of live bytes. The largest body compactions measured under
- * churn were 0.36, 0.41 and 0.544 x live bytes in three runs at a cutoff
- * of 0.25, 0.048 at 0.0625, 0.017 at 0.02, and 0.10 to 0.15 at 0.1. Only
- * one is counted because body compactions cannot run in parallel: new ids
- * go in at the top of the key range and deletes land at the bottom, so
- * every L0 file of the body column family spans the whole range, and each
- * compaction takes all of L0 and the one L6 file. */
-static uint64_t hogan_reserve_job(uint64_t live_target, double cutoff)
-{
-	uint64_t a, b;
-
-	a = live_target / 10;
-	b = (uint64_t)(HOGAN_JOB_FACTOR * cutoff * (double)live_target);
-	return a > b ? a : b;
-}
-
-/* The part of the reserve that depends only on the settings:
- *  - one memtable flush;
- *  - every memtable that could still be flushed: body_memtables= of the
- *    body family, two of meta and two of fixed at their own size. The
- *    default column family holds only the bans and the id mark;
- *  - twice queue=: the queue, and the batch the writer is writing, whose
- *    bytes leave the queue before its write returns;
- *  - the WAL: 10 x memtable. max_total_wal_size is 4 x memtable, but
- *    RocksDB preallocates each WAL file ahead of what it writes, and under
- *    churn at a 16M memtable the WAL's allocated blocks reached 152 to 155
- *    MB while about 68 MB had been written.
- * The WAL already on disk is in the scanned bytes too, so it is counted
- * twice; that is the margin. */
-static uint64_t hogan_reserve_fixed(const struct hogan_sc *sc)
-{
-
-	return sc->memtable + sc->body_memtables * sc->memtable + 4 * hogan_small_memtable(sc) +
-	    2 * sc->q_cap + 10 * sc->memtable;
-}
-
-static uint64_t hogan_tag_reserve_fixed(const struct hogan_sc *sc)
-{
-	if (sc->tags_header == NULL)
-		return 0;
-	/* The two history buffers, plus publications that can still enter a
-	 * save batch after the last directory scan. */
-	return 2 * hogan_small_memtable(sc) + sc->tag_pending_limit;
-}
-
 /* Compactions of meta, fixed and tag_gen: a compaction cannot write more
  * than the files it reads, so their live SST bytes bound it. A figure per
  * object would not: the packed tag record in fixed grows with the number
@@ -7943,7 +7189,7 @@ static uint64_t hogan_tag_reserve_fixed(const struct hogan_sc *sc)
 static uint64_t hogan_reserve(const struct hogan_sc *sc)
 {
 
-	return hogan_reserve_job(sc->live_target, sc->gc_cutoff) + hogan_reserve_fixed(sc) +
+	return hogan_reserve_job(sc->cfg.live_target, sc->cfg.gc_cutoff) + hogan_reserve_fixed(sc) +
 	    hogan_tag_reserve_fixed(sc) +
 	    hogan_prop(sc, sc->cf_meta, "rocksdb.live-sst-files-size") +
 	    hogan_prop(sc, sc->cf_fixed, "rocksdb.live-sst-files-size") +
@@ -7962,8 +7208,8 @@ static void hogan_fs_check(struct hogan_sc *sc)
 	vtim_mono      now;
 	int	       shrt;
 
-	need = hogan_reserve_job(sc->live_target, sc->gc_cutoff);
-	if (statvfs(sc->path, &fs) != 0) {
+	need = hogan_reserve_job(sc->cfg.live_target, sc->cfg.gc_cutoff);
+	if (statvfs(sc->cfg.path, &fs) != 0) {
 		avail = 0;
 		shrt = 1;
 	} else {
@@ -7973,23 +7219,24 @@ static void hogan_fs_check(struct hogan_sc *sc)
 	/* At most once a minute, so that free space hovering at the line
 	 * does not log every second. */
 	now = VTIM_mono();
-	if (shrt && !sc->fs_said && (sc->fs_logged == 0 || now - sc->fs_logged >= 60.0)) {
+	if (shrt && !sc->disk.fs_said &&
+	    (sc->disk.fs_logged == 0 || now - sc->disk.fs_logged >= 60.0)) {
 		fprintf(stderr,
 		    "hogan: %ju bytes free on the filesystem of "
 		    "%s, less than one body compaction needs (%ju): saves "
 		    "stop and no compaction is asked for until there is "
 		    "more\n",
-		    (uintmax_t)avail, sc->path, (uintmax_t)need);
-		sc->fs_logged = now;
-		sc->fs_said = 1;
-	} else if (!shrt && sc->fs_said) {
+		    (uintmax_t)avail, sc->cfg.path, (uintmax_t)need);
+		sc->disk.fs_logged = now;
+		sc->disk.fs_said = 1;
+	} else if (!shrt && sc->disk.fs_said) {
 		fprintf(stderr,
 		    "hogan: %ju bytes free on the filesystem of "
 		    "%s again\n",
-		    (uintmax_t)avail, sc->path);
-		sc->fs_said = 0;
+		    (uintmax_t)avail, sc->cfg.path);
+		sc->disk.fs_said = 0;
 	}
-	__atomic_store_n(&sc->fs_short, shrt, __ATOMIC_RELAXED);
+	__atomic_store_n(&sc->disk.fs_short, shrt, __ATOMIC_RELAXED);
 }
 
 /* Scan the directory and publish it with the reserve. The writer's bytes
@@ -8006,26 +7253,26 @@ static int hogan_disk_update(struct hogan_sc *sc)
 	uint64_t w, phys = 0, reserve;
 	int	 e;
 
-	w = __atomic_load_n(&sc->disk_written, __ATOMIC_ACQUIRE);
-	sc->scan_t = VTIM_mono();
+	w = __atomic_load_n(&sc->disk.written, __ATOMIC_ACQUIRE);
+	sc->disk.scan_t = VTIM_mono();
 	e = hogan_disk_scan(sc, &phys);
 	if (e != 0) {
-		if (!sc->scan_failed)
+		if (!sc->disk.scan_failed)
 			fprintf(stderr,
 			    "hogan: cannot read %s to measure it, "
 			    "saves stop until it can be read: %s\n",
-			    sc->path, strerror(e));
-		sc->scan_failed = 1;
-		phys = sc->cap_disk;
-	} else if (sc->scan_failed) {
-		fprintf(stderr, "hogan: %s can be read again\n", sc->path);
-		sc->scan_failed = 0;
+			    sc->cfg.path, strerror(e));
+		sc->disk.scan_failed = 1;
+		phys = sc->cfg.cap_disk;
+	} else if (sc->disk.scan_failed) {
+		fprintf(stderr, "hogan: %s can be read again\n", sc->cfg.path);
+		sc->disk.scan_failed = 0;
 	}
 	hogan_fs_check(sc);
 	reserve = hogan_reserve(sc);
-	__atomic_store_n(&sc->disk_reserve, reserve, __ATOMIC_RELAXED);
-	__atomic_store_n(&sc->disk_scanned, phys, __ATOMIC_RELEASE);
-	__atomic_sub_fetch(&sc->disk_written, w, __ATOMIC_ACQ_REL);
+	__atomic_store_n(&sc->disk.reserve, reserve, __ATOMIC_RELAXED);
+	__atomic_store_n(&sc->disk.scanned, phys, __ATOMIC_RELEASE);
+	__atomic_sub_fetch(&sc->disk.written, w, __ATOMIC_ACQ_REL);
 	if (e == 0)
 		sc->stats->g_disk_bytes = phys;
 	sc->stats->g_disk_reserve = reserve;
@@ -8094,16 +7341,16 @@ static void *hogan_compactor(void *priv)
 	/* BottommostLevelCompaction::kForceOptimized */
 	rocksdb_compactoptions_set_bottommost_level_compaction(co_force, 3);
 
-	PTOK(pthread_mutex_lock(&sc->g_mtx));
-	while (!sc->g_stop) {
-		if (!sc->c_want) {
-			PTOK(pthread_cond_wait(&sc->c_cond, &sc->g_mtx));
+	PTOK(pthread_mutex_lock(&sc->disk.g_mtx));
+	while (!sc->disk.g_stop) {
+		if (!sc->disk.c_want) {
+			PTOK(pthread_cond_wait(&sc->disk.c_cond, &sc->disk.g_mtx));
 			continue;
 		}
-		want = sc->c_want;
-		sc->c_want = 0;
-		sc->c_busy = 1;
-		PTOK(pthread_mutex_unlock(&sc->g_mtx));
+		want = sc->disk.c_want;
+		sc->disk.c_want = 0;
+		sc->disk.c_busy = 1;
+		PTOK(pthread_mutex_unlock(&sc->disk.g_mtx));
 		HSTAT_ADD(sc, c_disk_compact, 1);
 		if (want != HC_IDLE)
 			HSTAT_ADD(sc, c_disk_compact_stopped, 1);
@@ -8126,12 +7373,12 @@ static void *hogan_compactor(void *priv)
 		if (want != HC_FLUSH)
 			rocksdb_compact_range_cf_opt(sc->db, sc->cf_body,
 			    want == HC_FORCE ? co_force : co, NULL, 0, NULL, 0);
-		PTOK(pthread_mutex_lock(&sc->g_mtx));
-		sc->c_busy = 0;
-		sc->c_done = VTIM_mono();
-		sc->c_forced_judge = want != HC_IDLE;
+		PTOK(pthread_mutex_lock(&sc->disk.g_mtx));
+		sc->disk.c_busy = 0;
+		sc->disk.c_done = VTIM_mono();
+		sc->disk.c_forced_judge = want != HC_IDLE;
 	}
-	PTOK(pthread_mutex_unlock(&sc->g_mtx));
+	PTOK(pthread_mutex_unlock(&sc->disk.g_mtx));
 	rocksdb_compactoptions_destroy(co_force);
 	rocksdb_compactoptions_destroy(co);
 	rocksdb_flushoptions_destroy(fo);
@@ -8145,71 +7392,72 @@ static void hogan_compact_maybe(struct hogan_sc *sc, int stopped)
 	int64_t	  idle_ms;
 	vtim_mono now;
 
-	if (sc->cap_disk == 0)
+	if (sc->cfg.cap_disk == 0)
 		return;
 	if (!stopped) {
-		sc->c_gap = HOGAN_COMPACT_GAP;
-		sc->c_forced_judge = 0;
+		sc->disk.c_gap = HOGAN_COMPACT_GAP;
+		sc->disk.c_forced_judge = 0;
 	}
 	/* The last resort (hogan_allocobj()) nukes only while a compaction
 	 * can follow to collect what it leaves: not once saves run again,
 	 * however busy the compactor, and not while the directory cannot be
 	 * read or the filesystem is too short for a compaction. Otherwise
 	 * every refusal would nuke, and the cache would drain for nothing. */
-	if (!stopped || sc->scan_failed || sc->fs_short)
-		__atomic_store_n(&sc->stuck, 0, __ATOMIC_RELAXED);
-	sc->stats->g_disk_compact_gap = (uint64_t)sc->c_gap;
-	if (sc->scan_failed || sc->c_want || sc->c_busy)
+	if (!stopped || sc->disk.scan_failed || sc->disk.fs_short)
+		__atomic_store_n(&sc->disk.stuck, 0, __ATOMIC_RELAXED);
+	sc->stats->g_disk_compact_gap = (uint64_t)sc->disk.c_gap;
+	if (sc->disk.scan_failed || sc->disk.c_want || sc->disk.c_busy)
 		return;
-	phys = __atomic_load_n(&sc->disk_scanned, __ATOMIC_ACQUIRE);
+	phys = __atomic_load_n(&sc->disk.scanned, __ATOMIC_ACQUIRE);
 	/* A forced request that freed less than a memtable will most
 	 * likely free as little again: the garbage left is in blob files
 	 * younger than the cutoff, and each request rewrote the same live
 	 * bodies. Back off, up to HOGAN_COMPACT_GAP_MAX, until a request
 	 * frees space or saves resume. */
-	if (stopped && sc->c_forced_judge && sc->scan_t > sc->c_done) {
-		if (phys + sc->memtable > sc->c_forced_from) {
-			sc->c_gap *= 2;
-			if (sc->c_gap > HOGAN_COMPACT_GAP_MAX)
-				sc->c_gap = HOGAN_COMPACT_GAP_MAX;
+	if (stopped && sc->disk.c_forced_judge && sc->disk.scan_t > sc->disk.c_done) {
+		if (phys + sc->cfg.memtable > sc->disk.c_forced_from) {
+			sc->disk.c_gap *= 2;
+			if (sc->disk.c_gap > HOGAN_COMPACT_GAP_MAX)
+				sc->disk.c_gap = HOGAN_COMPACT_GAP_MAX;
 		} else
-			sc->c_gap = HOGAN_COMPACT_GAP;
-		sc->c_forced_judge = 0;
+			sc->disk.c_gap = HOGAN_COMPACT_GAP;
+		sc->disk.c_forced_judge = 0;
 	}
 	/* Stuck: kept until saves resume, since the nukes are what will
 	 * end the stop. Once they have left about a memtable of garbage,
 	 * the next request need not wait out the back-off. */
-	if (stopped && !sc->fs_short && sc->c_gap >= HOGAN_COMPACT_STUCK)
-		__atomic_store_n(&sc->stuck, 1, __ATOMIC_RELAXED);
-	if (__atomic_load_n(&sc->stuck, __ATOMIC_RELAXED) &&
-	    __atomic_load_n(&sc->stuck_bytes, __ATOMIC_RELAXED) - sc->c_stuck_seen >= sc->memtable)
-		sc->c_gap = HOGAN_COMPACT_GAP;
-	sc->stats->g_disk_compact_gap = (uint64_t)sc->c_gap;
+	if (stopped && !sc->disk.fs_short && sc->disk.c_gap >= HOGAN_COMPACT_STUCK)
+		__atomic_store_n(&sc->disk.stuck, 1, __ATOMIC_RELAXED);
+	if (__atomic_load_n(&sc->disk.stuck, __ATOMIC_RELAXED) &&
+	    __atomic_load_n(&sc->disk.stuck_bytes, __ATOMIC_RELAXED) - sc->disk.c_stuck_seen >=
+		sc->cfg.memtable)
+		sc->disk.c_gap = HOGAN_COMPACT_GAP;
+	sc->stats->g_disk_compact_gap = (uint64_t)sc->disk.c_gap;
 	now = VTIM_mono();
-	if (now - sc->c_done < sc->c_gap)
+	if (now - sc->disk.c_done < sc->disk.c_gap)
 		return;
-	del = __atomic_load_n(&sc->del_seq, __ATOMIC_RELAXED);
+	del = __atomic_load_n(&sc->disk.del_seq, __ATOMIC_RELAXED);
 	if (!stopped) {
-		if (del == sc->c_del_seen || now - sc->c_done < sc->compact_idle)
+		if (del == sc->disk.c_del_seen || now - sc->disk.c_done < sc->cfg.compact_idle)
 			return;
 		/* Signed: the writer can store a save time later than the
 		 * now read here. */
 		idle_ms = (int64_t)(now * 1e3) -
-		    (int64_t)__atomic_load_n(&sc->last_save_ms, __ATOMIC_RELAXED);
-		if (idle_ms < (int64_t)sc->compact_idle * 1000)
+		    (int64_t)__atomic_load_n(&sc->disk.last_save_ms, __ATOMIC_RELAXED);
+		if (idle_ms < (int64_t)sc->cfg.compact_idle * 1000)
 			return;
 		live = __atomic_load_n(&sc->stats->g_live_bytes, __ATOMIC_RELAXED);
-		if (phys <= live + __atomic_load_n(&sc->disk_reserve, __ATOMIC_RELAXED))
+		if (phys <= live + __atomic_load_n(&sc->disk.reserve, __ATOMIC_RELAXED))
 			return;
 	}
-	sc->c_del_seen = del;
-	sc->c_stuck_seen = __atomic_load_n(&sc->stuck_bytes, __ATOMIC_RELAXED);
+	sc->disk.c_del_seen = del;
+	sc->disk.c_stuck_seen = __atomic_load_n(&sc->disk.stuck_bytes, __ATOMIC_RELAXED);
 	/* With the filesystem too short for a compaction, a flush alone:
 	 * it writes little, and it lets RocksDB drop WAL files, which may be
 	 * what brings the free space back. */
-	sc->c_want = !stopped ? HC_IDLE : sc->fs_short ? HC_FLUSH : HC_FORCE;
-	sc->c_forced_from = phys;
-	PTOK(pthread_cond_signal(&sc->c_cond));
+	sc->disk.c_want = !stopped ? HC_IDLE : sc->disk.fs_short ? HC_FLUSH : HC_FORCE;
+	sc->disk.c_forced_from = phys;
+	PTOK(pthread_cond_signal(&sc->disk.c_cond));
 }
 
 #define HOGAN_BG_ERR_FMT                                                                           \
@@ -8232,20 +7480,21 @@ static void *hogan_gauges(void *priv)
 	cfs[3] = sc->cf_body;
 	cfs[4] = sc->cf_tag_gen;
 	(void)pthread_setname_np(pthread_self(), "hogan-gauges");
-	PTOK(pthread_mutex_lock(&sc->g_mtx));
-	while (!sc->g_stop) {
-		PTOK(pthread_mutex_unlock(&sc->g_mtx));
-		if (sc->cap_disk > 0) {
+	PTOK(pthread_mutex_lock(&sc->disk.g_mtx));
+	while (!sc->disk.g_stop) {
+		PTOK(pthread_mutex_unlock(&sc->disk.g_mtx));
+		if (sc->cfg.cap_disk > 0) {
 			stopped = hogan_disk_update(sc);
-			if (__atomic_exchange_n(&sc->refused, 0, __ATOMIC_RELAXED))
+			if (__atomic_exchange_n(&sc->disk.refused, 0, __ATOMIC_RELAXED))
 				stopped = 1;
 		}
 		v = __atomic_load_n(&sc->stats->g_objects, __ATOMIC_RELAXED);
-		sc->stats->g_cap_over_objects =
-		    sc->cap_objects > 0 && v > sc->cap_objects ? v - sc->cap_objects : 0;
+		sc->stats->g_cap_over_objects = sc->cfg.cap_objects > 0 && v > sc->cfg.cap_objects
+		    ? v - sc->cfg.cap_objects
+		    : 0;
 		v = __atomic_load_n(&sc->stats->g_live_bytes, __ATOMIC_RELAXED);
 		sc->stats->g_cap_over_bytes =
-		    sc->cap_disk > 0 && v > sc->live_target ? v - sc->live_target : 0;
+		    sc->cfg.cap_disk > 0 && v > sc->cfg.live_target ? v - sc->cfg.live_target : 0;
 		/* Running jobs and the stall state are DB-wide; pending
 		 * compaction bytes are per column family. */
 		sc->stats->g_rocksdb_compactions =
@@ -8278,9 +7527,9 @@ static void *hogan_gauges(void *priv)
 		if (v > sc->stats->c_rocksdb_bg_errors) {
 			bg_new = v - sc->stats->c_rocksdb_bg_errors;
 			fprintf(stderr, HOGAN_BG_ERR_FMT "\n", (uintmax_t)v, (uintmax_t)bg_new,
-			    sc->path);
+			    sc->cfg.path);
 			VSL(SLT_Error, NO_VXID, HOGAN_BG_ERR_FMT, (uintmax_t)v, (uintmax_t)bg_new,
-			    sc->path);
+			    sc->cfg.path);
 			sc->stats->c_rocksdb_bg_errors = v;
 		}
 		pending = v = 0;
@@ -8290,27 +7539,27 @@ static void *hogan_gauges(void *priv)
 		}
 		sc->stats->g_rocksdb_memtable_bytes = pending;
 		sc->stats->g_rocksdb_table_reader_bytes = v;
-		if (sc->tag_gen != NULL) {
-			PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
-			sc->stats->g_tag_history_entries = hg_map_count(sc->tag_gen);
-			sc->stats->g_tag_history_bytes = hg_map_bytes(sc->tag_gen);
-			sc->stats->g_tag_history_floor = hg_map_floor(sc->tag_gen);
-			sc->stats->g_tag_history_high = sc->tag_gen_high;
-			PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
+		if (sc->tags.gen != NULL) {
+			PTOK(pthread_mutex_lock(&sc->tags.view_mtx));
+			sc->stats->g_tag_history_entries = hg_map_count(sc->tags.gen);
+			sc->stats->g_tag_history_bytes = hg_map_bytes(sc->tags.gen);
+			sc->stats->g_tag_history_floor = hg_map_floor(sc->tags.gen);
+			sc->stats->g_tag_history_high = sc->tags.gen_high;
+			PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));
 		}
 
 		AZ(clock_gettime(CLOCK_MONOTONIC, &dl));
 		dl.tv_sec++;
-		PTOK(pthread_mutex_lock(&sc->g_mtx));
+		PTOK(pthread_mutex_lock(&sc->disk.g_mtx));
 		hogan_compact_maybe(sc, stopped);
-		while (!sc->g_stop) {
-			r = pthread_cond_timedwait(&sc->g_cond, &sc->g_mtx, &dl);
+		while (!sc->disk.g_stop) {
+			r = pthread_cond_timedwait(&sc->disk.g_cond, &sc->disk.g_mtx, &dl);
 			if (r == ETIMEDOUT)
 				break;
 			PTOK(r);
 		}
 	}
-	PTOK(pthread_mutex_unlock(&sc->g_mtx));
+	PTOK(pthread_mutex_unlock(&sc->disk.g_mtx));
 	return NULL;
 }
 
@@ -8318,213 +7567,39 @@ static void *hogan_gauges(void *priv)
  * Stevedore callbacks
  */
 
-/* Garbage collection stays cheap while the cutoff covers no more blob files
- * than one body compaction adds, four memtable flushes: then it reaches
- * only files that expiry and nukes have emptied. A larger cutoff moves live
- * bodies at every body compaction, about a fifth of live bytes at 0.25, so
- * its writes grow with the size of the cache. At small disk= the formula
- * gives large cutoffs, and a body compaction of up to 0.23 x the live
- * target was measured at 0.23; the cap of 0.1 keeps it near the reserve's
- * tenth. Without disk= there is no live target to divide by, and 0.25 is
- * RocksDB's default. */
-static double hogan_cutoff_default(uint64_t memtable, uint64_t live_target)
-{
-	double d;
-
-	d = 4.0 * (double)memtable / (double)live_target;
-	return d < HOGAN_CUTOFF_MAX_DISK ? d : HOGAN_CUTOFF_MAX_DISK;
-}
-
-/* Whether disk= leaves any room for garbage beside a full cache, the
- * reserve for an empty cache and an empty database. Below that, saves stop
- * as soon as the cache is full, with no garbage for a compaction to free.
- * A full cache is the live target times HOGAN_FULL_RATIO, not the live
- * target: counting the live target alone let disk= sizes start at which a
- * full cache with no garbage was already over the line. */
-static int hogan_disk_fits(const struct hogan_sc *sc, uint64_t disk, int cutoff_set)
-{
-	uint64_t lt;
-	double	 cutoff;
-
-	lt = (uint64_t)((double)disk * HOGAN_FILL);
-	cutoff = cutoff_set ? sc->gc_cutoff : hogan_cutoff_default(sc->memtable, lt);
-	return (uint64_t)((double)lt * HOGAN_FULL_RATIO) + hogan_reserve_job(lt, cutoff) +
-	    hogan_reserve_fixed(sc) + hogan_tag_reserve_fixed(sc) + hogan_disk_floor(sc->memtable) <
-	    disk;
-}
-
-/* The smallest disk= that fits, or 0 if none does. */
-static uint64_t hogan_disk_min(const struct hogan_sc *sc, int cutoff_set)
-{
-	uint64_t lo = 1, hi = (uint64_t)1 << 50, mid;
-
-	if (!hogan_disk_fits(sc, hi, cutoff_set))
-		return 0;
-	while (lo < hi) {
-		mid = lo + (hi - lo) / 2;
-		if (hogan_disk_fits(sc, mid, cutoff_set))
-			hi = mid;
-		else
-			lo = mid + 1;
-	}
-	return lo;
-}
-
-/* The room disk= can have on the filesystem of the directory: what the
- * database already takes there, and the free space. The directory may not
- * exist yet; its parent then says where it will be. */
-static int hogan_fs_room(const struct hogan_sc *sc, uint64_t *roomp, uint64_t *havep)
-{
-	struct statvfs fs;
-	char	      *dir, *slash;
-	uint64_t       have = 0;
-	int	       e;
-
-	e = hogan_disk_scan(sc, &have);
-	if (e == ENOENT)
-		have = 0;
-	else if (e != 0)
-		return e;
-	dir = strdup(sc->path);
-	AN(dir);
-	while (statvfs(dir, &fs) != 0) {
-		e = errno;
-		slash = strrchr(dir, '/');
-		if (e != ENOENT || !strcmp(dir, ".")) {
-			free(dir);
-			return e;
-		}
-		if (slash == NULL)
-			strcpy(dir, ".");
-		else if (slash == dir)
-			slash[1] = '\0';
-		else
-			*slash = '\0';
-	}
-	free(dir);
-	*havep = have;
-	*roomp = have + (uint64_t)fs.f_bavail * fs.f_frsize;
-	return 0;
-}
-
-/* strtoul() and strtoumax() take a sign and wrap a negative number to a
- * large one, so a count must start with a digit. */
-static int hogan_isdigit(char c)
-{
-
-	return c >= '0' && c <= '9';
-}
-
-/* The options that tune RocksDB: four whose defaults were chosen by
- * measurement, and the experimental body_memtables= and read_pin_l0=
- * (docs/experiments.md). Returns 0 when arg is not one of them. Otherwise
- * 1, with *ep set to what is wrong with the value, or to NULL once the
- * value is stored. */
-static int hogan_tuning_arg(struct hogan_sc *sc, const char *arg, const char **ep)
-{
-	const char   *v, *e;
-	unsigned     *dst, lo, hi;
-	unsigned long lu;
-	char	     *p;
-
-	if (!strncmp(arg, "read_filter=", 12)) {
-		v = arg + 12;
-		dst = &sc->read_filter;
-		lo = 0;
-		hi = 20;
-		e = "read_filter must be 0 to 20 (Bloom filter bits per key)";
-	} else if (!strncmp(arg, "read_pin_l0=", 12)) {
-		v = arg + 12;
-		dst = &sc->read_pin_l0;
-		lo = 0;
-		hi = 1;
-		e = "read_pin_l0 must be 0 or 1";
-	} else if (!strncmp(arg, "flush_threads=", 14)) {
-		v = arg + 14;
-		dst = &sc->flush_threads;
-		lo = 1;
-		hi = 4;
-		e = "flush_threads must be 1 to 4";
-	} else if (!strncmp(arg, "small_memtable_div=", 19)) {
-		v = arg + 19;
-		dst = &sc->small_memtable_div;
-		lo = 1;
-		hi = 64;
-		e = "small_memtable_div must be 1 to 64";
-	} else if (!strncmp(arg, "body_memtables=", 15)) {
-		/* RocksDB raises 1 to 2 itself; each one more is another
-		 * memtable= of RAM outside the RAM size. */
-		v = arg + 15;
-		dst = &sc->body_memtables;
-		lo = 2;
-		hi = 8;
-		e = "body_memtables must be 2 to 8";
-	} else
-		return 0;
-	errno = 0;
-	lu = strtoul(v, &p, 10);
-	if (errno == 0 && hogan_isdigit(v[0]) && *p == '\0' && lu >= lo && lu <= hi) {
-		*dst = (unsigned)lu;
-		e = NULL;
-	}
-	*ep = e;
-	return 1;
-}
-
-#ifdef HOGAN_EXPERIMENT_SUITE
-/* The build for running the test suite with other values of these options
- * (scripts/docker-test.sh, HOGAN_EXPERIMENT_SUITE) starts every store
- * from that list; the store's own options, read after it, still win. */
-static void hogan_experiment_suite(struct hogan_sc *sc, const char *name)
-{
-	char	    buf[256], *arg, *save;
-	const char *e;
-
-	bprintf(buf, "%s", HOGAN_EXPERIMENT_SUITE);
-	for (arg = strtok_r(buf, ",", &save); arg != NULL; arg = strtok_r(NULL, ",", &save)) {
-		e = NULL;
-		if (!hogan_tuning_arg(sc, arg, &e) || e != NULL)
-			ARGV_ERR("(-s%s) HOGAN_EXPERIMENT_SUITE: \"%s\" is not "
-				 "a valid tuning option\n",
-			    name, arg);
-	}
-}
-#endif
+#include "hogan_options.inc"
 
 static void v_matchproto_(storage_init_f)
     hogan_init(struct stevedore *parent, int ac, char *const *av)
 {
 	struct hogan_sc *sc;
-	const char	*e, *arg;
-	unsigned long	 lu;
+	const char	*e;
 	uintmax_t	 u;
 	uint64_t	 min, lt, room = 0, have = 0;
 	int		 fe;
-	double		 d;
-	char		*p;
-	int		 i, memtable_set = 0, gc_cutoff_set = 0;
+	int		 memtable_set = 0, gc_cutoff_set = 0;
 
 	ALLOC_OBJ(sc, HOGAN_SC_MAGIC);
 	AN(sc);
-	sc->blockcache = 16 << 20;
-	sc->linger = 1000;
-	sc->blob_gc = 1;
-	sc->direct_reads = 1;
-	sc->direct_writes = 1;
-	sc->sst_index = 1;
-	sc->flush_threads = 2;
-	sc->small_memtable_div = 4;
-	sc->body_memtables = 3;
-	sc->read_filter = 10;
-	sc->compact_idle = HOGAN_COMPACT_IDLE;
-	sc->c_gap = HOGAN_COMPACT_GAP;
-	sc->tag_max_count = 512;
-	sc->tag_max_bytes = 16 << 10;
-	sc->tag_pending_limit = 16 << 20;
-	sc->tag_fetch_limit = 4096;
-	sc->walk = HOGAN_WALK_DEFAULT;
-	sc->walk_base = HOGAN_WALK_BASE;
-	sc->tag_history_min = HOGAN_HISTORY_MIN;
+	sc->cfg.blockcache = 16 << 20;
+	sc->cfg.linger = 1000;
+	sc->cfg.blob_gc = 1;
+	sc->cfg.direct_reads = 1;
+	sc->cfg.direct_writes = 1;
+	sc->cfg.sst_index = 1;
+	sc->cfg.flush_threads = 2;
+	sc->cfg.small_memtable_div = 4;
+	sc->cfg.body_memtables = 3;
+	sc->cfg.read_filter = 10;
+	sc->cfg.compact_idle = HOGAN_COMPACT_IDLE;
+	sc->disk.c_gap = HOGAN_COMPACT_GAP;
+	sc->cfg.tag_max_count = 512;
+	sc->cfg.tag_max_bytes = 16 << 10;
+	sc->cfg.tag_pending_limit = 16 << 20;
+	sc->cfg.tag_fetch_limit = 4096;
+	sc->cfg.walk = HOGAN_WALK_DEFAULT;
+	sc->cfg.walk_base = HOGAN_WALK_BASE;
+	sc->cfg.tag_history_min = HOGAN_HISTORY_MIN;
 	parent->priv = sc;
 
 	AZ(av[ac]);
@@ -8532,587 +7607,112 @@ static void v_matchproto_(storage_init_f)
 		ARGV_ERR("(-s%s) needs a directory and a RAM size\n", parent->name);
 	if (*av[0] != '/')
 		ARGV_ERR("(-s%s) directory must be an absolute path\n", parent->name);
-	sc->path = strdup(av[0]);
-	AN(sc->path);
-	if (mkdir(sc->path, 0755) != 0 && errno != EEXIST)
-		ARGV_ERR("(-s%s) mkdir %s: %s\n", parent->name, sc->path, strerror(errno));
+	sc->cfg.path = strdup(av[0]);
+	AN(sc->cfg.path);
+	if (mkdir(sc->cfg.path, 0755) != 0 && errno != EEXIST)
+		ARGV_ERR("(-s%s) mkdir %s: %s\n", parent->name, sc->cfg.path, strerror(errno));
 
 	e = VNUM_2bytes(av[1], &u, 0);
 	if (e != NULL)
 		ARGV_ERR("(-s%s) size \"%s\": %s\n", parent->name, av[1], e);
 	if (u < 1024 * 1024)
 		ARGV_ERR("(-s%s) size \"%s\": too small\n", parent->name, av[1]);
-	sc->mem_max = u;
+	sc->cfg.mem_max = u;
 
-#ifdef HOGAN_EXPERIMENT_SUITE
-	hogan_experiment_suite(sc, parent->name);
-#endif
-	for (i = 2; i < ac; i++) {
-		arg = av[i];
-		if (!strncmp(arg, "memtable=", 9)) {
-			memtable_set = 1;
-			e = VNUM_2bytes(arg + 9, &u, 0);
-			sc->memtable = u;
-		} else if (!strncmp(arg, "blockcache=", 11)) {
-			e = VNUM_2bytes(arg + 11, &u, 0);
-			sc->blockcache = u;
-		} else if (!strncmp(arg, "min_blob=", 9)) {
-			e = VNUM_2bytes(arg + 9, &u, 0);
-			sc->min_blob = u;
-		} else if (!strncmp(arg, "tags=", 5)) {
-			if (arg[5] == '\0' || strlen(arg + 5) > 128 ||
-			    strpbrk(arg + 5, " :\t,\r\n") != NULL)
-				e = "tags must be one HTTP field name";
-			else {
-				sc->tags_header = strdup(arg + 5);
-				AN(sc->tags_header);
-				e = NULL;
-			}
-		} else if (!strncmp(arg, "sst_index=", 10)) {
-			e = NULL;
-			if (!strcmp(arg + 10, "binary"))
-				sc->sst_index = 0;
-			else if (!strcmp(arg + 10, "fixed"))
-				sc->sst_index = 1;
-			else if (!strcmp(arg + 10, "partitioned"))
-				sc->sst_index = 2;
-			else
-				e = "sst_index must be binary, fixed or partitioned";
-		} else if (hogan_tuning_arg(sc, arg, &e)) {
-		} else if (!strncmp(arg, "tag_history=", 12)) {
-			errno = 0;
-			u = strtoumax(arg + 12, &p, 10);
-			if (errno != 0 || !hogan_isdigit(arg[12]) || *p != '\0' || u == 0)
-				e = "tag_history must be a count from 1";
-			else {
-				sc->tag_history_cap = u;
-				e = NULL;
-			}
-		} else if (!strncmp(arg, "walk=", 5)) {
-			e = NULL;
-			sc->walk_set = 1;
-			if (!strcmp(arg + 5, "off"))
-				sc->walk = HOGAN_WALK_OFF;
-			else if (!strcmp(arg + 5, "count"))
-				sc->walk = HOGAN_WALK_COUNT;
-			else if (!strcmp(arg + 5, "kill"))
-				sc->walk = HOGAN_WALK_KILL;
-			else if (!strcmp(arg + 5, "on"))
-				sc->walk = HOGAN_WALK_ON;
-			else
-				e = "walk must be off, count, kill or on";
-		} else if (!strcmp(arg, "readiness=required")) {
-			sc->tag_readiness_required = 1;
-			e = NULL;
-		} else if (!strcmp(arg, "readiness=legacy")) {
-			sc->tag_readiness_required = 0;
-			e = NULL;
-		} else if (!strncmp(arg, "queue=", 6)) {
-			e = VNUM_2bytes(arg + 6, &u, 0);
-			sc->q_cap = u;
-		} else if (!strncmp(arg, "linger=", 7)) {
-			errno = 0;
-			lu = strtoul(arg + 7, &p, 10);
-			if (errno != 0 || !hogan_isdigit(arg[7]) || *p != '\0' || lu > 1000000)
-				e = "linger must be 0 to 1000000 (µs)";
-			else
-				sc->linger = (unsigned)lu;
-		} else if (!strcmp(arg, "direct_reads=1")) {
-			sc->direct_reads = 1;
-			e = NULL;
-		} else if (!strcmp(arg, "direct_reads=0")) {
-			sc->direct_reads = 0;
-			e = NULL;
-		} else if (!strcmp(arg, "direct_writes=1")) {
-			sc->direct_writes = 1;
-			e = NULL;
-		} else if (!strcmp(arg, "direct_writes=0")) {
-			sc->direct_writes = 0;
-			e = NULL;
-		} else if (!strcmp(arg, "blob_gc=1")) {
-			sc->blob_gc = 1;
-			e = NULL;
-		} else if (!strcmp(arg, "blob_gc=0")) {
-			sc->blob_gc = 0;
-			e = NULL;
-		} else if (!strncmp(arg, "objects=", 8)) {
-			errno = 0;
-			u = strtoumax(arg + 8, &p, 10);
-			if (errno != 0 || !hogan_isdigit(arg[8]) || *p != '\0' || u == 0)
-				e = "objects must be a count from 1";
-			else
-				sc->cap_objects = u;
-		} else if (!strncmp(arg, "disk=", 5)) {
-			e = VNUM_2bytes(arg + 5, &u, 0);
-			if (e == NULL && u < 1024 * 1024)
-				e = "disk must be at least 1M";
-			sc->cap_disk = u;
-		} else if (!strncmp(arg, "gc_cutoff=", 10)) {
-			errno = 0;
-			d = strtod(arg + 10, &p);
-			if (errno != 0 || p == arg + 10 || *p != '\0' || !(d > 0.0 && d <= 1.0))
-				e = "gc_cutoff must be a fraction above 0, up to 1";
-			else {
-				sc->gc_cutoff = d;
-				gc_cutoff_set = 1;
-			}
-#ifdef HOGAN_DEBUG
-		} else if (!strncmp(arg, "test_write_gate=", 16)) {
-			if (arg[16] != '/')
-				e = "test_write_gate must be an absolute path";
-			else {
-				sc->test_write_gate = strdup(arg + 16);
-				AN(sc->test_write_gate);
-				e = NULL;
-			}
-		} else if (!strncmp(arg, "test_flush_fail=", 16)) {
-			if (arg[16] != '/')
-				e = "test_flush_fail must be an absolute path";
-			else {
-				sc->test_flush_fail = strdup(arg + 16);
-				AN(sc->test_flush_fail);
-				e = NULL;
-			}
-		} else if (!strncmp(arg, "test_late_free=", 15)) {
-			if (arg[15] != '/')
-				e = "test_late_free must be an absolute path";
-			else {
-				sc->test_late_free = strdup(arg + 15);
-				AN(sc->test_late_free);
-				e = NULL;
-			}
-		} else if (!strncmp(arg, "test_restore_unclean=", 21)) {
-			if (strcmp(arg + 21, "1"))
-				e = "test_restore_unclean must be 1";
-			else {
-				sc->test_restore_unclean = 1;
-				e = NULL;
-			}
-		} else if (!strncmp(arg, "test_tag_pending_buckets=", 25)) {
-			if (strcmp(arg + 25, "1"))
-				e = "test_tag_pending_buckets must be 1";
-			else {
-				sc->test_tag_pending_one_bucket = 1;
-				e = NULL;
-			}
-		} else if (!strncmp(arg, "test_tag_pending_probe=", 23)) {
-			if (arg[23] != '/')
-				e = "test_tag_pending_probe must be an absolute path";
-			else {
-				sc->test_tag_pending_probe = strdup(arg + 23);
-				AN(sc->test_tag_pending_probe);
-				e = NULL;
-			}
-		} else if (!strncmp(arg, "test_tag_save_fail=", 19)) {
-			if (arg[19] != '/')
-				e = "test_tag_save_fail must be an absolute path";
-			else {
-				sc->test_tag_save_fail = strdup(arg + 19);
-				AN(sc->test_tag_save_fail);
-				e = NULL;
-			}
-		} else if (!strncmp(arg, "test_tag_gen_gate=", 18)) {
-			if (arg[18] != '/')
-				e = "test_tag_gen_gate must be an absolute path";
-			else {
-				sc->test_tag_gen_gate = strdup(arg + 18);
-				AN(sc->test_tag_gen_gate);
-				e = NULL;
-			}
-		} else if (!strncmp(arg, "test_tag_gen_fail=", 18)) {
-			if (arg[18] != '/')
-				e = "test_tag_gen_fail must be an absolute path";
-			else {
-				sc->test_tag_gen_fail = strdup(arg + 18);
-				AN(sc->test_tag_gen_fail);
-				e = NULL;
-			}
-		} else if (!strncmp(arg, "test_tag_gen_ambiguous=", 23)) {
-			if (arg[23] != '/')
-				e = "test_tag_gen_ambiguous must be an absolute path";
-			else {
-				sc->test_tag_gen_ambiguous = strdup(arg + 23);
-				AN(sc->test_tag_gen_ambiguous);
-				e = NULL;
-			}
-		} else if (!strncmp(arg, "test_tag_read_fail=", 19)) {
-			errno = 0;
-			u = strtoumax(arg + 19, &p, 10);
-			if (errno != 0 || !hogan_isdigit(arg[19]) || *p != '\0' || u == 0)
-				e = "test_tag_read_fail must be a read number from 1";
-			else
-				sc->test_tag_read_fail = u;
-		} else if (!strncmp(arg, "test_tag_record_corrupt=", 24)) {
-			if (arg[24] != '/')
-				e = "test_tag_record_corrupt must be an absolute path";
-			else {
-				sc->test_tag_record_corrupt = strdup(arg + 24);
-				AN(sc->test_tag_record_corrupt);
-				e = NULL;
-			}
-		} else if (!strncmp(arg, "test_tag_record_missing=", 24)) {
-			if (arg[24] != '/')
-				e = "test_tag_record_missing must be an absolute path";
-			else {
-				sc->test_tag_record_missing = strdup(arg + 24);
-				AN(sc->test_tag_record_missing);
-				e = NULL;
-			}
-		} else if (!strncmp(arg, "test_save_gate=", 15)) {
-			if (arg[15] != '/')
-				e = "test_save_gate must be an absolute path";
-			else {
-				sc->test_save_gate = strdup(arg + 15);
-				AN(sc->test_save_gate);
-				e = NULL;
-			}
-		} else if (!strncmp(arg, "test_load_gate=", 15)) {
-			if (arg[15] != '/')
-				e = "test_load_gate must be an absolute path";
-			else {
-				sc->test_load_gate = strdup(arg + 15);
-				AN(sc->test_load_gate);
-				e = NULL;
-			}
-		} else if (!strncmp(arg, "test_walk_now=", 14)) {
-			if (arg[14] != '/')
-				e = "test_walk_now must be an absolute path";
-			else {
-				sc->test_walk_now = strdup(arg + 14);
-				AN(sc->test_walk_now);
-				e = NULL;
-			}
-		} else if (!strncmp(arg, "test_walk_gate=", 15)) {
-			if (arg[15] != '/')
-				e = "test_walk_gate must be an absolute path";
-			else {
-				sc->test_walk_gate = strdup(arg + 15);
-				AN(sc->test_walk_gate);
-				e = NULL;
-			}
-		} else if (!strncmp(arg, "test_tag_history_min=", 21)) {
-			errno = 0;
-			u = strtoumax(arg + 21, &p, 10);
-			if (errno != 0 || !hogan_isdigit(arg[21]) || *p != '\0' || u < 4 ||
-			    u > 1024)
-				e = "test_tag_history_min must be 4 to 1024 (slots)";
-			else
-				sc->tag_history_min = (size_t)u;
-		} else if (!strncmp(arg, "test_tag_trim_gate=", 19)) {
-			if (arg[19] != '/')
-				e = "test_tag_trim_gate must be an absolute path";
-			else {
-				sc->test_tag_trim_gate = strdup(arg + 19);
-				AN(sc->test_tag_trim_gate);
-				e = NULL;
-			}
-		} else if (!strncmp(arg, "test_tag_trim=", 14)) {
-			errno = 0;
-			u = strtoumax(arg + 14, &p, 10);
-			if (errno != 0 || !hogan_isdigit(arg[14]) || *p != '\0' || u < 1 ||
-			    u > UINT32_MAX)
-				e = "test_tag_trim must be 1 to 4294967295 (entries)";
-			else
-				sc->test_tag_trim = (size_t)u;
-		} else if (!strncmp(arg, "test_walk_set_max=", 18)) {
-			errno = 0;
-			u = strtoumax(arg + 18, &p, 10);
-			if (errno != 0 || !hogan_isdigit(arg[18]) || *p != '\0' || u == 0 ||
-			    u > HOGAN_WALK_SET_MAX)
-				e = "test_walk_set_max must be 1 to 65536";
-			else
-				sc->test_walk_set_max = (size_t)u;
-		} else if (!strncmp(arg, "test_walk_interval=", 19)) {
-			errno = 0;
-			lu = strtoul(arg + 19, &p, 10);
-			if (errno != 0 || !hogan_isdigit(arg[19]) || *p != '\0' || lu < 1 ||
-			    lu > 3600000)
-				e = "test_walk_interval must be 1 to 3600000 (ms)";
-			else
-				sc->walk_base = lu / 1e3;
-		} else if (!strncmp(arg, "test_walk_nokill=", 17)) {
-			if (strcmp(arg + 17, "1"))
-				e = "test_walk_nokill must be 1";
-			else {
-				sc->test_walk_nokill = 1;
-				e = NULL;
-			}
-		} else if (!strncmp(arg, "test_walk_record_corrupt=", 25)) {
-			if (arg[25] != '/')
-				e = "test_walk_record_corrupt must be an absolute path";
-			else {
-				sc->test_walk_record_corrupt = strdup(arg + 25);
-				AN(sc->test_walk_record_corrupt);
-				e = NULL;
-			}
-		} else if (!strncmp(arg, "test_walk_iter_fail=", 20)) {
-			errno = 0;
-			u = strtoumax(arg + 20, &p, 10);
-			if (errno != 0 || !hogan_isdigit(arg[20]) || *p != '\0' || u == 0)
-				e = "test_walk_iter_fail must be a record count from 1";
-			else
-				sc->test_walk_iter_fail = u;
-		} else if (!strncmp(arg, "test_walk_queued_max=", 21)) {
-			errno = 0;
-			u = strtoumax(arg + 21, &p, 10);
-			if (errno != 0 || !hogan_isdigit(arg[21]) || *p != '\0' || u == 0 ||
-			    u > HOGAN_WALK_QUEUED_MAX)
-				e = "test_walk_queued_max must be 1 to 4096";
-			else
-				sc->test_walk_queued_max = (size_t)u;
-		} else if (!strncmp(arg, "test_walk_held_max=", 19)) {
-			errno = 0;
-			u = strtoumax(arg + 19, &p, 10);
-			if (errno != 0 || !hogan_isdigit(arg[19]) || *p != '\0' || u == 0 ||
-			    u > HOGAN_WALK_HELD_MAX)
-				e = "test_walk_held_max must be 1 to 65536";
-			else
-				sc->test_walk_held_max = (size_t)u;
-		} else if (!strncmp(arg, "test_walk_backlog=", 18)) {
-			errno = 0;
-			lu = strtoul(arg + 18, &p, 10);
-			if (errno != 0 || !hogan_isdigit(arg[18]) || *p != '\0' || lu < 1 ||
-			    lu > HOGAN_WALK_BACKLOG)
-				e = "test_walk_backlog must be 1 to 4096";
-			else
-				sc->test_walk_backlog = (unsigned)lu;
-		} else if (!strncmp(arg, "test_walk_kill_id=", 18)) {
-			if (arg[18] != '/')
-				e = "test_walk_kill_id must be an absolute path";
-			else {
-				sc->test_walk_kill_id = strdup(arg + 18);
-				AN(sc->test_walk_kill_id);
-				e = NULL;
-			}
-		} else if (!strncmp(arg, "test_insert_gate=", 17)) {
-			if (arg[17] != '/')
-				e = "test_insert_gate must be an absolute path";
-			else {
-				sc->test_insert_gate = strdup(arg + 17);
-				AN(sc->test_insert_gate);
-				e = NULL;
-			}
-		} else if (!strncmp(arg, "test_publish_gate=", 18)) {
-			if (arg[18] != '/')
-				e = "test_publish_gate must be an absolute path";
-			else {
-				sc->test_publish_gate = strdup(arg + 18);
-				AN(sc->test_publish_gate);
-				e = NULL;
-			}
-		} else if (!strncmp(arg, "test_fetch_end_gate=", 20)) {
-			if (arg[20] != '/')
-				e = "test_fetch_end_gate must be an absolute path";
-			else {
-				sc->test_fetch_end_gate = strdup(arg + 20);
-				AN(sc->test_fetch_end_gate);
-				e = NULL;
-			}
-		} else if (!strncmp(arg, "test_walk_retire_fail=", 22)) {
-			if (arg[22] != '/')
-				e = "test_walk_retire_fail must be an absolute path";
-			else {
-				sc->test_walk_retire_fail = strdup(arg + 22);
-				AN(sc->test_walk_retire_fail);
-				e = NULL;
-			}
-		} else if (!strncmp(arg, "test_walk_wait=", 15)) {
-			errno = 0;
-			lu = strtoul(arg + 15, &p, 10);
-			if (errno != 0 || !hogan_isdigit(arg[15]) || *p != '\0' || lu < 1 ||
-			    lu > 30000)
-				e = "test_walk_wait must be 1 to 30000 (ms)";
-			else
-				sc->test_walk_wait = lu / 1e3;
-		} else if (!strncmp(arg, "test_stale_gate=", 16)) {
-			if (arg[16] != '/')
-				e = "test_stale_gate must be an absolute path";
-			else {
-				sc->test_stale_gate = strdup(arg + 16);
-				AN(sc->test_stale_gate);
-				e = NULL;
-			}
-		} else if (!strncmp(arg, "test_free_gate=", 15)) {
-			if (arg[15] != '/')
-				e = "test_free_gate must be an absolute path";
-			else {
-				sc->test_free_gate = strdup(arg + 15);
-				AN(sc->test_free_gate);
-				e = NULL;
-			}
-		} else if (!strncmp(arg, "test_write_step=", 16)) {
-			if (arg[16] != '/')
-				e = "test_write_step must be an absolute path";
-			else {
-				sc->test_write_step = strdup(arg + 16);
-				AN(sc->test_write_step);
-				e = NULL;
-			}
-		} else if (!strncmp(arg, "test_free_delay=", 16)) {
-			errno = 0;
-			lu = strtoul(arg + 16, &p, 10);
-			if (errno != 0 || !hogan_isdigit(arg[16]) || *p != '\0' || lu > 10000000)
-				e = "test_free_delay must be 0 to 10000000 (µs)";
-			else
-				sc->test_free_delay = (unsigned)lu;
-		} else if (!strcmp(arg, "test_esi_nuke=1")) {
-			sc->test_esi_nuke = 1;
-		} else if (!strncmp(arg, "test_unsaved=", 13)) {
-			e = VNUM_2bytes(arg + 13, &u, 0);
-			if (e == NULL && u == 0)
-				e = "test_unsaved must be above 0";
-			sc->unsaved_keep = u;
-		} else if (!strncmp(arg, "test_compact_idle=", 18)) {
-			errno = 0;
-			lu = strtoul(arg + 18, &p, 10);
-			if (errno != 0 || !hogan_isdigit(arg[18]) || *p != '\0' || lu < 1 ||
-			    lu > 3600)
-				e = "test_compact_idle must be 1 to 3600 (s)";
-			else
-				sc->compact_idle = (unsigned)lu;
-		} else if (!strncmp(arg, "test_read_fail=", 15)) {
-			errno = 0;
-			u = strtoumax(arg + 15, &p, 10);
-			if (errno != 0 || !hogan_isdigit(arg[15]) || *p != '\0' || u == 0)
-				e = "test_read_fail must be a read number from 1";
-			else
-				sc->test_read_fail = u;
-		} else if (!strncmp(arg, "test_write_fail=", 16)) {
-			if (arg[16] != '/')
-				e = "test_write_fail must be an absolute path";
-			else {
-				sc->test_write_fail = strdup(arg + 16);
-				AN(sc->test_write_fail);
-				e = NULL;
-			}
-		} else if (!strncmp(arg, "test_ban_fail=", 14)) {
-			if (arg[14] != '/')
-				e = "test_ban_fail must be an absolute path";
-			else {
-				sc->test_ban_fail = strdup(arg + 14);
-				AN(sc->test_ban_fail);
-				e = NULL;
-			}
-		} else if (!strncmp(arg, "test_export_delay=", 18)) {
-			errno = 0;
-			lu = strtoul(arg + 18, &p, 10);
-			if (errno != 0 || !hogan_isdigit(arg[18]) || *p != '\0' || lu > 10000000)
-				e = "test_export_delay must be 0 to 10000000 (µs)";
-			else
-				sc->test_export_delay = (unsigned)lu;
-		} else if (!strncmp(arg, "test_meta_delay=", 16)) {
-			errno = 0;
-			lu = strtoul(arg + 16, &p, 10);
-			if (errno != 0 || !hogan_isdigit(arg[16]) || *p != '\0' || lu > 10000000)
-				e = "test_meta_delay must be 0 to 10000000 (µs)";
-			else
-				sc->test_meta_delay = (unsigned)lu;
-		} else if (!strncmp(arg, "test_nofile=", 12)) {
-			errno = 0;
-			u = strtoumax(arg + 12, &p, 10);
-			if (errno != 0 || !hogan_isdigit(arg[12]) || *p != '\0' || u < 64 ||
-			    u > UINT_MAX)
-				e = "test_nofile must be a limit from 64";
-			else
-				sc->test_nofile = (unsigned)u;
-#endif
-		} else
-			ARGV_ERR("(-s%s) unknown option \"%s\"\n", parent->name, arg);
-		if (e != NULL)
-			ARGV_ERR("(-s%s) \"%s\": %s\n", parent->name, arg, e);
-	}
-	if (sc->q_cap == 0) {
-		sc->q_cap = sc->mem_max / 8;
-		if (sc->q_cap > 64 << 20)
-			sc->q_cap = 64 << 20;
+	hogan_parse_args(sc, parent->name, ac, av, &memtable_set, &gc_cutoff_set);
+	if (sc->cfg.q_cap == 0) {
+		sc->cfg.q_cap = sc->cfg.mem_max / 8;
+		if (sc->cfg.q_cap > 64 << 20)
+			sc->cfg.q_cap = 64 << 20;
 	}
 	/* A fixed share, queue='s default, so that with that default any
 	 * object small enough to save can be kept while saves are stopped.
 	 * With the hard limit reached, a full queue and a batch being written
 	 * still leave about half of the RAM size for saved bodies and the
 	 * fetches of objects to save. */
-	if (sc->unsaved_keep == 0)
-		sc->unsaved_keep = sc->mem_max / 8;
-	sc->unsaved_max = 2 * sc->unsaved_keep;
+	if (sc->cfg.unsaved_keep == 0)
+		sc->cfg.unsaved_keep = sc->cfg.mem_max / 8;
+	sc->cfg.unsaved_max = 2 * sc->cfg.unsaved_keep;
 	/* Large memtables cut compaction work several times over, but the
 	 * write buffers hold recent bodies in RAM outside the -s budget, so
 	 * they scale with it: a fixed 256M next to a 256M budget would serve
 	 * much of the "disk" traffic from the memtable instead. */
 	if (!memtable_set) {
-		sc->memtable = sc->mem_max / 8;
-		if (sc->memtable < 16 << 20)
-			sc->memtable = 16 << 20;
-		if (sc->memtable > 256 << 20)
-			sc->memtable = 256 << 20;
+		sc->cfg.memtable = sc->cfg.mem_max / 8;
+		if (sc->cfg.memtable < 16 << 20)
+			sc->cfg.memtable = 16 << 20;
+		if (sc->cfg.memtable > 256 << 20)
+			sc->cfg.memtable = 256 << 20;
 	}
-	if (gc_cutoff_set && !sc->blob_gc)
+	if (gc_cutoff_set && !sc->cfg.blob_gc)
 		ARGV_ERR("(-s%s) gc_cutoff= needs blob_gc=1\n", parent->name);
-	if (sc->tag_readiness_required && sc->tags_header == NULL)
+	if (sc->cfg.tag_readiness_required && sc->cfg.tags_header == NULL)
 		ARGV_ERR("(-s%s) readiness=required needs tags=\n", parent->name);
-	if (sc->walk_set && sc->walk != HOGAN_WALK_OFF && sc->tags_header == NULL)
+	if (sc->cfg.walk_set && sc->cfg.walk != HOGAN_WALK_OFF && sc->cfg.tags_header == NULL)
 		ARGV_ERR("(-s%s) walk=count, walk=kill and walk=on need "
 			 "tags=\n",
 		    parent->name);
-	if (sc->tags_header == NULL)
-		sc->walk = HOGAN_WALK_OFF;
+	if (sc->cfg.tags_header == NULL)
+		sc->cfg.walk = HOGAN_WALK_OFF;
 #ifdef HOGAN_DEBUG
 	if ((sc->test_walk_now != NULL || sc->test_walk_gate != NULL || sc->test_walk_wait > 0) &&
-	    sc->walk == HOGAN_WALK_OFF)
+	    sc->cfg.walk == HOGAN_WALK_OFF)
 		ARGV_ERR("(-s%s) test_walk_now=, test_walk_gate= and "
 			 "test_walk_wait= need walk=count, walk=kill or walk=on\n",
 		    parent->name);
 	if ((sc->test_walk_nokill || sc->test_walk_backlog > 0 || sc->test_walk_kill_id != NULL) &&
-	    sc->walk < HOGAN_WALK_KILL)
+	    sc->cfg.walk < HOGAN_WALK_KILL)
 		ARGV_ERR("(-s%s) test_walk_nokill=, test_walk_backlog= and "
 			 "test_walk_kill_id= need walk=kill or walk=on\n",
 		    parent->name);
-	if (sc->test_walk_retire_fail != NULL && sc->walk != HOGAN_WALK_ON)
+	if (sc->test_walk_retire_fail != NULL && sc->cfg.walk != HOGAN_WALK_ON)
 		ARGV_ERR("(-s%s) test_walk_retire_fail= needs walk=on\n", parent->name);
 #endif
-	if (sc->cap_disk > 0) {
+	if (sc->cfg.cap_disk > 0) {
 		/* Without blob garbage collection a blob file comes back
 		 * only once every body in it is deleted, so saves can stop
 		 * for good, and the last resort could nuke the whole cache
 		 * trying to empty one. */
-		if (!sc->blob_gc)
+		if (!sc->cfg.blob_gc)
 			ARGV_ERR("(-s%s) disk= needs blob_gc=1: without blob "
 				 "garbage collection a blob file is reclaimed only "
 				 "once every body in it is deleted\n",
 			    parent->name);
 		/* The cutoff's default divides by it, and RocksDB would turn
 		 * 0 into its own default behind the reserve's back. */
-		if (sc->memtable == 0)
+		if (sc->cfg.memtable == 0)
 			ARGV_ERR("(-s%s) disk= needs a memtable= above 0\n", parent->name);
 		/* A body stored inline in the SST rather than in a blob
 		 * file is rewritten by every compaction of its level, so a
 		 * body compaction could rewrite up to all live bytes, which
 		 * the reserve does not cover. */
-		if (sc->min_blob > 0)
+		if (sc->cfg.min_blob > 0)
 			ARGV_ERR("(-s%s) disk= needs min_blob=0: bodies "
 				 "kept in the SST files make a body compaction "
 				 "rewrite up to all live bytes, more than the "
 				 "reserve for one allows\n",
 			    parent->name);
-		sc->live_target = (uint64_t)((double)sc->cap_disk * HOGAN_FILL);
+		sc->cfg.live_target = (uint64_t)((double)sc->cfg.cap_disk * HOGAN_FILL);
 		/* No larger than queue=, so that the two queue= of the
 		 * reserve cover every save in flight: one being written and
 		 * one queued. A larger body would go in alone, and a second
 		 * could follow it while it is written. */
-		sc->too_big = sc->live_target / HOGAN_TOO_BIG_DIV;
-		if (sc->too_big > sc->q_cap)
-			sc->too_big = sc->q_cap;
+		sc->cfg.too_big = sc->cfg.live_target / HOGAN_TOO_BIG_DIV;
+		if (sc->cfg.too_big > sc->cfg.q_cap)
+			sc->cfg.too_big = sc->cfg.q_cap;
 	}
 	if (!gc_cutoff_set)
-		sc->gc_cutoff =
-		    sc->cap_disk > 0 ? hogan_cutoff_default(sc->memtable, sc->live_target) : 0.25;
-	if (sc->cap_disk > 0 && !hogan_disk_fits(sc, sc->cap_disk, gc_cutoff_set)) {
+		sc->cfg.gc_cutoff = sc->cfg.cap_disk > 0
+		    ? hogan_cutoff_default(sc->cfg.memtable, sc->cfg.live_target)
+		    : 0.25;
+	if (sc->cfg.cap_disk > 0 && !hogan_disk_fits(sc, sc->cfg.cap_disk, gc_cutoff_set)) {
 		min = hogan_disk_min(sc, gc_cutoff_set);
 		if (min == 0)
 			ARGV_ERR("(-s%s) gc_cutoff=%g is too high for any "
 				 "disk=: one body compaction would take more room "
 				 "than half of disk= leaves\n",
-			    parent->name, sc->gc_cutoff);
-		lt = (uint64_t)((double)sc->cap_disk * HOGAN_FILL);
+			    parent->name, sc->cfg.gc_cutoff);
+		lt = (uint64_t)((double)sc->cfg.cap_disk * HOGAN_FILL);
 		ARGV_ERR("(-s%s) disk=%ju is too small for these settings. "
 			 "It must hold a full cache, %ju bytes (the live target, "
 			 "half of disk=, x %g for the SST files and WAL beside the "
@@ -9122,29 +7722,30 @@ static void v_matchproto_(storage_init_f)
 			 "and queue=%ju); and an empty database, %ju; and still "
 			 "leave room for garbage, or saves would stop for good. "
 			 "The smallest disk= these settings allow is %juM\n",
-		    parent->name, (uintmax_t)sc->cap_disk,
+		    parent->name, (uintmax_t)sc->cfg.cap_disk,
 		    (uintmax_t)((double)lt * HOGAN_FULL_RATIO), HOGAN_FULL_RATIO,
-		    (uintmax_t)hogan_reserve_job(lt, sc->gc_cutoff), HOGAN_JOB_FACTOR,
-		    sc->gc_cutoff, (uintmax_t)hogan_reserve_fixed(sc), (uintmax_t)sc->memtable,
-		    (uintmax_t)sc->q_cap, (uintmax_t)hogan_disk_floor(sc->memtable),
+		    (uintmax_t)hogan_reserve_job(lt, sc->cfg.gc_cutoff), HOGAN_JOB_FACTOR,
+		    sc->cfg.gc_cutoff, (uintmax_t)hogan_reserve_fixed(sc),
+		    (uintmax_t)sc->cfg.memtable, (uintmax_t)sc->cfg.q_cap,
+		    (uintmax_t)hogan_disk_floor(sc->cfg.memtable),
 		    (uintmax_t)((min + (1 << 20) - 1) >> 20));
 	}
 	/* Free space short of one compaction stops saves for good when
 	 * nothing else on the filesystem will free any, so disk= must fit
 	 * on it. On ext4 f_bavail leaves out the blocks kept for root. */
-	if (sc->cap_disk > 0) {
+	if (sc->cfg.cap_disk > 0) {
 		fe = hogan_fs_room(sc, &room, &have);
 		if (fe != 0)
 			ARGV_ERR("(-s%s) cannot measure the filesystem of %s: "
 				 "%s\n",
-			    parent->name, sc->path, strerror(fe));
-		if (sc->cap_disk > room)
+			    parent->name, sc->cfg.path, strerror(fe));
+		if (sc->cfg.cap_disk > room)
 			ARGV_ERR("(-s%s) disk=%ju is more than the filesystem "
 				 "of %s has room for: the database takes %ju bytes "
 				 "and %ju more are free, so the largest disk= that "
 				 "fits is %juM\n",
-			    parent->name, (uintmax_t)sc->cap_disk, sc->path, (uintmax_t)have,
-			    (uintmax_t)(room - have), (uintmax_t)(room >> 20));
+			    parent->name, (uintmax_t)sc->cfg.cap_disk, sc->cfg.path,
+			    (uintmax_t)have, (uintmax_t)(room - have), (uintmax_t)(room >> 20));
 	}
 }
 
@@ -9176,47 +7777,47 @@ static void v_matchproto_(storage_open_f) hogan_open(struct stevedore *st)
 		PTOK(pthread_mutex_init(&sc->reg[i].mtx, NULL));
 	}
 	VTAILQ_INIT(&sc->res_list);
-	PTOK(pthread_mutex_init(&sc->tag_change_mtx, NULL));
-	PTOK(pthread_mutex_init(&sc->tag_order_mtx, NULL));
-	PTOK(pthread_mutex_init(&sc->tag_view_mtx, NULL));
-	VTAILQ_INIT(&sc->tag_fetches);
+	PTOK(pthread_mutex_init(&sc->tags.change_mtx, NULL));
+	PTOK(pthread_mutex_init(&sc->tags.order_mtx, NULL));
+	PTOK(pthread_mutex_init(&sc->tags.view_mtx, NULL));
+	VTAILQ_INIT(&sc->tags.fetches);
 	/* The fixed directory costs 32 KiB on 64-bit builds; node/set bytes
 	 * remain separately bounded and return to zero after the writer drains. */
-	if (sc->tags_header != NULL) {
-		sc->tag_pending = calloc(HOGAN_PENDING_BUCKETS, sizeof *sc->tag_pending);
-		AN(sc->tag_pending);
+	if (sc->cfg.tags_header != NULL) {
+		sc->tags.pending = calloc(HOGAN_PENDING_BUCKETS, sizeof *sc->tags.pending);
+		AN(sc->tags.pending);
 	}
-	PTOK(pthread_mutex_init(&sc->q_mtx, NULL));
+	PTOK(pthread_mutex_init(&sc->q.mtx, NULL));
 	PTOK(pthread_mutex_init(&sc->ring_mtx, NULL));
-	PTOK(pthread_mutex_init(&sc->bans_mtx, NULL));
+	PTOK(pthread_mutex_init(&sc->q.bans_mtx, NULL));
 	/* The linger and gauge deadlines are monotonic: a wall-clock step
 	 * must not stall the writer or the gauges. */
 	PTOK(pthread_condattr_init(&ca));
 	PTOK(pthread_condattr_setclock(&ca, CLOCK_MONOTONIC));
-	PTOK(pthread_cond_init(&sc->q_work, &ca));
-	PTOK(pthread_cond_init(&sc->g_cond, &ca));
-	PTOK(pthread_cond_init(&sc->walk_cond, &ca));
+	PTOK(pthread_cond_init(&sc->q.work, &ca));
+	PTOK(pthread_cond_init(&sc->disk.g_cond, &ca));
+	PTOK(pthread_cond_init(&sc->tags.walk_cond, &ca));
 	PTOK(pthread_condattr_destroy(&ca));
-	PTOK(pthread_mutex_init(&sc->walk_mtx, NULL));
-	PTOK(pthread_mutex_init(&sc->g_mtx, NULL));
-	PTOK(pthread_cond_init(&sc->q_done, NULL));
-	PTOK(pthread_cond_init(&sc->c_cond, NULL));
+	PTOK(pthread_mutex_init(&sc->tags.walk_mtx, NULL));
+	PTOK(pthread_mutex_init(&sc->disk.g_mtx, NULL));
+	PTOK(pthread_cond_init(&sc->q.done, NULL));
+	PTOK(pthread_cond_init(&sc->disk.c_cond, NULL));
 	/* After a restart, the loader's drops wait for a compaction as
 	 * long as deletes in a quiet cache would. */
-	sc->last_save_ms = (uint64_t)(VTIM_mono() * 1e3);
-	VTAILQ_INIT(&sc->queue);
+	sc->disk.last_save_ms = (uint64_t)(VTIM_mono() * 1e3);
+	VTAILQ_INIT(&sc->q.list);
 	sc->stats = VSC_hogan_New(NULL, NULL, "%s", st->ident);
-	sc->stats->g_space = sc->mem_max;
-	sc->stats->g_gc_cutoff = sc->blob_gc ? (uint64_t)(sc->gc_cutoff * 1000.0 + 0.5) : 0;
-	if (sc->tag_readiness_required) {
+	sc->stats->g_space = sc->cfg.mem_max;
+	sc->stats->g_gc_cutoff = sc->cfg.blob_gc ? (uint64_t)(sc->cfg.gc_cutoff * 1000.0 + 0.5) : 0;
+	if (sc->cfg.tag_readiness_required) {
 		static const char hex[] = "0123456789abcdef";
 
 		AZ(VRND_RandomCrypto(nonce, sizeof nonce));
 		for (i = 0; i < (int)sizeof nonce; i++) {
-			sc->tag_incarnation[2 * i] = hex[nonce[i] >> 4];
-			sc->tag_incarnation[2 * i + 1] = hex[nonce[i] & 15];
+			sc->tags.incarnation[2 * i] = hex[nonce[i] >> 4];
+			sc->tags.incarnation[2 * i + 1] = hex[nonce[i] & 15];
 		}
-		sc->tag_startup_unready = 1;
+		sc->tags.startup_unready = 1;
 		sc->stats->g_tag_startup_unready = 1;
 	}
 	/* Indices are process-local. Saturation keeps new values inline. */
@@ -9226,7 +7827,7 @@ static void v_matchproto_(storage_open_f) hogan_open(struct stevedore *st)
 	hogan_open_files(sc);
 	hogan_db_open(sc);
 	hogan_load_bans(sc);
-	if (sc->cap_disk > 0) {
+	if (sc->cfg.cap_disk > 0) {
 		/* Before any fetch can save: the files may already be over
 		 * disk=, and then saves start stopped. */
 		(void)hogan_disk_update(sc);
@@ -9234,19 +7835,20 @@ static void v_matchproto_(storage_open_f) hogan_open(struct stevedore *st)
 		    "hogan: disk=%ju: live bytes kept to %ju, "
 		    "objects over %ju bytes not saved, reserve %ju now, "
 		    "%ju bytes in the directory, blob GC cutoff %.4f\n",
-		    (uintmax_t)sc->cap_disk, (uintmax_t)sc->live_target, (uintmax_t)sc->too_big,
-		    (uintmax_t)sc->disk_reserve, (uintmax_t)sc->disk_scanned, sc->gc_cutoff);
-		PTOK(pthread_create(&sc->compactor, NULL, hogan_compactor, sc));
+		    (uintmax_t)sc->cfg.cap_disk, (uintmax_t)sc->cfg.live_target,
+		    (uintmax_t)sc->cfg.too_big, (uintmax_t)sc->disk.reserve,
+		    (uintmax_t)sc->disk.scanned, sc->cfg.gc_cutoff);
+		PTOK(pthread_create(&sc->disk.compactor, NULL, hogan_compactor, sc));
 	}
-	sc->q_running = 1;
-	PTOK(pthread_create(&sc->writer, NULL, hogan_writer, sc));
-	PTOK(pthread_create(&sc->gauges, NULL, hogan_gauges, sc));
-	PTOK(pthread_mutex_init(&sc->tag_purge_mtx, NULL));
-	PTOK(pthread_cond_init(&sc->tag_purge_cond, NULL));
-	VTAILQ_INIT(&sc->tag_purges);
-	if (sc->tags_header != NULL) {
-		WRK_BgThread(&sc->tag_purger, "hogan-tag-gen", hogan_tag_gen_writer, sc);
-		sc->tag_purge_started = 1;
+	sc->q.running = 1;
+	PTOK(pthread_create(&sc->q.writer, NULL, hogan_writer, sc));
+	PTOK(pthread_create(&sc->disk.gauges, NULL, hogan_gauges, sc));
+	PTOK(pthread_mutex_init(&sc->tags.purge_mtx, NULL));
+	PTOK(pthread_cond_init(&sc->tags.purge_cond, NULL));
+	VTAILQ_INIT(&sc->tags.purges);
+	if (sc->cfg.tags_header != NULL) {
+		WRK_BgThread(&sc->tags.purger, "hogan-tag-gen", hogan_tag_gen_writer, sc);
+		sc->tags.purge_started = 1;
 		hogan_tag_store_n++;
 	}
 
@@ -9261,11 +7863,11 @@ static void v_matchproto_(storage_open_f) hogan_open(struct stevedore *st)
 	(void)ObjSubscribeEvents(hogan_oc_event, sc, OEV_BANCHG | OEV_TTLCHG);
 	(void)ObjSubscribeEvents(hogan_oc_insert, sc, OEV_INSERT);
 	(void)ObjSubscribeEvents(hogan_oc_expire, sc, OEV_EXPIRE);
-	WRK_BgThread(&sc->loader, "hogan-load", hogan_loader, sc);
-	PTOK(pthread_join(sc->loader, NULL));
-	if (sc->walk != HOGAN_WALK_OFF) {
-		WRK_BgThread(&sc->walker, "hogan-walk", hogan_walker, sc);
-		sc->walker_started = 1;
+	WRK_BgThread(&sc->load.loader, "hogan-load", hogan_loader, sc);
+	PTOK(pthread_join(sc->load.loader, NULL));
+	if (sc->cfg.walk != HOGAN_WALK_OFF) {
+		WRK_BgThread(&sc->tags.walker, "hogan-walk", hogan_walker, sc);
+		sc->tags.walker_started = 1;
 	}
 	/* mgt_launch_child() kills a child that has not answered within the
 	 * larger of the two, and the next start then empties the store. */
@@ -9286,9 +7888,9 @@ static void hogan_set_closing(struct hogan_sc *sc)
 {
 
 	__atomic_store_n(&sc->closing, 1, __ATOMIC_RELEASE);
-	PTOK(pthread_mutex_lock(&sc->walk_mtx));
-	PTOK(pthread_cond_broadcast(&sc->walk_cond));
-	PTOK(pthread_mutex_unlock(&sc->walk_mtx));
+	PTOK(pthread_mutex_lock(&sc->tags.walk_mtx));
+	PTOK(pthread_cond_broadcast(&sc->tags.walk_cond));
+	PTOK(pthread_mutex_unlock(&sc->tags.walk_mtx));
 }
 
 /* What was written without the log is only in the memtables, so a
@@ -9362,53 +7964,53 @@ static void v_matchproto_(storage_close_f) hogan_close(const struct stevedore *s
 		 * does. */
 		hogan_set_closing(sc);
 		hogan_walk_join(sc);
-		if (sc->wiper_started) {
-			__atomic_store_n(&sc->wiper_stop, 1, __ATOMIC_RELEASE);
-			PTOK(pthread_join(sc->wiper, NULL));
-			sc->wiper_started = 0;
+		if (sc->load.wiper_started) {
+			__atomic_store_n(&sc->load.wiper_stop, 1, __ATOMIC_RELEASE);
+			PTOK(pthread_join(sc->load.wiper, NULL));
+			sc->load.wiper_started = 0;
 		}
 		return;
 	}
-	if (sc->walker_started && !sc->walker_joined) {
+	if (sc->tags.walker_started && !sc->tags.walker_joined) {
 		hogan_set_closing(sc);
 		hogan_walk_join(sc);
 	}
 	if (sc->db == NULL)
 		return;
-	if (sc->tag_purge_started) {
-		PTOK(pthread_mutex_lock(&sc->tag_purge_mtx));
-		sc->tag_purge_stop = 1;
-		PTOK(pthread_cond_broadcast(&sc->tag_purge_cond));
-		PTOK(pthread_mutex_unlock(&sc->tag_purge_mtx));
-		PTOK(pthread_join(sc->tag_purger, NULL));
+	if (sc->tags.purge_started) {
+		PTOK(pthread_mutex_lock(&sc->tags.purge_mtx));
+		sc->tags.purge_stop = 1;
+		PTOK(pthread_cond_broadcast(&sc->tags.purge_cond));
+		PTOK(pthread_mutex_unlock(&sc->tags.purge_mtx));
+		PTOK(pthread_join(sc->tags.purger, NULL));
 	}
 	/* Stopped like the writer, so that no hogan thread is inside
 	 * RocksDB while the child exits. */
-	PTOK(pthread_mutex_lock(&sc->g_mtx));
-	sc->g_stop = 1;
-	PTOK(pthread_cond_signal(&sc->g_cond));
-	PTOK(pthread_cond_signal(&sc->c_cond));
-	PTOK(pthread_mutex_unlock(&sc->g_mtx));
-	PTOK(pthread_join(sc->gauges, NULL));
-	if (sc->cap_disk > 0) {
+	PTOK(pthread_mutex_lock(&sc->disk.g_mtx));
+	sc->disk.g_stop = 1;
+	PTOK(pthread_cond_signal(&sc->disk.g_cond));
+	PTOK(pthread_cond_signal(&sc->disk.c_cond));
+	PTOK(pthread_mutex_unlock(&sc->disk.g_mtx));
+	PTOK(pthread_join(sc->disk.gauges, NULL));
+	if (sc->cfg.cap_disk > 0) {
 		/* A compaction can run for seconds; this makes it return. */
 		rocksdb_disable_manual_compaction(sc->db);
-		PTOK(pthread_join(sc->compactor, NULL));
+		PTOK(pthread_join(sc->disk.compactor, NULL));
 	}
 	/* The writer drains the queue before it exits. Anything freed later
 	 * is written by its caller (hogan_enqueue() returns 0). */
-	PTOK(pthread_mutex_lock(&sc->q_mtx));
-	sc->q_stop = 1;
-	PTOK(pthread_cond_signal(&sc->q_work));
-	PTOK(pthread_cond_broadcast(&sc->q_done));
-	PTOK(pthread_mutex_unlock(&sc->q_mtx));
-	PTOK(pthread_join(sc->writer, NULL));
+	PTOK(pthread_mutex_lock(&sc->q.mtx));
+	sc->q.stop = 1;
+	PTOK(pthread_cond_signal(&sc->q.work));
+	PTOK(pthread_cond_broadcast(&sc->q.done));
+	PTOK(pthread_mutex_unlock(&sc->q.mtx));
+	PTOK(pthread_join(sc->q.writer, NULL));
 	hogan_stop_flush(sc);
 	/* BAN_Shutdown()'s export has been written by now, if it was going
 	 * to be. */
-	PTOK(pthread_mutex_lock(&sc->q_mtx));
-	i = sc->ban_unsaved != 0;
-	PTOK(pthread_mutex_unlock(&sc->q_mtx));
+	PTOK(pthread_mutex_lock(&sc->q.mtx));
+	i = sc->q.ban_unsaved != 0;
+	PTOK(pthread_mutex_unlock(&sc->q.mtx));
 	if (i)
 		hogan_unclean(sc,
 		    "a ban is on disk neither by its key nor in "

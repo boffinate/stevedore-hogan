@@ -114,29 +114,29 @@ if name == "publication":
     replace(storage, "hogan_tag_set_stale_locked(sc, fs->reservation, set)", "0")
     replace(storage, "hogan_tag_set_stale_locked(sc, reservation, set)", "0")
 elif name == "history_load":
-    replace(storage, "sc->tag_gen != NULL && !hg_map_set", "0 && !hg_map_set")
+    replace(storage, "sc->tags.gen != NULL && !hg_map_set", "0 && !hg_map_set")
 elif name == "next_id":
-    replace(storage, "sc->tag_gen_high >= sc->next_id", "0")
+    replace(storage, "sc->tags.gen_high >= sc->next_id", "0")
 elif name == "restore_tagged":
     replace(storage, "if (ntags != 0)\n\t\thogan_flag_set(ho, HO_F_TAGGED);", "if (0)\n\t\thogan_flag_set(ho, HO_F_TAGGED);")
 elif name == "queued_tags":
     replace(stale, "pending != NULL", "0")
 elif name == "read_barrier":
-    replace(purge, "PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));\n\tPTOK(pthread_mutex_unlock(&sc->tag_order_mtx));", "/* Mutant: readers wait for durable sync. */\n\tPTOK(pthread_mutex_unlock(&sc->tag_order_mtx));")
-    replace(purge, "rocksdb_write(sc->db, wopt, wb, &err);", "rocksdb_write(sc->db, wopt, wb, &err);\n\tPTOK(pthread_mutex_unlock(&sc->tag_view_mtx));")
+    replace(purge, "PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));\n\tPTOK(pthread_mutex_unlock(&sc->tags.order_mtx));", "/* Mutant: readers wait for durable sync. */\n\tPTOK(pthread_mutex_unlock(&sc->tags.order_mtx));")
+    replace(purge, "rocksdb_write(sc->db, wopt, wb, &err);", "rocksdb_write(sc->db, wopt, wb, &err);\n\tPTOK(pthread_mutex_unlock(&sc->tags.view_mtx));")
 elif name == "pending_linear":
-    replace(storage, "\t\tsc->tag_pending = calloc(HOGAN_PENDING_BUCKETS,",
-        "\t\tsc->test_tag_pending_one_bucket = 1;\n\t\tsc->tag_pending = calloc(HOGAN_PENDING_BUCKETS,")
+    replace(storage, "\t\tsc->tags.pending = calloc(HOGAN_PENDING_BUCKETS,",
+        "\t\tsc->test_tag_pending_one_bucket = 1;\n\t\tsc->tags.pending = calloc(HOGAN_PENDING_BUCKETS,")
 elif name == "durability_ack":
     replace(purge, "if (injected)", "(void)injected;\n\tif (0)")
 elif name == "early_view":
-    replace(purge, "AN(hg_map_set(sc->tag_gen, &updates[i].digest,\n\t\t\t    updates[i].generation));", "(void)updates[i];")
+    replace(purge, "AN(hg_map_set(sc->tags.gen, &updates[i].digest, updates[i].generation));", "(void)updates[i];")
 elif name == "lock_order":
-    replace(purge, "PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));\n\torder_locked = 0;\n#ifdef HOGAN_DEBUG\n\tif (sc->test_tag_gen_gate != NULL)", "/* Mutant: retain the reservation barrier through synced storage. */\n#ifdef HOGAN_DEBUG\n\tif (sc->test_tag_gen_gate != NULL)")
+    replace(purge, "PTOK(pthread_mutex_unlock(&sc->tags.order_mtx));\n\torder_locked = 0;\n#ifdef HOGAN_DEBUG\n\tif (sc->test_tag_gen_gate != NULL)", "/* Mutant: retain the reservation barrier through synced storage. */\n#ifdef HOGAN_DEBUG\n\tif (sc->test_tag_gen_gate != NULL)")
 elif name == "uncertainty_fence":
     replace(stale, "if (uncertain || startup)", "if (0)")
 elif name == "startup_fence":
-    replace(storage, "sc->tag_startup_unready = 1;", "sc->tag_startup_unready = 0;")
+    replace(storage, "sc->tags.startup_unready = 1;", "sc->tags.startup_unready = 0;")
 else:
     raise SystemExit(f"unknown mutant: {name}")
 PY

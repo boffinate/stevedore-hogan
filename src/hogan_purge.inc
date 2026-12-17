@@ -33,13 +33,13 @@ static int hogan_tag_gen_rebuild(struct hogan_sc *sc, size_t slots)
 	void *old;
 
 	HOGAN_CHANGE_HELD(sc);
-	if (hg_map_rebuild_prepare(sc->tag_gen, slots) != 0)
+	if (hg_map_rebuild_prepare(sc->tags.gen, slots) != 0)
 		return -1;
-	if (sc->stats->g_tag_history_peak_bytes < hg_map_rebuild_bytes(sc->tag_gen))
-		sc->stats->g_tag_history_peak_bytes = hg_map_rebuild_bytes(sc->tag_gen);
-	PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
-	old = hg_map_rebuild_commit(sc->tag_gen);
-	PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
+	if (sc->stats->g_tag_history_peak_bytes < hg_map_rebuild_bytes(sc->tags.gen))
+		sc->stats->g_tag_history_peak_bytes = hg_map_rebuild_bytes(sc->tags.gen);
+	PTOK(pthread_mutex_lock(&sc->tags.view_mtx));
+	old = hg_map_rebuild_commit(sc->tags.gen);
+	PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));
 	free(old);
 	HSTAT_ADD(sc, c_tag_history_rebuild, 1);
 #ifdef HOGAN_WALK_SUITE
@@ -102,16 +102,16 @@ static int hogan_tag_generation_write(
 		if (j == nupdates) {
 			updates[j].digest = digest;
 			nupdates++;
-			if (hg_map_get(sc->tag_gen, &digest, NULL))
+			if (hg_map_get(sc->tags.gen, &digest, NULL))
 				skip[nskip++] = digest;
 			else
 				added++;
 		}
 		job_update[i] = j;
 	}
-	floor = hg_map_floor(sc->tag_gen);
-	capacity = hg_map_capacity(sc->tag_gen);
-	count = hg_map_count(sc->tag_gen);
+	floor = hg_map_floor(sc->tags.gen);
+	capacity = hg_map_capacity(sc->tags.gen);
+	count = hg_map_count(sc->tags.gen);
 	if (added > capacity - count) {
 		/* Never forget a generation without durably making every
 		 * object below it stale. The oldest nold of the entries this
@@ -123,10 +123,10 @@ static int hogan_tag_generation_write(
 		if (old == NULL)
 			goto out;
 		trim = old + nold;
-		bytes = hg_map_bytes(sc->tag_gen) + (nold + ndrop) * sizeof *old;
+		bytes = hg_map_bytes(sc->tags.gen) + (nold + ndrop) * sizeof *old;
 		if (sc->stats->g_tag_history_peak_bytes < bytes)
 			sc->stats->g_tag_history_peak_bytes = bytes;
-		found = hg_map_oldest(sc->tag_gen, nold, skip, nskip, old);
+		found = hg_map_oldest(sc->tags.gen, nold, skip, nskip, old);
 		assert(found == nold);
 #ifdef HOGAN_DEBUG
 		/* Retirement must not invalidate this selection before its write. */
@@ -138,7 +138,7 @@ static int hogan_tag_generation_write(
 	/* UINT64_MAX remains an exhausted sentinel, never an allocated ID. */
 	/* A failed post-publication write also advances the epoch as it fences
 	 * cached service, so reserve room for both transitions. */
-	if (sc->next_id > UINT64_MAX - njobs || sc->tag_epoch > UINT64_MAX - 2)
+	if (sc->next_id > UINT64_MAX - njobs || sc->tags.epoch > UINT64_MAX - 2)
 		goto done;
 	hogan_id_promise_locked(sc, njobs);
 	/* A tag purged twice in the batch keeps the later generation. */
@@ -150,7 +150,8 @@ static int hogan_tag_generation_write(
 	 * published, and publication cannot fail. A failed allocation refuses
 	 * the purge as a failed trim allocation does; nothing is written and
 	 * the next purge tries again. Above the limit the trim makes room. */
-	slots = hg_map_grow_slots(sc->tag_gen, added > capacity - count ? capacity : count + added);
+	slots =
+	    hg_map_grow_slots(sc->tags.gen, added > capacity - count ? capacity : count + added);
 	if (slots != 0 && hogan_tag_gen_rebuild(sc, slots) != 0) {
 		fprintf(stderr,
 		    "hogan: no memory to grow the purge history to "
@@ -158,8 +159,8 @@ static int hogan_tag_generation_write(
 		    slots);
 		goto done;
 	}
-	if (sc->stats->g_tag_history_peak_bytes < hg_map_bytes(sc->tag_gen))
-		sc->stats->g_tag_history_peak_bytes = hg_map_bytes(sc->tag_gen);
+	if (sc->stats->g_tag_history_peak_bytes < hg_map_bytes(sc->tags.gen))
+		sc->stats->g_tag_history_peak_bytes = hg_map_bytes(sc->tags.gen);
 	if (ndrop > 0) {
 		memcpy(sorted, updates, nupdates * sizeof *sorted);
 		hg_entry_sort(sorted, nupdates);
@@ -195,24 +196,24 @@ static int hogan_tag_generation_write(
 	 * purge. A write outcome after this point can be ambiguous, so errors
 	 * fence serving instead of rolling the view back. */
 	HOGAN_CHANGE_HELD(sc);
-	PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
+	PTOK(pthread_mutex_lock(&sc->tags.view_mtx));
 	/* Removed first, so that the limit leaves room for the sets. A dropped
 	 * entry of the batch's own that was not there before is not found. */
 	for (size_t k = 0; k < ndrop; k++)
-		(void)hg_map_remove(sc->tag_gen, &trim[k].digest, NULL);
+		(void)hg_map_remove(sc->tags.gen, &trim[k].digest, NULL);
 	for (i = 0; i < nupdates; i++)
 		if (updates[i].generation > floor)
-			AN(hg_map_set(sc->tag_gen, &updates[i].digest, updates[i].generation));
-	hg_map_set_floor(sc->tag_gen, floor);
-	sc->tag_gen_high = generation;
-	sc->tag_epoch++;
+			AN(hg_map_set(sc->tags.gen, &updates[i].digest, updates[i].generation));
+	hg_map_set_floor(sc->tags.gen, floor);
+	sc->tags.gen_high = generation;
+	sc->tags.epoch++;
 #ifdef HOGAN_DEBUG
 	/* Before acknowledgement, so a one-at-a-time test can read its generation.
 	 * g_tag_history_high is updated later by the gauges thread. */
 	sc->stats->g_test_purge_generation = generation;
 #endif
-	PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
-	PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
+	PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));
+	PTOK(pthread_mutex_unlock(&sc->tags.order_mtx));
 	order_locked = 0;
 #ifdef HOGAN_DEBUG
 	if (sc->test_tag_gen_gate != NULL)
@@ -246,12 +247,12 @@ static int hogan_tag_generation_write(
 		*uncertain = 1;
 		hogan_order_lock(sc);
 		order_locked = 1;
-		PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
-		sc->tag_uncertain = 1;
+		PTOK(pthread_mutex_lock(&sc->tags.view_mtx));
+		sc->tags.uncertain = 1;
 		sc->stats->g_tag_uncertain = 1;
-		sc->tag_epoch++;
-		PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
-		PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
+		sc->tags.epoch++;
+		PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));
+		PTOK(pthread_mutex_unlock(&sc->tags.order_mtx));
 		order_locked = 0;
 		hogan_unclean(sc, "a purge's history write failed");
 		if (err != NULL) {
@@ -269,7 +270,7 @@ static int hogan_tag_generation_write(
 	result = 0;
 done:
 	if (order_locked)
-		PTOK(pthread_mutex_unlock(&sc->tag_order_mtx));
+		PTOK(pthread_mutex_unlock(&sc->tags.order_mtx));
 out:
 	hogan_change_unlock(sc);
 	free(old);
@@ -285,35 +286,35 @@ static void *hogan_tag_gen_writer(struct worker *wrk, void *priv)
 	unsigned		n;
 	int			result, uncertain = 0;
 
-	PTOK(pthread_mutex_lock(&sc->tag_purge_mtx));
+	PTOK(pthread_mutex_lock(&sc->tags.purge_mtx));
 	for (;;) {
-		while (VTAILQ_EMPTY(&sc->tag_purges) && !sc->tag_purge_stop)
-			PTOK(pthread_cond_wait(&sc->tag_purge_cond, &sc->tag_purge_mtx));
-		if (VTAILQ_EMPTY(&sc->tag_purges) && sc->tag_purge_stop)
+		while (VTAILQ_EMPTY(&sc->tags.purges) && !sc->tags.purge_stop)
+			PTOK(pthread_cond_wait(&sc->tags.purge_cond, &sc->tags.purge_mtx));
+		if (VTAILQ_EMPTY(&sc->tags.purges) && sc->tags.purge_stop)
 			break;
 		n = 0;
-		while ((job = VTAILQ_FIRST(&sc->tag_purges)) != NULL) {
+		while ((job = VTAILQ_FIRST(&sc->tags.purges)) != NULL) {
 			assert(n < 16);
 			jobs[n++] = job;
-			VTAILQ_REMOVE(&sc->tag_purges, job, list);
+			VTAILQ_REMOVE(&sc->tags.purges, job, list);
 		}
-		PTOK(pthread_mutex_unlock(&sc->tag_purge_mtx));
+		PTOK(pthread_mutex_unlock(&sc->tags.purge_mtx));
 		result = uncertain ? -1 : hogan_tag_generation_write(sc, jobs, n, &uncertain);
 		HSTAT_ADD(sc, c_tag_purge_complete, result == 0 ? n : 0);
 		HSTAT_ADD(sc, c_tag_purge_fail, result == 0 ? 0 : n);
-		PTOK(pthread_mutex_lock(&sc->tag_purge_mtx));
+		PTOK(pthread_mutex_lock(&sc->tags.purge_mtx));
 		for (unsigned i = 0; i < n; i++) {
 			jobs[i]->result = result;
 			jobs[i]->done = 1;
 		}
-		sc->tag_purge_count -= n;
-		sc->stats->g_tag_purge_jobs = sc->tag_purge_count;
-		PTOK(pthread_cond_broadcast(&sc->tag_purge_cond));
-		PTOK(pthread_mutex_unlock(&sc->tag_purge_mtx));
+		sc->tags.purge_count -= n;
+		sc->stats->g_tag_purge_jobs = sc->tags.purge_count;
+		PTOK(pthread_cond_broadcast(&sc->tags.purge_cond));
+		PTOK(pthread_mutex_unlock(&sc->tags.purge_mtx));
 		hogan_reject_sweep(wrk);
-		PTOK(pthread_mutex_lock(&sc->tag_purge_mtx));
+		PTOK(pthread_mutex_lock(&sc->tags.purge_mtx));
 	}
-	PTOK(pthread_mutex_unlock(&sc->tag_purge_mtx));
+	PTOK(pthread_mutex_unlock(&sc->tags.purge_mtx));
 	return NULL;
 }
 
@@ -333,9 +334,9 @@ static int hogan_tag_invalidate_inner(const struct vrt_ctx *ctx, const char *sto
 	/* Startup quarantine blocks cached service and publication, but the
 	 * controller must still replay invalidations before it can reconcile.
 	 * The purger itself serializes an ambiguous outcome behind tag_order_mtx. */
-	if (sc == NULL || sc->tags_header == NULL || !sc->tag_purge_started)
+	if (sc == NULL || sc->cfg.tags_header == NULL || !sc->tags.purge_started)
 		return -1;
-	set = hogan_tags_parse(tag, strlen(tag), 1, sc->tag_max_bytes, NULL);
+	set = hogan_tags_parse(tag, strlen(tag), 1, sc->cfg.tag_max_bytes, NULL);
 	if (set == NULL || set->n != 1 || set->tag[0].len != strlen(tag)) {
 		hogan_tagset_free(set);
 		return -1;
@@ -345,21 +346,21 @@ static int hogan_tag_invalidate_inner(const struct vrt_ctx *ctx, const char *sto
 	job.tag = strdup(tag);
 	if (job.tag == NULL)
 		return -1;
-	PTOK(pthread_mutex_lock(&sc->tag_purge_mtx));
-	if (sc->tag_purge_stop || sc->tag_purge_count >= 16) {
-		PTOK(pthread_mutex_unlock(&sc->tag_purge_mtx));
+	PTOK(pthread_mutex_lock(&sc->tags.purge_mtx));
+	if (sc->tags.purge_stop || sc->tags.purge_count >= 16) {
+		PTOK(pthread_mutex_unlock(&sc->tags.purge_mtx));
 		HSTAT_ADD(sc, c_tag_purge_refused, 1);
 		free(job.tag);
 		return -1;
 	}
-	sc->tag_purge_count++;
-	sc->stats->g_tag_purge_jobs = sc->tag_purge_count;
-	VTAILQ_INSERT_TAIL(&sc->tag_purges, &job, list);
-	PTOK(pthread_cond_broadcast(&sc->tag_purge_cond));
+	sc->tags.purge_count++;
+	sc->stats->g_tag_purge_jobs = sc->tags.purge_count;
+	VTAILQ_INSERT_TAIL(&sc->tags.purges, &job, list);
+	PTOK(pthread_cond_broadcast(&sc->tags.purge_cond));
 	while (!job.done)
-		PTOK(pthread_cond_wait(&sc->tag_purge_cond, &sc->tag_purge_mtx));
+		PTOK(pthread_cond_wait(&sc->tags.purge_cond, &sc->tags.purge_mtx));
 	result = job.result;
-	PTOK(pthread_mutex_unlock(&sc->tag_purge_mtx));
+	PTOK(pthread_mutex_unlock(&sc->tags.purge_mtx));
 	free(job.tag);
 	return result;
 }
