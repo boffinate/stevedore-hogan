@@ -59,7 +59,28 @@ Tags require an origin header and VCL integration, so each store enables them ex
 3. Import the Hogan VMOD. Call `hogan.begin_fetch("hogan")` in `vcl_backend_fetch` before origin access, and `hogan.stale()` in both `vcl_hit` and `vcl_deliver`. Pass a request on its last restart, as the complete example does, so that repeated purges cannot leave it without restarts. Keep the `vcl_backend_refresh` disk-read check shown above. Use your store name in place of `"hogan"`.
 4. Configure an authorised purge route that calls `hogan.invalidate(store, tag)`. Acknowledge a purge only when the call succeeds. For production recovery, use `readiness=required` with a controller that retains invalidations, replays them and confirms readiness for each new child, following [deployment and recovery](docs/production-readiness.md).
 
-Setting `tags=` alone is insufficient: tagged responses without a successful fetch reservation cannot be reused. The [complete VCL example](docs/disk-tags.md#configure-tags) shows the required calls and a restricted purge route.
+Step 3 adds these subroutines to the VCL shown above:
+
+```vcl
+sub vcl_recv {
+    # Place after the purge route. 4 is the default max_restarts.
+    if (req.restarts == 4) {
+        return (pass);
+    }
+}
+
+sub vcl_backend_fetch {
+    hogan.begin_fetch("hogan");
+}
+
+sub vcl_hit {
+    if (hogan.stale()) { return (restart); }
+}
+```
+
+The check in `vcl_recv` matters when purges are frequent. A response is rejected when a purge of one of its tags arrives during its fetch, and every request that receives it restarts. Vinyl answers a request with a 503 once its restarts run out. Passing the request on its last restart sends it to the origin and delivers the response without caching it. Keep the number equal to `max_restarts`.
+
+Setting `tags=` alone is insufficient: tagged responses without a successful fetch reservation cannot be reused. The [complete VCL example](docs/disk-tags.md#configure-tags) adds a restricted purge route to these calls.
 
 Enabling tags on an existing database clears cached objects before restoration, so plan for a refill from the origin. Tag history, pending memberships and background cleanup also need resources beyond the configured cache RAM size; see [tag storage and memory](docs/disk-tags.md#storage-and-memory).
 
