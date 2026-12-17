@@ -44,11 +44,12 @@ Hogan keeps a small *stub* for an object whose body and headers have left RAM. V
 | Object structure and stored headers | About 304 bytes charged, 320 bytes allocated with typical headers | While headers are resident | Yes |
 | `hogan_st` allocation wrapper | 80 bytes per allocation | One for headers and one per resident body chunk | No |
 | `hogan_obj` stub | 48 bytes; 80 bytes with an inline 27-byte Vary value | Until the object is freed | No |
-| `hogan_res` resident state | 48 bytes | While the object is resident | No |
+| `hogan_res` resident state | 64 bytes | While the object is resident | No |
+| Resident tag-digest slice (`tags=` only) | 16 bytes per distinct tag | While saved or post-purge checked and resident | Yes |
 | `hogan_rec` save record | 120 bytes requested, 128 bytes allocated | While a save is queued | No |
 | Vinyl objcore, objhead and related structures | About 408 bytes in the measured workload | Until the object is freed | No |
 
-Exact Vary strings share a store dictionary bounded to 4,096 strings and 1 MiB, including table allocations. When it fills, stubs store Vary bytes inline. Disk records always retain the raw Vary encoding. Dictionary entries live until process exit because object destruction can follow storage close.
+Exact Vary strings share a store dictionary bounded to 4,096 strings and 1 MiB, including table allocations. When it fills, stubs store Vary bytes inline. Disk records always retain the raw Vary encoding. Dictionary entries live until process exit because object destruction can follow storage close. Tagged stores also attach an eviction-safe copy of the object's sorted 128-bit tag digests to `hogan_res` once saved or checked after a purge; those digest bytes are charged to the configured RAM size and freed when the object is evicted or destroyed.
 
 ## Eviction and reloading
 
