@@ -23,3 +23,5 @@ Start with the [project README](../README.md) for an introduction, a launch exam
 ## Additional test tools
 
 The [qualification tools](../qualification/README.md) provide a gzip probe and container runners for the pressure and safe-empty recovery fixtures.
+
+The [benchmark harness](../benchmark/README.md) measures RAM, store size, latency, CPU, purge cost and restart time for a Hogan commit, beside malloc and Fellow storage, with the evidence needed to check each figure.

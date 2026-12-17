@@ -2,6 +2,8 @@
 
 Run builds and tests through the [Docker harness](building.md). Test-only storage options require `HOGAN_DEBUG=1`; production builds reject them. The main suite skips fixtures that need these options when `HOGAN_DEBUG=0`.
 
+Tests check behaviour. To measure performance, memory or restart time, use the [benchmark harness](../benchmark/README.md).
+
 ## Test-only storage options
 
 Use these only in disposable test stores. Paths must be absolute paths inside the container. Counts are plain decimal integers; time values have the units shown.

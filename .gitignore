@@ -5,7 +5,9 @@
 *.so
 *.o
 
-# Benchmark harness, frozen tarballs and results stay on disk only
+# The benchmark harness is tracked in benchmark/; its sources, images,
+# runs and stores go under .work/benchmark/. /bench/ is an old untracked
+# location kept out of Git.
 /bench/
 
 # Working documents (plans, logs, reports) are kept outside the repository

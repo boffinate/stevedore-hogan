@@ -1,0 +1,17 @@
+# The third-party sources the benchmark image is built from. The tarballs
+# themselves are never committed: make-sources.sh writes them into a sources
+# directory, and check-sources.sh compares that directory with this file
+# before every image build.
+#
+# One source per line: name, tarball, sha256 of the tarball, commit or
+# version, repository. A tarball of "-" means the source is packed into
+# another tarball (vtest2 is a submodule of Vinyl and travels inside the
+# Vinyl tarball).
+#
+# RocksDB must match the rocksdb.pin of the Hogan commit being built.
+vinyl            vinyl-8b4fcbe36-vtest2-075be05.tar.gz  12871dd50cfaa3011fa928526b5e2e55c4e92b1fc4d52f514a047b3f798b1685  8b4fcbe36dc051d1dcdc43b8694de1a87633cd12  https://code.vinyl-cache.org/vinyl-cache/vinyl-cache.git
+vtest2           -                                       -  075be0599d3602a81a193ef8471d26fcd38b1aae  https://code.vinyl-cache.org/vtest/VTest2.git
+slash            slash-5c934c9.tar.gz                    1e313094fb5809c7058811f0337009e1b93727aa3b0f4af5b64c8c164ab5b44d  5c934c90d670f6cc98089ed6bcd2a2a2c26d1421  https://gitlab.com/uplex/varnish/slash.git
+cachetag         cachetag-b8b0ced.tar.gz                 21d707d3b8f1602fadbad37cd2b2263dd0516ec22ff638f0d369e6f7378994c8  b8b0cedc92266d8a21210914e4a8ac172ef48cf5  https://github.com/boffinate/libvmod-cachetag.git
+varnish-modules  varnish-modules-7abe0e2.tar.gz          786c36485358a756735443e08f4a9e5e62abeb8793b4d745b49d8e6337e49578  7abe0e2a59a685b4ea8626ff1a3fe9c60a037368  https://github.com/varnish/varnish-modules.git
+rocksdb          rocksdb-11.14.0.tar.gz                  a3a87c445afaa04f4ba3b3d748c2034f1d63a70ae21bcd02c072f7b30e79f5ae  11.14.0  https://github.com/meta/rocksdb/archive/refs/tags/v11.14.0.tar.gz

@@ -1,0 +1,16 @@
+# Two Hogan builds compared on the read workload, interleaved so that drift in
+# the host over the campaign falls on both equally. Build the two images first:
+#
+#   benchmark/build-image.sh --ref main --tag hogan-bench:a
+#   benchmark/build-image.sh --ref my-change --tag hogan-bench:b
+#
+# then run the list and compare:
+#
+#   benchmark/campaign.sh reads-a-b benchmark/campaign-example.list
+#   python3 benchmark/analyze.py --builds .work/benchmark/runs/reads-a-{1,2} -- .work/benchmark/runs/reads-b-{1,2}
+#
+# <run name> <image> <configuration> [run.py arguments]
+reads-a-1 hogan-bench:a hogan --type reads
+reads-b-1 hogan-bench:b hogan --type reads
+reads-a-2 hogan-bench:a hogan --type reads
+reads-b-2 hogan-bench:b hogan --type reads

@@ -1,0 +1,286 @@
+# Benchmark harness
+
+This directory measures Hogan, and the storage it is compared with, under a fixed and checked workload: RAM and store size as a cache fills, read latency and CPU at paced rates, replacement by tag purges, the effect of one broad purge, and how long a stop and a restart take. Every number comes with the evidence needed to check it, and a run that breaks one of the validity rules below says so instead of reporting a figure.
+
+It is one harness with options. To measure something new, add an option or a run type here rather than copying the directory. Each run records the commit of Hogan it measured and the commit of the harness it ran, so a result can always be traced back to code.
+
+The harness is built for a dedicated Linux benchmark host with at least 12 CPUs and a fast data disk. It also runs on a Mac with Docker (OrbStack or Docker Desktop) for checking that a run works, with smaller object counts and adjusted CPU sets; figures from such a run are not measurements.
+
+## Contents
+
+| File | Runs on | Purpose |
+| --- | --- | --- |
+| `sources.lock` | | Every third-party source: tarball, sha256, commit or version, repository. |
+| `make-sources.sh` | host | Packs the third-party tarballs from local checkouts into a sources directory and checks them. |
+| `check-sources.sh` | host | Checks a sources directory against `sources.lock` and RocksDB against a `rocksdb.pin`. |
+| `build-image.sh` | host | Builds the image from a Hogan commit and the sources, then checks it and removes it if a check fails. |
+| `Dockerfile`, `build-deps.sh`, `build-hogan.sh` | image build | Build Vinyl, Fellow and xkey, then RocksDB and Hogan, then the driver. |
+| `inspect-static.sh` | image | Checks that `libhogan.so` links RocksDB statically and exports what it should. |
+| `run.sh` | host | One run: starts the containers, runs `run.py`, stops the cache cleanly, collects evidence, cleans up, runs `analyze.py`. |
+| `campaign.sh` | host | Runs a list of runs one after another, stopping on failure, drift or a busy host. |
+| `campaign-example.list` | | A list that compares two builds, interleaved. |
+| `cache-entry.sh`, `vcl.sh`, `stamp.py` | cache container | Start `vinyld` with the configuration's storage and VCL; keep a time-stamped copy of its log. |
+| `run.py` | load container | The steps of a run type: origin, sampler, driver steps, checks. |
+| `driver.go`, `go.mod` | load container | Origin and load driver in one program: layout, fill, reads, paced and closed-loop load, purges, validation. Standard library only. |
+| `host.sh`, `stop-cache.sh` | containers | Facts about the Docker host; the timed clean stop at the end of a run. |
+| `analyze.py` | analysis container or host | Tables, timelines, validity, repeatability and comparisons from run directories. Python 3 only. |
+
+## Prerequisites
+
+- Docker, Git, Bash and `sha256sum` on the host. Nothing else is installed on the host; every build and every run happens in containers.
+- The base image `vinyl-cache-ubuntu-build:latest`, built as [docs/building.md](../docs/building.md#prepare-the-docker-environment) describes. `build-image.sh --base` names another.
+- For `make-sources.sh`: local checkouts of Vinyl (with its `vtest2` submodule), Slash, libvmod-cachetag and varnish-modules that hold the locked commits. Nothing is fetched.
+- On the benchmark host: a data disk for the stores, an idle machine, and the CPU sets below.
+
+Every image, container and volume the harness creates is labelled `ai.ephemeral=true`. A run removes its containers, volumes and store when it ends, whether it passed or not; images stay until you remove them.
+
+## Third-party sources
+
+The image is built from tarballs only, and nothing is fetched while it builds: after the package layer, every build step runs without network access. The tarballs are not committed. `sources.lock` lists them:
+
+| Source | Tarball | Why |
+| --- | --- | --- |
+| Vinyl `8b4fcbe36dc0` with vtest2 `075be0599d36` | `vinyl-8b4fcbe36-vtest2-075be05.tar.gz` | The Vinyl Hogan is built and tested against (`VINYL_COMMIT` in `scripts/docker-test.sh`). Built without patches. |
+| Slash `5c934c90d670` | `slash-5c934c9.tar.gz` | Fellow storage. Pairs with that Vinyl; the whole Fellow patch stack applies. |
+| libvmod-cachetag `b8b0cedc9226` | `cachetag-b8b0ced.tar.gz` | Supplies the Fellow patch stack (`patches/fellow/`) and the xkey compatibility header. Cachetag itself is not built. |
+| varnish-modules `7abe0e2a59a6` | `varnish-modules-7abe0e2.tar.gz` | xkey. Only `vmod_xkey.c` and its `.vcc` and `.vsc` are built. |
+| RocksDB 11.14.0 | `rocksdb-11.14.0.tar.gz` | The release in `rocksdb.pin`; Hogan links it statically. |
+
+`make-sources.sh [DIR]` writes them into `DIR` (default `$BENCH_SOURCES`, or `.work/benchmark/sources`), then runs `check-sources.sh`. It packs each git source in a container from the base image, so the bytes, and the sha256 in the lock, do not depend on the host's git or gzip:
+
+- Slash, cachetag and varnish-modules: `git archive --format=tar --prefix=<name>/ <commit> | gzip -n`, with the prefixes `slash/`, `cachetag/` and `varnish-modules/`.
+- Vinyl: `git archive --prefix=vinyl/` of the Vinyl commit, with `git archive --prefix=vinyl/bin/vinyltest/vtest2/` of the vtest2 commit appended by GNU `tar --concatenate`, compressed with `gzip -9 -n`. A plain archive of Vinyl alone lacks vtest2.
+- RocksDB: the release tarball at `ROCKSDB_URL` in `rocksdb.pin`, copied from `.work/distfiles/` (where `scripts/build-rocksdb.sh` keeps it) or `HOGAN_DISTFILES`. If it is not there, the script names the URL to download.
+
+The checkouts default to siblings of this repository; `VINYL_CHECKOUT`, `SLASH_CHECKOUT`, `CACHETAG_CHECKOUT` and `VARNISH_MODULES_CHECKOUT` name others. A source changes by changing its line in `sources.lock` and making its tarball again; old and new images then differ, and so must their runs.
+
+## Building an image
+
+```sh
+benchmark/build-image.sh                        # Hogan at HEAD, tag hogan-bench:<commit>
+benchmark/build-image.sh --ref main --tag hogan-bench:a
+benchmark/build-image.sh --ref my-change --tag hogan-bench:b
+benchmark/build-image.sh --debug                # HOGAN_DEBUG=1, tag ...-debug
+```
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--ref REF` | `HEAD` | The Hogan commit to build, from `git archive`. Any commit whose tree builds against unpatched Vinyl; one with `patches/vinyl/` is refused. |
+| `--tag TAG` | `hogan-bench:<12 hex>` | Image tag; `-dirty` and `-debug` are added to the default when they apply. |
+| `--debug` | off | Build Hogan with `HOGAN_DEBUG=1`, which compiles in the test-only options of [docs/testing.md](../docs/testing.md). Only for runs that need them. |
+| `--allow-dirty` | off | Build although a tracked file has changed or `benchmark/` has untracked files. A dirty build of `HEAD` builds the working tree's tracked files. |
+| `--sources DIR` | `$BENCH_SOURCES` or `.work/benchmark/sources` | The tarballs. |
+| `--base IMAGE` | `vinyl-cache-ubuntu-build:latest` | Base image. |
+| `--no-cache` | off | Passed to `docker build`. |
+
+The Hogan source comes from the commit, the harness files from the checkout, so two images from two commits run the same harness. The image's labels (`hogan.bench.*`) and `/opt/build-info.txt` hold the Hogan commit, the harness commit, whether either was dirty, whether Hogan is a debug build, the hash of `sources.lock` and the base image id. Every run copies them into its `run.txt`.
+
+Vinyl, Fellow, xkey and RocksDB build in layers before the Hogan layer, so a second image of another Hogan commit reuses them and takes a few minutes. Everything is compiled with `-O2 -g -fno-omit-frame-pointer`. After the build, `build-image.sh` rejects the image, and removes it, unless:
+
+- no compile line of Vinyl, Fellow, xkey or Hogan has `-O0`, `-fno-inline`, `-fstack-protector-all` or `-DDEBUG` (Slash's witness libraries, test drivers and log tool, which the image does not install, are exempt);
+- without `--debug`, no line has `-DHOGAN_DEBUG`; with it, every Hogan object has it and nothing else does;
+- every RocksDB compile line has `-DNDEBUG`;
+- `libhogan.so` passes `scripts/check-build.sh`, exports the seven `hogan_tag_` functions, needs no shared RocksDB, and the image has no RocksDB package.
+
+Evidence goes to `.work/benchmark/images/<tag>/` (or `$BENCH_IMAGES`): the compile log, the lines each check found, package versions, binary hashes, linkage and the image id.
+
+## Running
+
+One run:
+
+```sh
+benchmark/run.sh <run name> <image> <configuration> [run.py arguments]
+benchmark/run.sh smoke-hogan hogan-bench:a hogan --type smoke --objects 20000
+benchmark/run.sh purge-c50-fellow hogan-bench:a fellow-xkey --type purge --coverage c50
+```
+
+A campaign is a list of such lines, run one after another:
+
+```sh
+benchmark/campaign.sh <campaign name> <run list>
+cat .work/benchmark/campaigns/<campaign name>/status
+```
+
+A list line is `<run name> <image> <configuration> [run.py arguments]`. To compare two builds, interleave them (A, B, A, B), as in `campaign-example.list`: a host drifts over hours and has occasional stray tail spikes, and an interleaved order spreads both over the two builds instead of loading them onto one. Before each run `campaign.sh` checks that nothing has drifted since the start (CPU governors, boost, online CPUs, the image ids, the harness files and commit) and that the host is idle (no more than `IDLE_MAX_BUSY_PERCENT`, 5%, of CPU time busy over five seconds, measured up to three times 20 s apart). It stops at the first failed run. It detaches from the terminal unless `CAMPAIGN_FOREGROUND=1`.
+
+Only one run may use a host at a time; `run.sh` refuses to start if its ports are taken or its containers exist.
+
+### Host settings
+
+`run.sh` reads these from the environment and writes what it used to `run.txt`.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `RUNS_ROOT` | `.work/benchmark/runs` | Run directories. |
+| `STORE_ROOT` | `.work/benchmark/store` | Directory for the per-run store, or `volume` for a Docker volume per run. On the benchmark host put it on the data disk. On a Mac, use `volume`: a host directory reaches Docker's virtual machine through file sharing. |
+| `CACHE_CPUS` | `0-3,6-9` | CPUs of the cache container (`vinyld` alone), or `none`. |
+| `LOAD_CPUS` | `4-5,10-11` | CPUs of the load container (origin, driver, sampler), or `none`. |
+| `LOAD_GOMAXPROCS` | number of load CPUs, else 4 | `GOMAXPROCS` of the driver and origin. |
+| `THREAD_POOLS`, `THREAD_POOL_MIN` | `2`, `300` | Vinyl thread pools. Keep `THREAD_POOLS` × `THREAD_POOL_MIN` at or above the clients of any closed loop. |
+| `VINYLD_PARAMS` | | More `vinyld` parameters, `name=value,...`, after the defaults `cli_timeout=600` (so a slow stop or start is measured, not killed) and, for restart runs, `startup_timeout=3600`. A later value of the same parameter wins. |
+| `WORKDIR_SIZE` | `2g` | The tmpfs holding the Vinyl workdir. |
+| `CACHE_MEMORY` | none | Memory limit of the cache container. |
+| `ANALYZE_MEMORY` | `8g` | Memory limit of the analysis container. |
+| `HTTP_PORT`, `ORIGIN_PORT`, `CONTROL_PORT`, `CLI_PORT` | `29180`, `29181`, `29182`, `27182` | Ports on the host network. |
+| `FRESHNESS_CHECK` | `1` | `0` drops Hogan's `stale()` calls from the VCL: a negative control that must fail on stale reads. |
+| `DOCKER` | `docker` | For example `sudo docker`. |
+
+The default CPU sets are those of a 12-CPU host: the cache gets eight CPUs, the load two cores with their hyperthreads. If a set names a CPU the Docker host does not have, `run.sh` does not narrow it or fail: it runs that container unpinned and writes `cpu_pinning=not honoured: ...` with the reason in `run.txt`, and `analyze.py` repeats it at the top of every table. When the two sets overlap, both containers stay pinned and the record says `not honoured`, naming the shared CPUs. `run.txt` also records the CPU sets the containers actually got. Such a run checks that things work; it is not a measurement. On a laptop, give sets it has, for example `CACHE_CPUS=0-5 LOAD_CPUS=6-9`.
+
+## The four configurations
+
+Every configuration runs the same Vinyl binary with `-p debug=none -p auto_restart=off -p thread_pools=2 -p thread_pool_min=300 -p thread_queue_limit=1024` (`thread_pool_max` stays at its default of 5,000 per pool, so a store stall shows as latency rather than dropped sessions), a tmpfs workdir, TTL 24 h, grace 0 and keep 0. `vcl_backend_response` stores only a 200; any other status is abandoned and the client gets a 503, so a refused fetch cannot leave a cached error behind that would restore the object count of a lost object. `vcl_deliver` removes the `xkey` header.
+
+| Configuration | Storage | Tags | Default settings | Variables |
+| --- | --- | --- | --- | --- |
+| `malloc-xkey` | `-s malloc=malloc,<size>` | xkey | `32G` | `MALLOC_SIZE` |
+| `fellow-xkey` | `-E libvmod_slash.so -s fellow=fellow,/store/fellow.stv,<dsk>,<mem>,<hint>` | xkey | `192g`, `1g`, `16384` | `FELLOW_DSK`, `FELLOW_MEM`, `FELLOW_OBJSIZE_HINT` |
+| `hogan` | `-E libhogan.so -s hogan=hogan,/store/hogan,<RAM>,<options>,disk=<disk>,objects=<objects>` | Hogan's own | `512M`, `memtable=16M,blockcache=512M,sst_index=fixed,tag_history=1048576,tags=xkey`, `192G`, `6000000` | `HOGAN_RAM`, `HOGAN_OPTIONS`, `HOGAN_DISK`, `HOGAN_OBJECTS` |
+| `malloc` | `-s malloc=malloc,<size>` | none | `32G` | `MALLOC_SIZE` |
+
+The storage defaults are sized for the benchmark host. On a smaller host, lower `HOGAN_DISK` and `FELLOW_DSK` to fit the store's filesystem and `MALLOC_SIZE` to fit its memory: Hogan refuses a `disk=` larger than the filesystem, and `run.sh` then stops with exit 2 and the reason from the cache log. Hogan's other options keep Hogan's own defaults (among them `walk=on` with tags, `wal=0` and `sync=0`) unless `HOGAN_OPTIONS` sets them. An empty `HOGAN_DISK` or `HOGAN_OBJECTS` leaves that option out. The exact `vinyld` command is in `cache-evidence/vinyld-command.txt`.
+
+- **xkey.** The origin sends one header, `xkey: u00000123,g0000012,c25,site`, which xkey splits into four tags. `xkey.purge(tag)` is the hard purge: it sets the TTL of every object of the tag that is not busy to zero before it returns, and returns how many objects it reached. The VCL answers `PURGE` with `X-Purged: <count>`, and the driver checks the count against the keys carrying the tag. Both xkey configurations use the same xkey build, with `-Wall -Werror`.
+- **Fellow.** Its effective tuning is read at start from `slash.get_tuning_json()` into `fellow-tuning.json`.
+- **Hogan.** `tags=xkey` makes Hogan read the same header. `hogan.invalidate("hogan", tag)` returns true once the purge is recorded; false becomes a 503, which the driver retries every 100 ms until `--purge-timeout`. The VCL calls `hogan.stale()` in `vcl_hit` and `vcl_deliver` (restart) and `vcl_backend_refresh` (retry), so a purged object is never delivered even before the walker reaches it, and passes a request on its last restart as [docs/disk-tags.md](../docs/disk-tags.md) asks.
+- **malloc without tags** is for calibration: the driver's own limits, and Vinyl without any tag module. `PURGE` is answered 501, never faked.
+
+## Run types
+
+Every run starts a fresh cache on an empty store. The run type and its options are `run.py` arguments, given after the configuration.
+
+| Type | Steps |
+| --- | --- |
+| `smoke` | Fill and verify; purge one coverage, one group and one unique tag and check the origin refetches and that every other key is still cached; a paced mix with group purges; a paced coverage purge with refill; the negative control; a refused fetch (purge one key without refilling it, read it with the origin refusing: the read must fail and the next read must fetch it exactly once); a `site` purge; a full shuffled read. On `malloc`, which has nothing to purge: paced and closed-loop reads with no origin fetch, a `PURGE` that must be refused with 501, and a full shuffled read. |
+| `sizing` | Empty-cache sample, then for each checkpoint (`--checkpoints`, default 5k to 4M): headroom guard, fill to the checkpoint, a 60 s drain, a 5 s wait, ten one-second samples, inventory checks, and a seeded read of up to 1,000 old and 1,000 new keys with origin fetches refused. Then a shuffled read of every verified key with origin fetches refused and a coverage bitmap, and ten more samples. |
+| `reads` | Fill to `--objects` (1M) and verify; uniform reads at each of `--rates` (1k to 30k GET/s); hot warm-up and residency capture; hot reads at the same rates (each `--settle` 10 s unmeasured and `--sweep-seconds` 30 s measured, drains between); a hot baseline at `--hot-rate` (5,000 GET/s) for `--mix-seconds` (60 s); two replacement mixes, `--mix-rates` 5 and 50 group purges per second with hot reads, each followed by a read of the replaced keys; a closed loop of `--closed-clients` (64) clients for `--closed-seconds` (30 s). |
+| `purge` | Fill and verify, hot warm-up, then hot reads at `--hot-rate`: settle, `--baseline-seconds` (20 s) of baseline, one hard purge of `--coverage` (c05, c10, c25 or c50), `--after-seconds` (180 s) after it while 64 workers refill the purged keys in shuffled order. Then a drain, a read of the purged keys and of `--collateral-keys` (20,000) unaffected keys, both with origin fetches refused. |
+| `calibration` | Fill and verify, uniform and hot paced sweeps (`--rates`), a closed loop of `--closed-clients` clients, then paced reads and a closed loop straight against the origin (`--origin-rates`). Run on `malloc`. |
+| `ramcheck` | Fill and verify, read old keys back with origin fetches refused, purge the oldest `--ramcheck-groups` groups and check each purged key is refetched exactly once. On `fellow-xkey` the run fails unless the bodies were shown to be out of RAM: fewer objects in memory than in the cache, Fellow's disk reads rising by at least the old keys read, and the store device reading bytes meanwhile. Use more objects than Fellow's memory holds (200k with the defaults). |
+| `restart` | `hogan` only. See below. |
+
+### Restart
+
+`--type restart --objects N`:
+
+1. Fill N objects and verify them as in `reads`.
+2. Drain (up to `--stop-drain-seconds`, 300 s) until Hogan has no queue, unsaved bytes, tag work, nukes or walker running; the run fails if it does not drain.
+3. Stop: `vinyladm stop` (timed as the child stop), then SIGTERM to the manager (timed until it exits). With `--restart-kill` (a negative control) the child is killed with SIGKILL instead, so the next start must empty the store and the run must fail.
+4. Start the probe: a thread that, every `--probe-interval` (10 ms) on an absolute schedule, opens a new connection and asks for a different stored key (`k × 1000003 + 12345 mod N`), with the origin answering. It records refused connections, other connect errors, timeouts and HTTP statuses apart, whether the response was a hit (two transaction ids in `X-Vinyl`) and whether the body was right.
+5. `run.py` creates `/vsm/restart-go`; `cache-entry.sh`, which supervises `vinyld`, writes the time to `/vsm/start-1` and starts a new `vinyld` on the same store in the same cgroup. That time is time zero.
+6. Watch Hogan's restore counters every 0.2 s from the moment `vinylstat` can read them until `g_loaded` is 1 (at most `--restart-timeout`, 3600 s). The probe goes on for `--probe-tail` (10 s) more.
+7. Drain, ten samples, then checks: `g_unclean_wipe`, `g_unclean` and the failure counters are 0, and `c_restored + c_restore_skip = N`. Then every key is read back in shuffled order with the origin refusing fetches; every one must come from the store.
+
+`--second-restart-objects M` adds a second restart after the read-back, with `objects=M` in place of `HOGAN_OBJECTS`: drain, stop cleanly, start, and watch the restore without traffic (`second-restart.json`); nothing is read back. It measures the capacity scan cutting the store to the new limit, so give an M below N. It runs only when the first restore skipped the scan (`g_restore_scan` 1); otherwise the run notes why it did not.
+
+On Hogan's current code the store is restored before the child answers the manager, so the probe sees refused connections until the restore has ended and then only hits.
+
+## Workload
+
+`driver.go -action layout` prints the layout of a population; `run.py` saves it as `layout.json`.
+
+- Object `id` has a body of `--body-size` bytes (15,000 by default, at least 64): a 64-byte line `id=<id> u=<v> g=<v> c=<v> s=<v>` naming the current version of each of its four tags, then bytes from a 1 MiB seeded random pool at an offset derived from the id and those versions. No compression. The driver checks status, the line and the whole body with one comparison.
+- Tags, in one header: `u<id>` (unique), `g<id/10>` (ten consecutive ids), a coverage tag `c00`, `c05`, `c10`, `c25` or `c50`, and `site`.
+- Each block of 200 ids holds 20 groups of ten, shuffled with a seeded generator. Ranks 1, 2-3, 4-8 and 9-18 go to `c05`, `c10`, `c25` and `c50`; ranks 19-20 go to `c00`, which no measured purge touches. At 1M that is 50,000, 100,000, 250,000, 500,000 and 100,000 keys.
+- The hot set is `--hot` (20,000) ids drawn with a seeded generator from the `c00` keys, so coverage purges never touch it.
+- Group replacement takes groups outside `c00` in a seeded order, so successive mixes use different groups.
+- `--seed` defaults to 20261211. Each stream derives its own seed from the first eight bytes of `sha256("<seed>/<label>")`. Summaries print `stream_sha256`, `mix_groups_sha256`, `hot_sha256` and the coverage key hash, so two runs can be checked for identical work.
+
+### Freshness
+
+The origin keeps a version per tag. Before a purge, the driver asks the origin to advance the tag's version; after the cache acknowledges the purge, it records the new version as acknowledged. Every GET notes the acknowledged versions before it is sent and fails as stale if the body names an older version of any of its tags. Failed or mismatched purges, bad bodies, wrong status, a leaked `xkey` header and stale bodies all make the driver exit non-zero.
+
+The smoke run includes a negative control: one purge is recorded as acknowledged without being sent, and the run fails unless the driver then reports exactly ten stale reads. For Hogan, a smoke with `FRESHNESS_CHECK=0` is a second control; it must fail on stale reads.
+
+For the coverage purge in paced runs, the driver builds the shuffled list of affected keys and advances the origin's version before the run starts, so the purge leaves at its scheduled time; the moment it is sent is time zero of the purge timeline.
+
+### Paced reads
+
+The pacer computes each slot's time from the start, sleeps until about 1.5 ms before it and then yields until it is due, and hands the slot to a free worker. It never sends a slot early. If the pacer falls behind (for example when the driver's CPUs are saturated), it hands out the overdue slots as fast as it can; a slot sent more than 1 ms after its time is late, and one more than 1 s overdue when a worker takes it is recorded as missed instead of sent. Latency is reported from the scheduled time, with a missed slot counted as 1 s, and from the send time.
+
+Paced reads start with 256 workers, each with a keep-alive connection. Idle workers form a stack and each slot goes to the one that went idle last, so at low rates a few connections carry all the requests and stay within Vinyl's `timeout_linger`. Handing slots round-robin over all workers instead lets each connection idle past `timeout_linger`, so every request goes through Vinyl's waiter and costs the cache more CPU. When every worker is waiting on a response, as in a store stall, the pacer adds a worker with its own connection rather than let a slot wait, up to 8,192 more. The other choices fail in known ways: a small fixed pool lets sends fall far behind during a broad purge, a large fixed pool raises cache CPU per request at high rates, and a new connection per overdue slot starves the driver's CPUs. Summaries report `read_workers_added`, `read_workers_at_end` and `slots_waited_for_worker`. A request that finds its idle keep-alive connection closed by the cache before any response byte is sent once more on a new connection and counted in `reconnects`.
+
+### Raw records
+
+Each driver step writes `raw/<step>.bin`: 40-byte little-endian records `sched, sent, done` (Unix ns, int64), `id` (int32), `status` (int16), `kind` (u8: 0 read, 1 group purge, 2 refill, 3 coverage or listed purge, 4 closed loop, 5 fill), `flags` (u8: 1 ok, 2 stale, 4 late, 8 missed, 16 in measured window, 32 xkey leak, 64 bad body, 128 purge count mismatch), `retries` (u16), `flags2` (u16: 1 sent by an added read worker), `obs` (u32: sum of observed versions for reads, objects reached for purges).
+
+## Measurement rules
+
+These hold in every run; a run that breaks one fails or marks the affected figures invalid.
+
+- **Memory** is read from the cache cgroup's `memory.current` and `memory.stat`, and from RSS and PSS. `memory.peak` is a lifetime high-water mark and is never read.
+- **Gauges** are read after a drain, in ten samples one second apart, never straight after a request.
+- **Process identity.** Every capture records PID, `comm`, executable and start time of `cache-main` and the manager; a CPU delta across a changed process is refused.
+- **CPU** of the cache is `cache-main`, the manager and the cache container's cgroup; the driver, origin and load cgroup are recorded apart. Cache CPU per request is divided both by `MAIN.client_req` and by the requests the driver sent in the same interval, because Vinyl adds to `MAIN.client_req` in batches and short windows get it wrong.
+- **Windows.** Captures that walk page tables (PSS) or read the full counter set are taken before and after a measured window, never inside it; a window's CPU, I/O and counter deltas come from the one-second samples just outside it.
+- **I/O** is read for the store's device only: its partition in `/proc/diskstats` and its whole disk in the cgroup's `io.stat`, never a sum over devices. When the store is not on a block device, the run says so and reports no I/O.
+- **Exact fills.** Every fill fetches each key once: origin total = distinct = N, nothing fetched twice, `MAIN.n_objectcore` between N and N + `MAIN.threads` (each worker thread keeps one objcore allocated ahead of its next lookup), `MAIN.fetch_failed` equal to the fetches the origin refused.
+- **Nothing lost.** No expiry, eviction or save failure is allowed: `n_expired` and `n_lru_nuked` are 0; for xkey, `g_keys` is N + N/10 + the coverage tags + `site`; for Fellow, its allocation and disk-read failure counters are 0; for malloc, `SMA.*.c_fail` is 0; for Hogan, `g_objects = N` and every allocation, save, write, ban, capacity, disk-full, too-big, unsaved, reload, tag and RocksDB error counter is 0, as is `g_write_failing`.
+- **Reads that must hit** run with the origin refusing fetches (500), so any refetch fails the step and is counted.
+- **Origin accounting.** Each paced phase records origin fetches since its start, by coverage class and hot set: none for read sweeps, exactly ten per group purge in mixes, exactly the coverage's keys in a purge run.
+- **Drains** wait until the engine has no work in hand (Vinyl's expiry mailbox; Hogan's write queue, unsaved bytes, pending tag work, pending nukes and a running walker pass; Fellow's disk LRU work) and the object counts have not moved for two seconds. A drain that ends busy is listed under `drain_timeouts` as evidence of unfinished work.
+- **Valid phases.** A paced phase is valid only if every measured slot was sent and answered with a correct, fresh body, no slot waited for a worker, at most 1% of slots were late, and the driver exited cleanly. Invalid phases keep their numbers with `valid: false` and the reasons, and support no performance claim. A closed loop is valid if no request failed or was stale.
+- **Clean stop.** Every run ends with `vinyladm stop` and SIGTERM to the manager; a non-zero stop, a manager that does not exit, or a child death, panic or assert line in `cache.log` makes the run exit 4.
+- **The image is what ran.** `run.sh` hashes every file the cache had mapped. Vinyl loads renamed copies of the `-E` library and the VMODs from its workdir; the run exits 6 unless each of those copies is one of the image's binaries and each library the configuration needs (`libhogan.so` and `libvmod_hogan.so`, `libvmod_slash.so`, `libvmod_xkey.so`) is among them. `run.txt` has the result as `mapped_library_check`.
+- **One run at a time** per host, and an idle host before each run of a campaign.
+- **Builds.** Only optimised, non-debug compiles are accepted unless the image was built with `--debug`, and then the run record says so.
+
+Before each sizing increment, a headroom guard projects the RAM and store growth from the last interval's per-object slope (before the first interval: `--initial-slope-ram` 17,000 B for malloc, 4,096 B otherwise, and `--initial-slope-disk` 0 or 32,768 B), multiplies by `--guard-factor` (1.25), and ends the fill phase unless host `MemAvailable` stays at or above `--guard-mem-gib` (4 GiB) and the store's free space at or above `--guard-disk-gib` (50 GiB). The driver also checks both limits every 200 ms during a fill.
+
+## Output
+
+A run directory (`$RUNS_ROOT/<run>`) holds:
+
+| File | Content |
+| --- | --- |
+| `run.txt` | The run's record: image, image id, Hogan commit and dirty flag, harness commit and dirty flag, debug build, configuration, storage settings, `vinyld` parameters, CPU sets asked for and obtained, whether pinning was honoured, memory settings, ports, run arguments, Docker host facts, clean-stop timing, exit codes. |
+| `run.log` | `run.py`'s log. |
+| `settings.json` | `run.py`'s arguments, including the store device it found. |
+| `layout.json`, `hot-ids.txt` | The workload layout. |
+| `samples.jsonl` | One line per second: cgroup memory, CPU, I/O and events; `cache-main`, manager and origin process figures; load cgroup CPU; store bytes by kind; host memory and disk; device counters; main, engine and xkey counters (the full set every fifth second). |
+| `startup.json`, `idle.json`, `final.json`, `<step>-pre.json`, `<step>-post.json` | Boundary captures, with PSS. |
+| `<step>.summary.json`, `<step>.command.json`, `<step>.stderr`, `raw/<step>.bin` | Each driver step's summary, command line, errors and raw records. |
+| `<step>.drain.json`, `<step>.ten.json`, `<step>.inventory.json`, `cp-<n>.*` | Drains, ten-sample sets, inventory checks, sizing checkpoints. |
+| `restart.json`, `second-restart.json`, `raw/restart-probe.jsonl` | Restart runs: stop and start times, restore watch, probe summary and every probe. |
+| `negative-control.json`, `refused-fetch.json`, `purge-refused.json`, `ramcheck.json`, `fellow-tuning.json` | Results of the controls and special checks. |
+| `result.json` | `ok`, every failure, notes, drain timeouts, sampler errors. |
+| `cache.log`, `cache-stamped.log` | The cache's output; the second with the arrival time of every line. |
+| `cache-evidence/` | `vinyld-command.txt`, `runtime.vcl`, `cache-env.txt`, `build-info.txt`, `mapped-libraries.txt`. |
+| `store-evidence/` | RocksDB's `LOG` and `OPTIONS` files and a listing of the store, kept after the store is removed. |
+| `stop.txt`, `stop-line.txt` | The clean stop. |
+| `summary.json`, `table.txt`, `analyze.log` | `analyze.py`'s output. |
+
+## Analysis
+
+`run.sh` runs `analyze.py` on each run. It needs only Python 3 and can run again on the host:
+
+```sh
+python3 benchmark/analyze.py <run>                                # summary.json and table.txt
+python3 benchmark/analyze.py --pairs <run 1> <run 2>              # repeatability
+python3 benchmark/analyze.py --compare <run>...                   # tables side by side
+python3 benchmark/analyze.py --claims <calibration run> <run>...  # claimable rates
+python3 benchmark/analyze.py --builds <A runs>... -- <B runs>...  # two builds
+```
+
+- **Delivered rate** counts correct reads completed inside the measured window, so a cache building a backlog shows delivered below offered.
+- **Mixes.** Group purges, their acknowledgements and their refills count only when scheduled inside the measured window.
+- **Sweeps and claims.** Each run's table gives the highest clean rate per sweep (that rate and every lower one valid). `--claims` gives the highest claimable rate: valid in the run and with a valid calibration phase of the same set at 1.25 times the rate or more. It also flags a closed loop as limited by the driver when its throughput times 1.25 exceeds the calibration closed loop with the same clients.
+- **Purge runs.** Time zero is the moment the purge was sent. The baseline is exactly the `--baseline-seconds` whole seconds before it. `until_95_refreshed` uses reads scheduled from time zero until 95% of the affected keys are refreshed, with missed slots at 1 s. A second is disrupted when its p99 from schedule exceeds 120% of the median baseline one-second p99 or fewer than 99% of its reads were served fresh; recovery is the start of the run of good seconds after the last disrupted one, provided at least five follow. A run with no disrupted second is undisturbed; one whose window ends without five good seconds after the last disruption is unfinished.
+- **Repeatability.** `--pairs` gives 100 × |run 2 − run 1| / mean per metric, and a gap with the reason when either run failed or either phase is invalid.
+- **Two builds.** `--builds` gives, per metric, every run's value, the mean per build, B's difference from A in percent, and each build's spread among its own runs. A difference is called a difference only when it is larger than both spreads.
+- **malloc fit.** For the malloc configurations, RAM against object count is fitted with an intercept on 250k, 500k and 750k and tested at 1M and later; the estimate is then refitted over every verified checkpoint from 250k on.
+- **Restart.** The `hogan: restored ...` lines of `cache.log` give the loader's own times (total, capacity scan, loading) beside the times the harness saw.
+
+## What it does not do
+
+- It does not run several measurements at once, share a host with other work, or judge a result from a single run: repeat a run and read the spread.
+- It does not build or test Vinyl patches; Vinyl is always the unpatched commit in `sources.lock`.
+- It measures nothing on a Mac or with CPU pinning not honoured; those runs check that the harness works.
+- Left out on purpose:
+  - Stopping the cache part way through a restore, many times over: there is nothing to stop part way, because Hogan restores the store before the child answers its manager, so a stop cannot arrive while a restore runs.
+  - A separate script for alternating two builds: a campaign list in the order A, B, A, B does it.
+  - Stopping the cache while clients are still reading or fetching. It needs a load that runs from before the stop until after it and ends on a signal from `run.py`, a record of what that load saw at the stop, and, for fetching clients, a check of exactly which new objects must come back after the restart.
+
+## Other tools in this repository
+
+`scripts/docker-test.sh` and the other `scripts/docker-*.sh` are the regression suites: run them for every change. `scripts/docker-mixed-load.sh` is a quick closed-loop exercise of reads, inserts and purges against a debug or production build in the test image, for seeing that a change behaves under load in a minute or two; it checks responses but measures nothing carefully. The [qualification tools](../qualification/README.md) check specific behaviour (gzip, capacity pressure, recovery from an empty store) without performance claims. Use this harness when a number matters: RAM per object, latency, CPU per request, purge cost or restart time, compared across builds or against Vinyl's own storage.
