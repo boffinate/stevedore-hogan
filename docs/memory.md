@@ -98,6 +98,6 @@ At startup, Hogan restores stubs from metadata without reading bodies. A damaged
 
 ## RocksDB indexes and direct I/O
 
-`sst_index=binary` is the default. `sst_index=fixed` uses two-level indexes for fixed object metadata; `sst_index=partitioned` uses them for all column families. Index and filter blocks share `blockcache=` with data blocks. Changing the setting leaves existing files readable; newly written SST files use the selected layout. Measure CPU, I/O and block-cache use with your workload when choosing an index layout.
+`sst_index=fixed` is the default. `sst_index=fixed` uses two-level indexes for fixed object metadata; `sst_index=binary` uses binary search for every column family; `sst_index=partitioned` uses two-level indexes for all column families. Index and filter blocks share `blockcache=` with data blocks. Changing the setting leaves existing files readable; newly written SST files use the selected layout. Measure CPU, I/O and block-cache use with your workload when choosing an index layout.
 
 Direct reads and writes are enabled by default to avoid an additional operating-system page cache outside the configured budgets. The WAL remains buffered. On a filesystem without direct I/O support, set `direct_reads=0,direct_writes=0`; otherwise opening RocksDB fails and the child cannot start.

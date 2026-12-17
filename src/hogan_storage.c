@@ -47,7 +47,7 @@
  *   blockcache=<bytes>	RocksDB block cache for metadata (default 16M)
  *   sst_index=binary|fixed|partitioned
  *			SST index layout: binary, two-level for fixed only,
- *			or two-level for every column family (default binary)
+ *			or two-level for every column family (default fixed)
  *   min_blob=<bytes>	smallest body column family value stored as a
  *			blob; the value is the attribute block and the
  *			body (default 0). Refused above 0 with disk=
@@ -7471,21 +7471,6 @@ static uint64_t hogan_disk_floor(uint64_t memtable)
 	return (4 << 20) + wal + (256 << 10);
 }
 
-extern char **environ;
-
-/* Experimental: RocksDB settings no storage option reaches, read from
- * HOGAN_X_* in the environment (docs/experiments.md). Unset or empty
- * leaves the setting as it is. The values are not checked. */
-static long hogan_x(const char *name, long dflt)
-{
-	const char *v;
-
-	v = getenv(name);
-	if (v == NULL || *v == '\0')
-		return dflt;
-	return strtol(v, NULL, 0);
-}
-
 static void hogan_db_open(struct hogan_sc *sc)
 {
 	const char		*cf_names[5] = {"default", "meta", "fixed", "body", "tag_gen"};
@@ -7495,7 +7480,6 @@ static void hogan_db_open(struct hogan_sc *sc)
 	const char		       *k, *v;
 	size_t				kl, vl;
 	char			       *err = NULL, mkey[8];
-	char			      **xe;
 	uint64_t			mark = 0, history_floor = 0, history_max = 0;
 	int				have_floor = 0, have_high = 0;
 	size_t				logsz, small;
@@ -7525,14 +7509,7 @@ static void hogan_db_open(struct hogan_sc *sc)
 	 * (GetBGJobLimits()); three compactions is what four jobs give. */
 	rocksdb_options_set_max_background_flushes(sc->dbopt, (int)sc->flush_threads);
 	rocksdb_options_set_max_background_compactions(sc->dbopt, 3);
-	if (hogan_x("HOGAN_X_BYTES_PER_SYNC", 0) > 0)
-		rocksdb_options_set_bytes_per_sync(
-		    sc->dbopt, (uint64_t)hogan_x("HOGAN_X_BYTES_PER_SYNC", 0));
-	if (hogan_x("HOGAN_X_FILE_BUFFER", 0) > 0)
-		rocksdb_options_set_writable_file_max_buffer_size(
-		    sc->dbopt, (uint64_t)hogan_x("HOGAN_X_FILE_BUFFER", 0));
-	rocksdb_options_set_enable_pipelined_write(
-	    sc->dbopt, (unsigned char)hogan_x("HOGAN_X_PIPELINED", 1));
+	rocksdb_options_set_enable_pipelined_write(sc->dbopt, 1);
 	rocksdb_options_set_max_total_wal_size(sc->dbopt, 4 * sc->memtable);
 	rocksdb_options_set_max_open_files(sc->dbopt, sc->max_open_files);
 	rocksdb_options_set_block_based_table_factory(sc->dbopt, sc->bbto);
@@ -7598,22 +7575,9 @@ static void hogan_db_open(struct hogan_sc *sc)
 	sc->bodyopt = rocksdb_options_create_copy(sc->dbopt);
 	rocksdb_options_set_write_buffer_size(sc->bodyopt, sc->memtable);
 	rocksdb_options_set_max_write_buffer_number(sc->bodyopt, (int)sc->body_memtables);
-	if (hogan_x("HOGAN_X_BODY_MERGE", 0) > 0)
-		rocksdb_options_set_min_write_buffer_number_to_merge(
-		    sc->bodyopt, (int)hogan_x("HOGAN_X_BODY_MERGE", 0));
-	if (hogan_x("HOGAN_X_BODY_TARGET_FILE", 0) > 0)
-		rocksdb_options_set_target_file_size_base(
-		    sc->bodyopt, (uint64_t)hogan_x("HOGAN_X_BODY_TARGET_FILE", 0));
-	if (hogan_x("HOGAN_X_BODY_L0_TRIGGER", 0) > 0)
-		rocksdb_options_set_level0_file_num_compaction_trigger(
-		    sc->bodyopt, (int)hogan_x("HOGAN_X_BODY_L0_TRIGGER", 0));
-	if (hogan_x("HOGAN_X_BLOB_FILE_BUFFER", 0) > 0)
-		rocksdb_options_set_blob_file_writable_file_max_buffer_size(
-		    sc->bodyopt, (uint64_t)hogan_x("HOGAN_X_BLOB_FILE_BUFFER", 0));
 	rocksdb_options_set_enable_blob_files(sc->bodyopt, 1);
 	rocksdb_options_set_min_blob_size(sc->bodyopt, sc->min_blob);
-	rocksdb_options_set_blob_file_size(
-	    sc->bodyopt, (uint64_t)hogan_x("HOGAN_X_BLOB_FILE_SIZE", 256 << 20));
+	rocksdb_options_set_blob_file_size(sc->bodyopt, 256 << 20);
 	rocksdb_options_set_blob_compression_type(sc->bodyopt, rocksdb_no_compression);
 	rocksdb_options_set_enable_blob_gc(sc->bodyopt, (unsigned char)sc->blob_gc);
 	rocksdb_options_set_blob_gc_age_cutoff(sc->bodyopt, sc->gc_cutoff);
@@ -7633,11 +7597,6 @@ static void hogan_db_open(struct hogan_sc *sc)
 		hogan_open_error(sc, err);
 		WRONG("hogan: cannot open RocksDB");
 	}
-	/* The command line shows the experimental options; the environment
-	 * is in no evidence unless it is logged. */
-	for (xe = environ; *xe != NULL; xe++)
-		if (!strncmp(*xe, "HOGAN_X_", 8))
-			fprintf(stderr, "hogan: experimental setting %s\n", *xe);
 	/* RocksDB fsyncs the log directory before every flush until one sync
 	 * of the current log has marked it synced (DBImpl::SyncWalImpl(),
 	 * DBImpl::MarkLogsSynced()); without the WAL nothing else ever does,
@@ -8552,6 +8511,7 @@ static void v_matchproto_(storage_init_f)
 	sc->blob_gc = 1;
 	sc->direct_reads = 1;
 	sc->direct_writes = 1;
+	sc->sst_index = 1;
 	sc->flush_threads = 2;
 	sc->small_memtable_div = 4;
 	sc->body_memtables = 3;

@@ -1,8 +1,8 @@
 # Experimental switches
 
-Two storage options and a set of environment variables exist so that one build can be measured with and without a change. They are not part of Hogan's supported options: any of them may change its name, its meaning or disappear, and they are not qualified for production use. Unset storage options use the defaults below; unset environment variables leave the corresponding RocksDB settings unchanged.
+Two storage options exist so that one build can be measured with and without a change. They are not part of Hogan's supported options: either may change its name, its meaning or disappear, and they are not qualified for production use. Unset storage options use the defaults below.
 
-Prefer the storage options to the environment variables. The options appear in the `vinyld` command line, which benchmark harnesses record; the environment does not.
+These options appear in the `vinyld` command line, which benchmark harnesses record.
 
 ## Storage options
 
@@ -25,21 +25,6 @@ The reserve that [`disk=`](storage-limits.md#limiting-disk-use) keeps free is ca
 The supported settings `small_memtable_div=`, `flush_threads=` and `read_filter=` are described in the [storage options](../README.md#options). Measure changes with your workload, keeping the memory budget and storage configuration explicit.
 
 When one of the buffers of `meta`, `fixed` or `tag_gen` is full and the one before it is still waiting for the single flush thread, which is busy with a body buffer, RocksDB stops all writes until that flush is done. A second flush thread takes the small buffer at once. Filters are written for every column family except in files of the last level: most reads of an object that exists find its key there, where a filter would only cost memory, and the filters that help are those of the newer files such a read has to pass first. Files written before a change of `read_filter=` keep what they have until a compaction rewrites them.
-
-## Environment variables
-
-These reach RocksDB settings that no storage option covers. Hogan reads them from the environment of the cache process when the store opens, does not check their values, and logs one line, `hogan: experimental setting NAME=value`, for each that is set. Unset or empty leaves the setting alone. No planned test uses them.
-
-| Variable | What it sets |
-|---|---|
-| `HOGAN_X_BYTES_PER_SYNC` | `bytes_per_sync`, in bytes. |
-| `HOGAN_X_FILE_BUFFER` | `writable_file_max_buffer_size`, in bytes. |
-| `HOGAN_X_BLOB_FILE_BUFFER` | The body family's `blob_file_writable_file_max_buffer_size`, in bytes. |
-| `HOGAN_X_BLOB_FILE_SIZE` | The body family's `blob_file_size`, in bytes, in place of 256 MiB. |
-| `HOGAN_X_BODY_MERGE` | The body family's `min_write_buffer_number_to_merge`. |
-| `HOGAN_X_BODY_TARGET_FILE` | The body family's `target_file_size_base`, in bytes. |
-| `HOGAN_X_BODY_L0_TRIGGER` | The body family's `level0_file_num_compaction_trigger`. |
-| `HOGAN_X_PIPELINED` | `0` turns `enable_pipelined_write` off. |
 
 ## Running the test suite with other values
 
