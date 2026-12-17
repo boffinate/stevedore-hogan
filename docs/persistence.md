@@ -94,7 +94,7 @@ A deletion not yet queued when Vinyl takes its export snapshot is outside this o
 
 On failure, the writer retries the same batch with a delay that doubles from 1 ms to 1 second. It takes no later batch until that write succeeds. Logs report the failure and eventual recovery. Objects in the failed batch and saves queued behind it stay in RAM; older saved objects can still be evicted.
 
-A new save that finds a full queue while writes are failing is refused instead of holding its fetch for the whole outage. `c_persist_fail` counts it, and the object joins the [unsaved-object budget](storage-limits.md#objects-that-cannot-be-saved). Deletes and metadata updates continue queuing without a byte limit, at 120 bytes per record before allocator overhead.
+A new save that finds a full queue while writes are failing is refused instead of holding its fetch for the whole outage. `c_persist_fail` counts it, and the object joins the [unsaved-object budget](storage-limits.md#objects-that-cannot-be-saved). Deletes and metadata updates continue queuing without a byte limit, at 72 bytes per record before allocator overhead.
 
 Some RocksDB errors remain latched until the database reopens, including a failed WAL creation. Hogan does not reopen the database while the child runs. At shutdown, each remaining batch gets one final attempt before Hogan abandons it and logs the number of lost records. The stop is then not clean, and the next start empties the store.
 

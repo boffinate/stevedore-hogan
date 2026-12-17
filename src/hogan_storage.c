@@ -334,7 +334,7 @@
 #define HOGAN_WALK_QUEUED_MAX 4096
 /* A pass pauses its kills while more records than this wait in the
  * writer's queue or more objects in the expiry thread's inbox. Each kill
- * becomes a delete record of 120 bytes that queue= does not count. */
+ * becomes a delete record of 72 bytes that queue= does not count. */
 #define HOGAN_WALK_BACKLOG 4096
 /* The most history entries retained for a running fetch. */
 #define HOGAN_WALK_HELD_MAX 65536
@@ -424,21 +424,30 @@ struct hogan_rec {
 	/* The walker's: id is its number, and the writer reports it written
 	 * once everything queued before it is (walk_fenced). */
 #define HR_FENCE 5
-	uint64_t	id;
-	struct objcore *oc; /* HR_SAVE */
-	int		copied; /* HR_SAVE, writer only */
-	/* HR_SAVE: its share of q_bytes until the writer has copied it,
-	 * then the charge of the records written. HR_DELETE: the charge of
-	 * the records deleted, for rec_bytes. */
-	uint64_t qbytes;
-	/* HR_META: in the record, so an update is one allocation. */
-	struct hogan_meta meta;
-	/* HR_BANS: Vinyl's exported list, and the bound of the ban+ keys it
-	 * replaces: those numbered below it (hogan_banexport()). */
-	uint8_t *bans;
-	unsigned banslen;
-	uint64_t bound;
+	uint64_t id;
 	VTAILQ_ENTRY(hogan_rec) list;
+	union {
+		struct {
+			struct objcore *oc;
+			/* Its share of q_bytes until the writer has copied
+			 * it, then the charge of the records written. */
+			uint64_t qbytes;
+			int	 copied; /* writer only */
+		} save;
+		/* In the record, so a metadata update is one allocation. */
+		struct hogan_meta meta;
+		struct {
+			/* The charge of the records deleted, for rec_bytes. */
+			uint64_t qbytes;
+		} del;
+		/* Vinyl's exported list, and the bound of the ban+ keys it
+		 * replaces: those numbered below it (hogan_banexport()). */
+		struct {
+			uint8_t *data;
+			uint64_t bound;
+			unsigned len;
+		} bans;
+	} u;
 };
 
 /* What every object stored by hogan keeps for its whole life. It is kept
@@ -566,7 +575,7 @@ struct hogan_res {
 _Static_assert(sizeof(struct hogan_obj) == 48, "hogan_obj grew");
 /* README.md gives this as the cost of each queued delete or metadata
  * update. */
-_Static_assert(sizeof(struct hogan_rec) == 120, "hogan_rec grew");
+_Static_assert(sizeof(struct hogan_rec) == 72, "hogan_rec grew");
 _Static_assert(sizeof(struct hogan_res) == 64, "hogan_res grew");
 
 /* Serialises building and queueing the metadata of one object, so a TTL or
@@ -3215,9 +3224,9 @@ static int hogan_bans_take(struct hogan_sc *sc, const struct hogan_rec *r)
 
 	CHECK_OBJ_NOTNULL(r, HOGAN_REC_MAGIC);
 	assert(r->kind == HR_BANS);
-	if (sc->q_lost || r->bound < sc->bans_bound)
+	if (sc->q_lost || r->u.bans.bound < sc->bans_bound)
 		return 0;
-	sc->bans_bound = r->bound;
+	sc->bans_bound = r->u.bans.bound;
 	return 1;
 }
 
@@ -3230,12 +3239,12 @@ static void hogan_wb_bans(
 	char hi[sizeof hogan_ban_prefix + 16];
 	int  l;
 
-	l = snprintf(hi, sizeof hi, "%s%016jx", hogan_ban_prefix, (uintmax_t)r->bound);
+	l = snprintf(hi, sizeof hi, "%s%016jx", hogan_ban_prefix, (uintmax_t)r->u.bans.bound);
 	assert(l > 0 && (size_t)l < sizeof hi);
 	rocksdb_writebatch_delete_range_cf(
 	    wb, sc->cf_default, hogan_ban_prefix, sizeof hogan_ban_prefix - 1, hi, (size_t)l);
 	rocksdb_writebatch_put_cf(wb, sc->cf_default, hogan_bans_key, sizeof hogan_bans_key - 1,
-	    (const char *)r->bans, r->banslen);
+	    (const char *)r->u.bans.data, r->u.bans.len);
 }
 
 /* Attribute reloads go over mem_max without dropping anything, and when
@@ -3450,9 +3459,9 @@ static void *hogan_writer(void *priv)
 			if (r == sc->q_bans)
 				sc->q_bans = NULL;
 			if (r->kind == HR_SAVE) {
-				ho = hogan_ho(r->oc);
-				assert(hogan_res_of(r->oc)->save == r);
-				hogan_res_of(r->oc)->save = NULL;
+				ho = hogan_ho(r->u.save.oc);
+				assert(hogan_res_of(r->u.save.oc)->save == r);
+				hogan_res_of(r->u.save.oc)->save = NULL;
 				ho->qstate = HQ_COPYING;
 			}
 			nrec++;
@@ -3476,11 +3485,11 @@ static void *hogan_writer(void *priv)
 			CHECK_OBJ_NOTNULL(r, HOGAN_REC_MAGIC);
 			switch (r->kind) {
 			case HR_SAVE:
-				ho = hogan_ho(r->oc);
-				queued_bytes += r->qbytes;
+				ho = hogan_ho(r->u.save.oc);
+				queued_bytes += r->u.save.qbytes;
 				rocksdb_writebatch_set_save_point(wb);
 				prior_mark = sc->id_mark;
-				len = hogan_batch_save(sc, wb, r->oc, &charge);
+				len = hogan_batch_save(sc, wb, r->u.save.oc, &charge);
 				savepoint_error = NULL;
 				if (len < 0) {
 					rocksdb_writebatch_rollback_to_save_point(
@@ -3496,7 +3505,7 @@ static void *hogan_writer(void *priv)
 					}
 				}
 				AZ(savepoint_error);
-				r->copied = len >= 0;
+				r->u.save.copied = len >= 0;
 				if (len == HOGAN_SAVE_CANCELLED) {
 					ncancel++;
 				} else if (len < 0) {
@@ -3504,25 +3513,25 @@ static void *hogan_writer(void *priv)
 				} else {
 					saved_bytes += (uint64_t)len;
 					nsave++;
-					r->qbytes = charge;
+					r->u.save.qbytes = charge;
 					saved_charge += charge;
 				}
 				break;
 			case HR_META:
 				hogan_key(r->id, key);
 				rocksdb_writebatch_put_cf(wb, sc->cf_meta, key, sizeof key,
-				    (const char *)&r->meta, sizeof r->meta);
+				    (const char *)&r->u.meta, sizeof r->u.meta);
 				nmeta++;
 				break;
 			case HR_DELETE:
 				hogan_wb_delete(sc, wb, r->id);
 				ndel++;
-				deleted_charge += r->qbytes;
+				deleted_charge += r->u.del.qbytes;
 				break;
 			case HR_BANS:
 				if (hogan_bans_take(sc, r)) {
 					hogan_wb_bans(sc, wb, r);
-					bans_bound = r->bound;
+					bans_bound = r->u.bans.bound;
 					nbans++;
 				} else
 					nbskip++;
@@ -3541,10 +3550,10 @@ static void *hogan_writer(void *priv)
 		 * bodies in RAM until this batch is on disk. */
 		PTOK(pthread_mutex_lock(&sc->res_mtx));
 		VTAILQ_FOREACH (r, &batch, list) {
-			if (r->kind != HR_SAVE || !r->copied)
+			if (r->kind != HR_SAVE || !r->u.save.copied)
 				continue;
-			ho = hogan_ho(r->oc);
-			res = hogan_res_of(r->oc);
+			ho = hogan_ho(r->u.save.oc);
+			res = hogan_res_of(r->u.save.oc);
 			res->save_seq = seq;
 			hogan_flag_set(ho, HO_F_PERSISTED | HO_F_LISTED);
 			VTAILQ_INSERT_TAIL(&sc->res_list, res, list);
@@ -3561,13 +3570,13 @@ static void *hogan_writer(void *priv)
 		VTAILQ_FOREACH (r, &batch, list) {
 			if (r->kind != HR_SAVE)
 				continue;
-			ho = hogan_ho(r->oc);
+			ho = hogan_ho(r->u.save.oc);
 			assert(ho->qstate == HQ_COPYING);
-			ho->qstate = r->copied ? HQ_SAVED : HQ_NONE;
-			if (!r->copied)
+			ho->qstate = r->u.save.copied ? HQ_SAVED : HQ_NONE;
+			if (!r->u.save.copied)
 				hogan_charge_locked(sc, ho, 0);
 			else
-				hogan_charge_saved_locked(sc, ho, r->qbytes);
+				hogan_charge_saved_locked(sc, ho, r->u.save.qbytes);
 		}
 		assert(sc->q_bytes >= queued_bytes);
 		sc->q_bytes -= queued_bytes;
@@ -3576,7 +3585,8 @@ static void *hogan_writer(void *priv)
 		PTOK(pthread_cond_broadcast(&sc->q_done));
 		VTAILQ_FOREACH_SAFE (r, &batch, list, r2) {
 			VTAILQ_REMOVE(&batch, r, list);
-			free(r->bans);
+			if (r->kind == HR_BANS)
+				free(r->u.bans.data);
 			FREE_OBJ(r);
 		}
 
@@ -3687,13 +3697,14 @@ static int hogan_q_detach(struct hogan_sc *sc, struct objcore *oc, struct hogan_
 		AN(hogan_res_of(oc));
 		r = hogan_res_of(oc)->save;
 		CHECK_OBJ_NOTNULL(r, HOGAN_REC_MAGIC);
-		assert(r->oc == oc);
+		assert(r->kind == HR_SAVE);
+		assert(r->u.save.oc == oc);
 		hogan_res_of(oc)->save = NULL;
 		VTAILQ_REMOVE(&sc->queue, r, list);
 		sc->q_len--;
 		sc->q_items--;
 		sc->stats->g_queue_items = sc->q_items;
-		len = r->qbytes;
+		len = r->u.save.qbytes;
 		assert(sc->q_bytes >= len);
 		sc->q_bytes -= len;
 		sc->stats->g_queue_bytes = sc->q_bytes;
@@ -4937,7 +4948,8 @@ static void v_matchproto_(objbocdone_f)
 	}
 	r->kind = HR_SAVE;
 	r->id = ho->id;
-	r->oc = oc;
+	r->u.save.oc = oc;
+	r->u.save.copied = 0;
 
 	PTOK(pthread_mutex_lock(&sc->q_mtx));
 	/* Restored objects arrive here from the loader as HQ_SAVED. */
@@ -5004,7 +5016,7 @@ static void v_matchproto_(objbocdone_f)
 	AZ(hogan_res_of(oc)->save);
 	hogan_res_of(oc)->save = r;
 	ho->qstate = HQ_QUEUED;
-	r->qbytes = bytes;
+	r->u.save.qbytes = bytes;
 	sc->q_bytes += bytes;
 	sc->stats->g_queue_bytes = sc->q_bytes;
 	/* Counted at the queue, not at the write: the bytes are known now,
@@ -5083,7 +5095,7 @@ static void hogan_free_delete(struct hogan_sc *sc, const struct hogan_obj *ho, i
 	AN(r);
 	r->kind = HR_DELETE;
 	r->id = ho->id;
-	r->qbytes = ho->charged;
+	r->u.del.qbytes = ho->charged;
 	if (!hogan_enqueue(sc, r, NULL)) {
 		FREE_OBJ(r);
 		hogan_db_delete(sc, ho->id);
@@ -5350,7 +5362,7 @@ static void v_matchproto_(obj_event_f)
 	}
 	r->kind = HR_META;
 	r->id = ho->id;
-	hogan_meta_build(&r->meta, oc, ban_t);
+	hogan_meta_build(&r->u.meta, oc, ban_t);
 	hogan_saved_set(ho, oc, ban_t);
 	hogan_meta_built(ms);
 	/* Queued under the stripe, so two events for one object keep their
@@ -5363,8 +5375,8 @@ static void v_matchproto_(obj_event_f)
 	}
 	/* After the final close: write it here. */
 	hogan_key(ho->id, key);
-	rocksdb_put_cf(sc->db, sc->wopt_sync, sc->cf_meta, key, sizeof key, (const char *)&r->meta,
-	    sizeof r->meta, &err);
+	rocksdb_put_cf(sc->db, sc->wopt_sync, sc->cf_meta, key, sizeof key,
+	    (const char *)&r->u.meta, sizeof r->u.meta, &err);
 	PTOK(pthread_mutex_unlock(&ms->mtx));
 	FREE_OBJ(r);
 	if (err != NULL) {
@@ -5992,17 +6004,17 @@ static void v_matchproto_(storage_banexport_f)
 	}
 	ALLOC_OBJ(r, HOGAN_REC_MAGIC);
 	if (r != NULL)
-		r->bans = malloc(len > 0 ? len : 1);
-	if (r == NULL || r->bans == NULL) {
+		r->u.bans.data = malloc(len > 0 ? len : 1);
+	if (r == NULL || r->u.bans.data == NULL) {
 		if (r != NULL)
 			FREE_OBJ(r);
 		HSTAT_ADD(sc, c_ban_export_skip, 1);
 		return;
 	}
 	r->kind = HR_BANS;
-	memcpy(r->bans, bans, len);
-	r->banslen = len;
-	r->bound = bound;
+	memcpy(r->u.bans.data, bans, len);
+	r->u.bans.len = len;
+	r->u.bans.bound = bound;
 
 	/* While batch writes fail, every new ban's key fails too, and each
 	 * one brings a whole list here. Only one waits in the queue: the one
@@ -6016,7 +6028,7 @@ static void v_matchproto_(storage_banexport_f)
 	PTOK(pthread_mutex_lock(&sc->q_mtx));
 	queued = sc->q_running;
 	if (queued) {
-		if (sc->q_bans != NULL && sc->q_bans->bound > r->bound) {
+		if (sc->q_bans != NULL && sc->q_bans->u.bans.bound > r->u.bans.bound) {
 			old = r;
 		} else {
 			old = sc->q_bans;
@@ -6033,7 +6045,7 @@ static void v_matchproto_(storage_banexport_f)
 	hogan_wake(sc, wake);
 	if (old != NULL) {
 		HSTAT_ADD(sc, c_ban_export_skip, 1);
-		free(old->bans);
+		free(old->u.bans.data);
 		FREE_OBJ(old);
 	}
 	if (queued)
@@ -6054,7 +6066,7 @@ static void v_matchproto_(storage_banexport_f)
 		rocksdb_writebatch_destroy(wb);
 		if (err == NULL) {
 			PTOK(pthread_mutex_lock(&sc->q_mtx));
-			if (sc->ban_unsaved != 0 && sc->ban_unsaved <= r->bound)
+			if (sc->ban_unsaved != 0 && sc->ban_unsaved <= r->u.bans.bound)
 				sc->ban_unsaved = 0;
 			PTOK(pthread_mutex_unlock(&sc->q_mtx));
 		}
@@ -6070,7 +6082,7 @@ static void v_matchproto_(storage_banexport_f)
 		    "a ban list export failed after the writer "
 		    "stopped");
 	}
-	free(r->bans);
+	free(r->u.bans.data);
 	FREE_OBJ(r);
 }
 
@@ -6471,8 +6483,8 @@ static int hogan_restore_one(struct worker *wrk, struct hogan_sc *sc, uint64_t i
 		if (r != NULL) {
 			r->kind = HR_META;
 			r->id = id;
-			r->meta = *m;
-			r->meta.ban_t = sc->load_ban_t;
+			r->u.meta = *m;
+			r->u.meta.ban_t = sc->load_ban_t;
 			if (hogan_load_queue(sc, r)) {
 				ban = sc->load_ban;
 				ban_t = sc->load_ban_t;
