@@ -129,7 +129,8 @@ PYTHON
 shell {rm -f ${tmpdir}/gate}
 client cpurge -wait
 shell {if test -e ${tmpdir}/hits-blocked; then echo HOGAN_SYNC_READER_BLOCKED; exit 1; fi}
-vinyl v1 -expect HOGAN.hogan.c_tag_stale_read_resident == 2
+vinyl v1 -expect HOGAN.hogan.c_tag_stale_read_resident == 0
+vinyl v1 -expect HOGAN.hogan.c_tag_stale_resident == 2
 vinyl v1 -expect MAIN.backend_req == 3
 
 client cafter {

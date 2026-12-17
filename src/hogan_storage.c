@@ -577,13 +577,17 @@ struct hogan_res {
 	/* The queued save, under q_mtx. Set only while qstate is HQ_QUEUED,
 	 * so that hogan_q_detach() can take it out of the queue. */
 	struct hogan_rec *save;
+	/* Sorted distinct tag digests cached while the object is resident,
+	 * protected by res_mtx. */
+	struct hg_digest *digests;
+	uint16_t	  ndigests;
 };
 
 _Static_assert(sizeof(struct hogan_obj) == 48, "hogan_obj grew");
 /* README.md gives this as the cost of each queued delete or metadata
  * update. */
 _Static_assert(sizeof(struct hogan_rec) == 120, "hogan_rec grew");
-_Static_assert(sizeof(struct hogan_res) == 48, "hogan_res grew");
+_Static_assert(sizeof(struct hogan_res) == 64, "hogan_res grew");
 
 /* Serialises building and queueing the metadata of one object, so a TTL or
  * ban change cannot be overtaken by an older record. The event callback
@@ -2153,6 +2157,72 @@ static VCL_BYTES hogan_used_space(const struct stevedore *stv)
 	return sc->mem_alloc;
 }
 
+static void hogan_reclaim_wake(struct hogan_sc *sc);
+
+static void hogan_res_free(struct hogan_sc *sc, struct hogan_res *res)
+{
+	size_t dbytes;
+
+	if (res == NULL)
+		return;
+	if (res->digests != NULL) {
+		dbytes = (size_t)res->ndigests * sizeof *res->digests;
+		free(res->digests);
+		Lck_Lock(&sc->mtx);
+		assert(sc->mem_alloc >= (VCL_BYTES)dbytes);
+		sc->mem_alloc -= (VCL_BYTES)dbytes;
+		hogan_space_locked(sc);
+		Lck_Unlock(&sc->mtx);
+	}
+	free(res);
+}
+
+static void hogan_res_attach_digests(
+    struct hogan_sc *sc, struct objcore *oc, const struct hg_digest *digests, unsigned n)
+{
+	struct hogan_res *res;
+	struct hg_digest *buf;
+	size_t		  sz;
+	int		  over = 0, attached = 0;
+
+	if (n == 0 || n > UINT16_MAX)
+		return;
+	sz = (size_t)n * sizeof *digests;
+	buf = malloc(sz);
+	if (buf == NULL)
+		return;
+	memcpy(buf, digests, sz);
+
+	/* Charge before attaching under res_mtx so a concurrent eviction or
+	 * free cannot uncharge before mem_alloc reflects these bytes. */
+	Lck_Lock(&sc->mtx);
+	sc->mem_alloc += (VCL_BYTES)sz;
+	over = (sc->mem_alloc > sc->mem_max);
+	hogan_space_locked(sc);
+	Lck_Unlock(&sc->mtx);
+
+	PTOK(pthread_mutex_lock(&sc->res_mtx));
+	res = hogan_res_of(oc);
+	if (res != NULL && res->digests == NULL) {
+		res->digests = buf;
+		res->ndigests = (uint16_t)n;
+		attached = 1;
+	}
+	PTOK(pthread_mutex_unlock(&sc->res_mtx));
+
+	if (!attached) {
+		Lck_Lock(&sc->mtx);
+		assert(sc->mem_alloc >= (VCL_BYTES)sz);
+		sc->mem_alloc -= (VCL_BYTES)sz;
+		hogan_space_locked(sc);
+		Lck_Unlock(&sc->mtx);
+		free(buf);
+		return;
+	}
+	if (over)
+		hogan_reclaim_wake(sc);
+}
+
 static VCL_BYTES hogan_free_space(const struct stevedore *stv)
 {
 	struct hogan_sc *sc;
@@ -2312,6 +2382,8 @@ static size_t hogan_evict(struct hogan_sc *sc, size_t want, int *more)
 			bytes += hogan_body_len(ho);
 			nbody++;
 		}
+		if (res->digests != NULL)
+			freed += (size_t)res->ndigests * sizeof *res->digests;
 		dead[n++] = res;
 	}
 	PTOK(pthread_mutex_unlock(&sc->res_mtx));
@@ -2322,8 +2394,23 @@ static size_t hogan_evict(struct hogan_sc *sc, size_t want, int *more)
 		VTAILQ_REMOVE(&victims, st, list);
 		hogan_free(st);
 	}
-	for (i = 0; i < n; i++)
-		free(dead[i]);
+	{
+		size_t dfreed = 0;
+		for (i = 0; i < n; i++) {
+			if (dead[i]->digests != NULL) {
+				dfreed += (size_t)dead[i]->ndigests * sizeof *dead[i]->digests;
+				free(dead[i]->digests);
+			}
+			free(dead[i]);
+		}
+		if (dfreed > 0) {
+			Lck_Lock(&sc->mtx);
+			assert(sc->mem_alloc >= (VCL_BYTES)dfreed);
+			sc->mem_alloc -= (VCL_BYTES)dfreed;
+			hogan_space_locked(sc);
+			Lck_Unlock(&sc->mtx);
+		}
+	}
 	if (nbody > 0) {
 		HSTAT_ADD(sc, c_evict, nbody);
 		HSTAT_ADD(sc, c_evict_bytes, bytes);
@@ -3124,6 +3211,12 @@ static int64_t hogan_batch_save(
 		free(vals);
 	if (lens != lens_s)
 		free(lens);
+	if (pending != NULL) {
+		const struct hg_digest *d;
+		unsigned		nd;
+		if (hg_packed_decode(packed, packed_len, &d, &nd) == 0)
+			hogan_res_attach_digests(sc, oc, d, nd);
+	}
 	free(packed);
 	*charge = hogan_fixed_charge(&fixed, flens[0] + flens[1] + flens[2]);
 	return (int64_t)body_len;
@@ -5069,7 +5162,7 @@ static void v_matchproto_(objfree_f) hogan_objfree(struct worker *wrk, struct ob
 	hogan_flag_clear(ho, HO_F_LISTED);
 	hogan_res_set(oc, NULL);
 	PTOK(pthread_mutex_unlock(&sc->res_mtx));
-	free(res);
+	hogan_res_free(sc, res);
 
 	if (flags & HO_F_PERSISTED) {
 		if (flags & HO_F_EVICTED)

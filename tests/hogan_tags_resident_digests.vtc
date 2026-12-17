@@ -1,0 +1,122 @@
+vtest "hogan: resident tagged objects skip cf_fixed reads across saves, >16 tags, and reloads"
+
+server s1 {
+	rxreq
+	expect req.url == "/small"
+	txresp -hdr "X-Cache-Tags: t1, t2" -body "small-v1"
+	rxreq
+	expect req.url == "/many"
+	txresp -hdr "X-Cache-Tags: m01, m02, m03, m04, m05, m06, m07, m08, m09, m10, m11, m12, m13, m14, m15, m16, m17, m18, m19, m20" -body "many-v1"
+	rxreq
+	expect req.url == "/many"
+	txresp -hdr "X-Cache-Tags: m01" -body "many-v2"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,walk=off" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+		sub vcl_recv {
+			if (req.method == "PURGE") {
+				if (hogan.invalidate("hogan", req.http.X-Purge-Tag)) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	} -start
+
+client c1 {
+	txreq -url "/small"
+	rxresp
+	expect resp.body == "small-v1"
+	txreq -url "/many"
+	rxresp
+	expect resp.body == "many-v1"
+} -run
+
+vinyl v1 -expect HOGAN.hogan.c_tag_save == 2
+vinyl v1 -expect HOGAN.hogan.g_tag_pending_bytes == 0
+
+# Unrelated purge pushes both objects below tag_gen_high, yet resident digests
+# answer all hits without reading cf_fixed.
+client c2 {
+	txreq -req PURGE -hdr "X-Purge-Tag: unrelated"
+	rxresp
+	expect resp.status == 200
+
+	txreq -url "/small"
+	rxresp
+	expect resp.body == "small-v1"
+	txreq -url "/many"
+	rxresp
+	expect resp.body == "many-v1"
+	txreq -url "/many"
+	rxresp
+	expect resp.body == "many-v1"
+} -run
+
+vinyl v1 -expect HOGAN.hogan.c_tag_stale_read == 0
+vinyl v1 -expect HOGAN.hogan.c_tag_stale_read_resident == 0
+vinyl v1 -expect HOGAN.hogan.c_tag_stale_resident == 3
+
+# Purging one of the >16 tags invalidates /many immediately via resident digests.
+client c3 {
+	txreq -req PURGE -hdr "X-Purge-Tag: m19"
+	rxresp
+	expect resp.status == 200
+
+	txreq -url "/many"
+	rxresp
+	expect resp.body == "many-v2"
+} -run
+
+vinyl v1 -expect HOGAN.hogan.c_tag_save == 3
+vinyl v1 -expect HOGAN.hogan.g_tag_pending_bytes == 0
+vinyl v1 -expect HOGAN.hogan.c_tag_stale_read == 0
+vinyl v1 -expect HOGAN.hogan.c_tag_stale_resident == 4
+
+# Clean restart restores stubs (g_bytes == 0). First hit on /small reads
+# cf_fixed as a stub and reloads body; second hit warms resident digests once;
+# third hit answers from resident digests with no further cf_fixed read.
+vinyl v1 -stop
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.g_loaded == 1
+vinyl v1 -expect HOGAN.hogan.c_restored == 2
+vinyl v1 -expect HOGAN.hogan.g_bytes == 0
+
+client c4 {
+	txreq -url "/small"
+	rxresp
+	expect resp.body == "small-v1"
+} -run
+vinyl v1 -expect HOGAN.hogan.c_tag_stale_read_stub == 1
+vinyl v1 -expect HOGAN.hogan.c_tag_stale_read_resident == 0
+vinyl v1 -expect HOGAN.hogan.c_tag_stale_resident == 0
+
+client c5 {
+	txreq -url "/small"
+	rxresp
+	expect resp.body == "small-v1"
+} -run
+vinyl v1 -expect HOGAN.hogan.c_tag_stale_read_resident == 1
+vinyl v1 -expect HOGAN.hogan.c_tag_stale_resident == 0
+
+client c6 {
+	txreq -url "/small"
+	rxresp
+	expect resp.body == "small-v1"
+	txreq -url "/small"
+	rxresp
+	expect resp.body == "small-v1"
+} -run
+vinyl v1 -expect HOGAN.hogan.c_tag_stale_read_resident == 1
+vinyl v1 -expect HOGAN.hogan.c_tag_stale_resident == 2
+
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 0

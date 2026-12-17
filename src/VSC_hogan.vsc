@@ -819,6 +819,11 @@
 	:level:	diag
 	:oneliner:	Freshness checks that used queued-save tags
 
+.. vinyl_vsc:: c_tag_stale_resident
+	:type:	counter
+	:level:	diag
+	:oneliner:	Freshness checks answered from resident tag digests
+
 .. vinyl_vsc:: c_tag_stale_read
 	:type:	counter
 	:level:	diag

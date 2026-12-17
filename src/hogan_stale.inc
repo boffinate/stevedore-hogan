@@ -192,15 +192,18 @@ int hogan_tag_stale(const struct vrt_ctx *ctx)
 	struct objcore		 *oc, *held;
 	struct hogan_sc		 *sc;
 	struct hogan_obj	 *ho;
+	struct hogan_res	 *res;
 	struct hogan_tag_pending *pending;
 	struct hogan_fixed	  fixed;
 	rocksdb_perfcontext_t	 *perf;
+	struct hg_digest	  res_stack[16];
+	struct hg_digest	 *res_heap = NULL;
 	const struct hg_digest	 *digests;
 	uint64_t		  floor, counter, id;
 	uint64_t		  block_reads;
 	size_t			  len;
 	char			 *value, *err = NULL;
-	unsigned		  n;
+	unsigned		  n, res_n = 0, want_n = 0;
 	int			  stale, result, uncertain, startup;
 	char			  key[8];
 
@@ -318,6 +321,64 @@ int hogan_tag_stale(const struct vrt_ctx *ctx)
 		return stale;
 	}
 	PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
+
+	/* Read resident digests under res_mtx (never nested with tag_view_mtx)
+	 * so resident hits skip cf_fixed while staying safe against eviction. */
+	digests = NULL;
+	PTOK(pthread_mutex_lock(&sc->res_mtx));
+	res = hogan_res_of(oc);
+	if (res != NULL && res->digests != NULL && res->ndigests > 0) {
+		if (res->ndigests <= 16) {
+			res_n = res->ndigests;
+			memcpy(res_stack, res->digests, res_n * sizeof res_stack[0]);
+			digests = res_stack;
+		} else {
+			want_n = res->ndigests;
+		}
+	}
+	PTOK(pthread_mutex_unlock(&sc->res_mtx));
+	if (digests == NULL && want_n > 0) {
+		res_heap = malloc((size_t)want_n * sizeof *res_heap);
+		if (res_heap != NULL) {
+			PTOK(pthread_mutex_lock(&sc->res_mtx));
+			res = hogan_res_of(oc);
+			if (res != NULL && res->digests != NULL && res->ndigests == want_n) {
+				res_n = want_n;
+				memcpy(res_heap, res->digests, res_n * sizeof *res_heap);
+				digests = res_heap;
+			}
+			PTOK(pthread_mutex_unlock(&sc->res_mtx));
+			if (digests == NULL) {
+				free(res_heap);
+				res_heap = NULL;
+			}
+		}
+	}
+	if (digests != NULL) {
+		HSTAT_ADD(sc, c_tag_stale_resident, 1);
+		PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
+		uncertain = sc->tag_uncertain;
+		startup = sc->tag_startup_unready;
+		stale = uncertain || startup || (oc->flags & OC_F_DYING) != 0 ||
+		    hogan_ho(oc)->id != id ||
+		    hogan_tag_digests_stale_locked(sc, id, digests, res_n);
+		counter = sc->tag_epoch;
+		floor = hg_map_floor(sc->tag_gen);
+		PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
+		free(res_heap);
+		if (uncertain)
+			HSTAT_ADD(sc, c_tag_stale_uncertain, 1);
+		else if (startup)
+			HSTAT_ADD(sc, c_tag_stale_startup, 1);
+		else if (stale)
+			HSTAT_ADD(sc, c_tag_stale_generation, 1);
+		if (stale)
+			HSH_Kill(oc);
+		hogan_stale_unref(ctx, &held);
+		hogan_stale_memo_put(ctx, oc, counter, floor, stale);
+		return stale;
+	}
+
 	hogan_key(id, key);
 #ifdef HOGAN_DEBUG
 	if (sc->test_tag_read_fail > 0 &&
@@ -381,6 +442,8 @@ int hogan_tag_stale(const struct vrt_ctx *ctx)
 	counter = sc->tag_epoch;
 	floor = hg_map_floor(sc->tag_gen);
 	PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
+	if (!stale && !(hogan_flags(ho) & HO_F_STUB))
+		hogan_res_attach_digests(sc, oc, digests, n);
 	rocksdb_free(value);
 	if (uncertain)
 		HSTAT_ADD(sc, c_tag_stale_uncertain, 1);

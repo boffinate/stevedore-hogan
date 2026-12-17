@@ -4,7 +4,8 @@ vtest "hogan: a read_fail fixed tag record fails closed"
 # The read failure itself must kill the old copy and restart to new bytes.
 server s1 {
     rxreq
-    txresp -hdr "X-Cache-Tags: foo" -body "old"
+    txresp -hdr "Connection: close" -hdr "X-Cache-Tags: foo" -body "old"
+    accept
     rxreq
     txresp -hdr "X-Cache-Tags: foo" -body "new"
 } -start
@@ -38,6 +39,9 @@ client cfill {
 } -run
 vinyl v1 -expect HOGAN.hogan.c_persist == 1
 vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -stop
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.c_restored == 1
 client c1 {
     txreq -req PURGE -url "/" -hdr "X-Purge-Tag: other"
     rxresp
@@ -50,5 +54,5 @@ client c1 {
     expect resp.body == "new"
 } -run
 server s1 -wait
-vinyl v1 -expect MAIN.backend_req == 2
+vinyl v1 -expect MAIN.backend_req == 1
 vinyl v1 -expect HOGAN.hogan.c_tag_stale_read_fail == 1
