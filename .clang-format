@@ -1,0 +1,38 @@
+# Include order can carry dependencies; comments contain storage layouts and
+# locking explanations whose spacing is intentional.
+BasedOnStyle: LLVM
+Language: Cpp
+UseTab: Always
+TabWidth: 8
+IndentWidth: 8
+ContinuationIndentWidth: 4
+ColumnLimit: 100
+BreakBeforeBraces: Linux
+BreakAfterAttributes: Always
+BreakAfterReturnType: Automatic
+# Prefer wrapping parameters to separating a function name from its return type.
+PenaltyReturnTypeOnItsOwnLine: 1000000
+AlignAfterOpenBracket: DontAlign
+AlignConsecutiveDeclarations:
+  Enabled: true
+  AcrossEmptyLines: false
+  AcrossComments: false
+AlignConsecutiveMacros: Consecutive
+AlignOperands: DontAlign
+AlignTrailingComments:
+  Kind: Never
+AllowShortBlocksOnASingleLine: Never
+AllowShortFunctionsOnASingleLine: None
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+IndentCaseLabels: false
+PointerAlignment: Right
+DerivePointerAlignment: false
+SpaceAfterCStyleCast: false
+SortIncludes: Never
+IncludeBlocks: Preserve
+ReflowComments: false
+RemoveParentheses: ReturnStatement
+ForEachMacros:
+  - VTAILQ_FOREACH
+  - VTAILQ_FOREACH_SAFE

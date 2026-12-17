@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+
+if ! scripts/docker-format.sh --staged; then
+	printf '%s\n' 'Formatting check failed. Run scripts/docker-format.sh --fix, review and stage the changes, then commit again.' >&2
+	exit 1
+fi
