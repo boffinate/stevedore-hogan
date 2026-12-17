@@ -6,24 +6,21 @@
  * it small bounds the short publication hold and the temporary selection.
  * A limit under four times as many trims a quarter of itself, so that a
  * small history is not trimmed at nearly every purge. */
-#define HOGAN_TRIM_CHUNK	4096
+#define HOGAN_TRIM_CHUNK 4096
 
-static size_t
-hogan_tag_trim_chunk(const struct hogan_sc *sc, size_t capacity)
+static size_t hogan_tag_trim_chunk(const struct hogan_sc *sc, size_t capacity)
 {
 	size_t chunk;
 
-	chunk = capacity < 4 * HOGAN_TRIM_CHUNK ? capacity / 4 :
-	    HOGAN_TRIM_CHUNK;
+	chunk = capacity < 4 * HOGAN_TRIM_CHUNK ? capacity / 4 : HOGAN_TRIM_CHUNK;
 #ifdef HOGAN_DEBUG
 	/* Never the whole history: start-up needs the newest entry. */
 	if (sc->test_tag_trim > 0)
-		chunk = sc->test_tag_trim < capacity ? sc->test_tag_trim :
-		    capacity - 1;
+		chunk = sc->test_tag_trim < capacity ? sc->test_tag_trim : capacity - 1;
 #else
 	(void)sc;
 #endif
-	return (chunk);
+	return chunk;
 }
 
 /* Rebuilds the history in RAM with that many probe slots; the caller holds
@@ -31,18 +28,15 @@ hogan_tag_trim_chunk(const struct hogan_sc *sc, size_t capacity)
  * holding tag_order_mtx, so the copy can be made while hit checks go on
  * reading the old array under tag_view_mtx, which is taken only to swap
  * the two. Returns -1, the map unchanged, if the allocation fails. */
-static int
-hogan_tag_gen_rebuild(struct hogan_sc *sc, size_t slots)
+static int hogan_tag_gen_rebuild(struct hogan_sc *sc, size_t slots)
 {
 	void *old;
 
 	HOGAN_CHANGE_HELD(sc);
 	if (hg_map_rebuild_prepare(sc->tag_gen, slots) != 0)
-		return (-1);
-	if (sc->stats->g_tag_history_peak_bytes <
-	    hg_map_rebuild_bytes(sc->tag_gen))
-		sc->stats->g_tag_history_peak_bytes =
-		    hg_map_rebuild_bytes(sc->tag_gen);
+		return -1;
+	if (sc->stats->g_tag_history_peak_bytes < hg_map_rebuild_bytes(sc->tag_gen))
+		sc->stats->g_tag_history_peak_bytes = hg_map_rebuild_bytes(sc->tag_gen);
 	PTOK(pthread_mutex_lock(&sc->tag_view_mtx));
 	old = hg_map_rebuild_commit(sc->tag_gen);
 	PTOK(pthread_mutex_unlock(&sc->tag_view_mtx));
@@ -51,10 +45,9 @@ hogan_tag_gen_rebuild(struct hogan_sc *sc, size_t slots)
 #ifdef HOGAN_WALK_SUITE
 	/* So that a suite run can count the rebuilds of every store, also of
 	 * those a test kills before anyone reads their counters. */
-	fprintf(stderr, "hogan: walk suite: history rebuilt at %zu slots\n",
-	    slots);
+	fprintf(stderr, "hogan: walk suite: history rebuilt at %zu slots\n", slots);
 #endif
-	return (0);
+	return 0;
 }
 
 /* The ordering barrier gives the batch its generations and publishes its
@@ -77,20 +70,19 @@ hogan_tag_gen_rebuild(struct hogan_sc *sc, size_t slots)
  * new generations are drawn under tag_order_mtx, where the batch's own
  * entries join the choice: with a limit smaller than the batch they can
  * be among the oldest. */
-static int
-hogan_tag_generation_write(struct hogan_sc *sc,
-    struct hogan_purge_job **jobs, unsigned njobs, int *uncertain)
+static int hogan_tag_generation_write(
+    struct hogan_sc *sc, struct hogan_purge_job **jobs, unsigned njobs, int *uncertain)
 {
-	struct hg_entry updates[16], sorted[16], *old = NULL, *trim = NULL;
-	struct hg_digest digest, skip[16];
-	rocksdb_writebatch_t *wb;
+	struct hg_entry		updates[16], sorted[16], *old = NULL, *trim = NULL;
+	struct hg_digest	digest, skip[16];
+	rocksdb_writebatch_t   *wb;
 	rocksdb_writeoptions_t *wopt;
-	uint64_t generation = 0, floor;
-	size_t count, capacity, slots, added = 0, ndrop = 0, nold = 0;
-	size_t found, bytes;
-	unsigned job_update[16], nupdates = 0, nskip = 0, i, j;
-	char value[8], *err = NULL;
-	int result = -1, injected = 0, ambiguous = 0, order_locked = 0;
+	uint64_t		generation = 0, floor;
+	size_t			count, capacity, slots, added = 0, ndrop = 0, nold = 0;
+	size_t			found, bytes;
+	unsigned		job_update[16], nupdates = 0, nskip = 0, i, j;
+	char			value[8], *err = NULL;
+	int			result = -1, injected = 0, ambiguous = 0, order_locked = 0;
 
 	assert(njobs > 0 && njobs <= 16);
 	wb = rocksdb_writebatch_create();
@@ -128,8 +120,7 @@ hogan_tag_generation_write(struct hogan_sc *sc,
 		 * object below it stale. The oldest nold of the entries this
 		 * batch does not purge again are enough: no entry newer than
 		 * those can be among the ndrop oldest. */
-		ndrop = count + added -
-		    (capacity - hogan_tag_trim_chunk(sc, capacity));
+		ndrop = count + added - (capacity - hogan_tag_trim_chunk(sc, capacity));
 		nold = count - nskip < ndrop ? count - nskip : ndrop;
 		old = malloc((nold + ndrop) * sizeof *old);
 		if (old == NULL)
@@ -162,11 +153,12 @@ hogan_tag_generation_write(struct hogan_sc *sc,
 	 * published, and publication cannot fail. A failed allocation refuses
 	 * the purge as a failed trim allocation does; nothing is written and
 	 * the next purge tries again. Above the limit the trim makes room. */
-	slots = hg_map_grow_slots(sc->tag_gen,
-	    added > capacity - count ? capacity : count + added);
+	slots = hg_map_grow_slots(sc->tag_gen, added > capacity - count ? capacity : count + added);
 	if (slots != 0 && hogan_tag_gen_rebuild(sc, slots) != 0) {
-		fprintf(stderr, "hogan: no memory to grow the purge history to "
-		    "%zu slots; purge refused\n", slots);
+		fprintf(stderr,
+		    "hogan: no memory to grow the purge history to "
+		    "%zu slots; purge refused\n",
+		    slots);
 		goto done;
 	}
 	if (sc->stats->g_tag_history_peak_bytes < hg_map_bytes(sc->tag_gen))
@@ -178,16 +170,15 @@ hogan_tag_generation_write(struct hogan_sc *sc,
 		if (trim[ndrop - 1].generation > floor)
 			floor = trim[ndrop - 1].generation;
 		for (size_t k = 0; k < ndrop; k++)
-			rocksdb_writebatch_delete_cf(wb, sc->cf_tag_gen,
-			    (const char *)trim[k].digest.bytes, HG_DIGEST_LEN);
+			rocksdb_writebatch_delete_cf(
+			    wb, sc->cf_tag_gen, (const char *)trim[k].digest.bytes, HG_DIGEST_LEN);
 	}
 	for (i = 0; i < nupdates; i++) {
 		if (updates[i].generation <= floor)
 			continue;
 		hogan_key(updates[i].generation, value);
-		rocksdb_writebatch_put_cf(wb, sc->cf_tag_gen,
-		    (const char *)updates[i].digest.bytes, HG_DIGEST_LEN,
-		    value, sizeof value);
+		rocksdb_writebatch_put_cf(wb, sc->cf_tag_gen, (const char *)updates[i].digest.bytes,
+		    HG_DIGEST_LEN, value, sizeof value);
 	}
 	hogan_key(floor, value);
 	rocksdb_writebatch_put_cf(wb, sc->cf_default, hogan_taggen_floor_key,
@@ -196,8 +187,7 @@ hogan_tag_generation_write(struct hogan_sc *sc,
 	rocksdb_writebatch_put_cf(wb, sc->cf_default, hogan_taggen_high_key,
 	    sizeof hogan_taggen_high_key - 1, value, sizeof value);
 #ifdef HOGAN_DEBUG
-	injected = sc->test_tag_gen_fail != NULL &&
-	    access(sc->test_tag_gen_fail, F_OK) == 0;
+	injected = sc->test_tag_gen_fail != NULL && access(sc->test_tag_gen_fail, F_OK) == 0;
 #endif
 	if (injected)
 		goto done;
@@ -215,8 +205,7 @@ hogan_tag_generation_write(struct hogan_sc *sc,
 		(void)hg_map_remove(sc->tag_gen, &trim[k].digest, NULL);
 	for (i = 0; i < nupdates; i++)
 		if (updates[i].generation > floor)
-			AN(hg_map_set(sc->tag_gen, &updates[i].digest,
-			    updates[i].generation));
+			AN(hg_map_set(sc->tag_gen, &updates[i].digest, updates[i].generation));
 	hg_map_set_floor(sc->tag_gen, floor);
 	sc->tag_gen_high = generation;
 	sc->tag_epoch++;
@@ -237,22 +226,20 @@ hogan_tag_generation_write(struct hogan_sc *sc,
 	 * durable outcomes through the same failure path. */
 	if (sc->test_tag_gen_ambiguous != NULL) {
 		char before[PATH_MAX];
-		int length;
+		int  length;
 
-		length = snprintf(before, sizeof before, "%s.before",
-		    sc->test_tag_gen_ambiguous);
-		if (length > 0 && (size_t)length < sizeof before &&
-		    access(before, F_OK) == 0)
+		length = snprintf(before, sizeof before, "%s.before", sc->test_tag_gen_ambiguous);
+		if (length > 0 && (size_t)length < sizeof before && access(before, F_OK) == 0)
 			err = strdup("injected ambiguous write before commit");
 	}
 	if (err == NULL)
 #endif
-	rocksdb_write(sc->db, wopt, wb, &err);
+		rocksdb_write(sc->db, wopt, wb, &err);
 #ifdef HOGAN_DEBUG
 	/* Test the client-visible failure after a durable write. The published
 	 * conservative view remains in force until reopen fences the uncertainty. */
-	ambiguous = sc->test_tag_gen_ambiguous != NULL &&
-	    access(sc->test_tag_gen_ambiguous, F_OK) == 0;
+	ambiguous =
+	    sc->test_tag_gen_ambiguous != NULL && access(sc->test_tag_gen_ambiguous, F_OK) == 0;
 #endif
 	if (err != NULL || ambiguous) {
 		/* RocksDB may have committed despite reporting failure. Until open
@@ -271,11 +258,14 @@ hogan_tag_generation_write(struct hogan_sc *sc,
 		order_locked = 0;
 		hogan_unclean(sc, "a purge's history write failed");
 		if (err != NULL) {
-			fprintf(stderr, "hogan: tag history write failed; store fenced "
-			    "until reopen: %s\n", err);
+			fprintf(stderr,
+			    "hogan: tag history write failed; store fenced "
+			    "until reopen: %s\n",
+			    err);
 			rocksdb_free(err);
 		} else
-			fprintf(stderr, "hogan: tag history write outcome ambiguous; "
+			fprintf(stderr,
+			    "hogan: tag history write outcome ambiguous; "
 			    "store fenced until reopen\n");
 		goto done;
 	}
@@ -288,22 +278,20 @@ out:
 	free(old);
 	rocksdb_writeoptions_destroy(wopt);
 	rocksdb_writebatch_destroy(wb);
-	return (result);
+	return result;
 }
 
-static void *
-hogan_tag_gen_writer(struct worker *wrk, void *priv)
+static void *hogan_tag_gen_writer(struct worker *wrk, void *priv)
 {
-	struct hogan_sc *sc = priv;
+	struct hogan_sc	       *sc = priv;
 	struct hogan_purge_job *jobs[16], *job;
-	unsigned n;
-	int result, uncertain = 0;
+	unsigned		n;
+	int			result, uncertain = 0;
 
 	PTOK(pthread_mutex_lock(&sc->tag_purge_mtx));
 	for (;;) {
 		while (VTAILQ_EMPTY(&sc->tag_purges) && !sc->tag_purge_stop)
-			PTOK(pthread_cond_wait(&sc->tag_purge_cond,
-			    &sc->tag_purge_mtx));
+			PTOK(pthread_cond_wait(&sc->tag_purge_cond, &sc->tag_purge_mtx));
 		if (VTAILQ_EMPTY(&sc->tag_purges) && sc->tag_purge_stop)
 			break;
 		n = 0;
@@ -313,8 +301,7 @@ hogan_tag_gen_writer(struct worker *wrk, void *priv)
 			VTAILQ_REMOVE(&sc->tag_purges, job, list);
 		}
 		PTOK(pthread_mutex_unlock(&sc->tag_purge_mtx));
-		result = uncertain ? -1 :
-		    hogan_tag_generation_write(sc, jobs, n, &uncertain);
+		result = uncertain ? -1 : hogan_tag_generation_write(sc, jobs, n, &uncertain);
 		HSTAT_ADD(sc, c_tag_purge_complete, result == 0 ? n : 0);
 		HSTAT_ADD(sc, c_tag_purge_fail, result == 0 ? 0 : n);
 		PTOK(pthread_mutex_lock(&sc->tag_purge_mtx));
@@ -330,20 +317,18 @@ hogan_tag_gen_writer(struct worker *wrk, void *priv)
 		PTOK(pthread_mutex_lock(&sc->tag_purge_mtx));
 	}
 	PTOK(pthread_mutex_unlock(&sc->tag_purge_mtx));
-	return (NULL);
+	return NULL;
 }
 
-static int
-hogan_tag_invalidate_inner(const struct vrt_ctx *ctx, const char *store,
-    const char *tag)
+static int hogan_tag_invalidate_inner(const struct vrt_ctx *ctx, const char *store, const char *tag)
 {
-	struct hogan_sc *sc;
-	struct hogan_tagset *set;
+	struct hogan_sc	      *sc;
+	struct hogan_tagset   *set;
 	struct hogan_purge_job job;
-	int result;
+	int		       result;
 
 	if (ctx == NULL || ctx->req == NULL || tag == NULL)
-		return (-1);
+		return -1;
 	hogan_reject_sweep(ctx->req->wrk);
 	sc = hogan_tag_store(store);
 	/* History is loaded synchronously at open. Object restoration cannot
@@ -352,23 +337,23 @@ hogan_tag_invalidate_inner(const struct vrt_ctx *ctx, const char *store,
 	 * controller must still replay invalidations before it can reconcile.
 	 * The purger itself serializes an ambiguous outcome behind tag_order_mtx. */
 	if (sc == NULL || sc->tags_header == NULL || !sc->tag_purge_started)
-		return (-1);
+		return -1;
 	set = hogan_tags_parse(tag, strlen(tag), 1, sc->tag_max_bytes, NULL);
 	if (set == NULL || set->n != 1 || set->tag[0].len != strlen(tag)) {
 		hogan_tagset_free(set);
-		return (-1);
+		return -1;
 	}
 	hogan_tagset_free(set);
 	memset(&job, 0, sizeof job);
 	job.tag = strdup(tag);
 	if (job.tag == NULL)
-		return (-1);
+		return -1;
 	PTOK(pthread_mutex_lock(&sc->tag_purge_mtx));
 	if (sc->tag_purge_stop || sc->tag_purge_count >= 16) {
 		PTOK(pthread_mutex_unlock(&sc->tag_purge_mtx));
 		HSTAT_ADD(sc, c_tag_purge_refused, 1);
 		free(job.tag);
-		return (-1);
+		return -1;
 	}
 	sc->tag_purge_count++;
 	sc->stats->g_tag_purge_jobs = sc->tag_purge_count;
@@ -379,5 +364,5 @@ hogan_tag_invalidate_inner(const struct vrt_ctx *ctx, const char *store,
 	result = job.result;
 	PTOK(pthread_mutex_unlock(&sc->tag_purge_mtx));
 	free(job.tag);
-	return (result);
+	return result;
 }

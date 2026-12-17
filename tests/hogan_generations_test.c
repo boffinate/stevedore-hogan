@@ -10,12 +10,11 @@
  * made to fail. */
 static int fail_alloc;
 
-static void *
-test_calloc(size_t n, size_t size)
+static void *test_calloc(size_t n, size_t size)
 {
 	if (fail_alloc)
-		return (NULL);
-	return (calloc(n, size));
+		return NULL;
+	return calloc(n, size);
 }
 
 #define HG_CALLOC test_calloc
@@ -26,24 +25,21 @@ struct pruned {
 	uint64_t last;
 };
 
-static int
-seen(const struct hg_digest *digest, uint64_t generation, void *priv)
+static int seen(const struct hg_digest *digest, uint64_t generation, void *priv)
 {
 	struct pruned *p = priv;
 	(void)digest;
 	p->count++;
 	p->last = generation;
-	return (0);
+	return 0;
 }
 
-static void
-digest(const char *tag, struct hg_digest *d)
+static void digest(const char *tag, struct hg_digest *d)
 {
 	hg_digest_tag(tag, strlen(tag), d);
 }
 
-static void
-digest_n(unsigned i, struct hg_digest *d)
+static void digest_n(unsigned i, struct hg_digest *d)
 {
 	char t[24];
 
@@ -51,21 +47,19 @@ digest_n(unsigned i, struct hg_digest *d)
 	digest(t, d);
 }
 
-static double
-now(void)
+static double now(void)
 {
 	struct timespec ts;
 
 	assert(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
-	return (ts.tv_sec + ts.tv_nsec * 1e-9);
+	return ts.tv_sec + ts.tv_nsec * 1e-9;
 }
 
 /* Entry i has generation 10 * i, so a lookup shows it kept its own. */
-static void
-add(struct hg_map *m, unsigned i)
+static void add(struct hg_map *m, unsigned i)
 {
 	struct hg_digest d;
-	size_t slots;
+	size_t		 slots;
 
 	digest_n(i, &d);
 	slots = hg_map_grow_slots(m, hg_map_count(m) + 1);
@@ -76,11 +70,10 @@ add(struct hg_map *m, unsigned i)
 	assert(hg_map_set(m, &d, 10 * (uint64_t)i));
 }
 
-static void
-drop(struct hg_map *m, unsigned i)
+static void drop(struct hg_map *m, unsigned i)
 {
 	struct hg_digest d;
-	uint64_t g;
+	uint64_t	 g;
 
 	digest_n(i, &d);
 	assert(hg_map_remove(m, &d, &g) && g == 10 * (uint64_t)i);
@@ -88,12 +81,11 @@ drop(struct hg_map *m, unsigned i)
 
 /* Entries first..last are present with their generations, and nothing
  * else is. */
-static void
-check(const struct hg_map *m, unsigned first, unsigned last)
+static void check(const struct hg_map *m, unsigned first, unsigned last)
 {
 	struct hg_digest d;
-	struct pruned p = { 0 };
-	uint64_t g;
+	struct pruned	 p = {0};
+	uint64_t	 g;
 
 	assert(hg_map_count(m) == (size_t)(last - first + 1));
 	for (unsigned i = first; i <= last; i++) {
@@ -107,8 +99,7 @@ check(const struct hg_map *m, unsigned first, unsigned last)
 
 /* The policy a store applies: grow before an add, shrink at the end of a
  * walker's look. */
-static void
-fit(struct hg_map *m)
+static void fit(struct hg_map *m)
 {
 	size_t slots = hg_map_shrink_slots(m);
 
@@ -120,8 +111,7 @@ fit(struct hg_map *m)
 
 /* A count that goes up and down by one at a size boundary costs at most
  * one rebuild. */
-static void
-no_flap(struct hg_map *m, unsigned top)
+static void no_flap(struct hg_map *m, unsigned top)
 {
 	uint64_t before = hg_map_rebuilds(m);
 
@@ -135,10 +125,9 @@ no_flap(struct hg_map *m, unsigned top)
 }
 
 /* Covers the map in runs of n slots from pos, as the walker does. */
-static unsigned
-visit_from(const struct hg_map *m, size_t pos, size_t n)
+static unsigned visit_from(const struct hg_map *m, size_t pos, size_t n)
 {
-	struct pruned p = { 0 };
+	struct pruned p = {0};
 
 	while (pos < hg_map_slots(m)) {
 		size_t next = hg_map_visit_run(m, pos, n, seen, &p);
@@ -146,92 +135,84 @@ visit_from(const struct hg_map *m, size_t pos, size_t n)
 		pos = next;
 	}
 	assert(hg_map_visit_run(m, pos, n, seen, &p) == hg_map_slots(m));
-	return (p.count);
+	return p.count;
 }
 
 struct remove_visit {
 	struct hg_digest d[16];
-	unsigned n;
+	unsigned	 n;
 };
 
-static int
-collect(const struct hg_digest *d, uint64_t generation, void *priv)
+static int collect(const struct hg_digest *d, uint64_t generation, void *priv)
 {
 	struct remove_visit *r = priv;
 	(void)generation;
 	assert(r->n < 16);
 	r->d[r->n++] = *d;
-	return (0);
+	return 0;
 }
 
 /* The store's chunk at limits of 16,384 and more. */
-#define HOGAN_TRIM_TEST_CHUNK	4096
+#define HOGAN_TRIM_TEST_CHUNK 4096
 
 static uint64_t rnd_state;
 
-static uint64_t
-rnd(void)
+static uint64_t rnd(void)
 {
 	rnd_state ^= rnd_state << 13;
 	rnd_state ^= rnd_state >> 7;
 	rnd_state ^= rnd_state << 17;
-	return (rnd_state);
+	return rnd_state;
 }
 
-static int
-entry_cmp(const void *a, const void *b)
+static int entry_cmp(const void *a, const void *b)
 {
 	const struct hg_entry *ea = a, *eb = b;
 
-	return ((ea->generation > eb->generation) -
-	    (ea->generation < eb->generation));
+	return (ea->generation > eb->generation) - (ea->generation < eb->generation);
 }
 
-static bool
-in_skip(const struct hg_digest *skip, size_t nskip, const struct hg_digest *d)
+static bool in_skip(const struct hg_digest *skip, size_t nskip, const struct hg_digest *d)
 {
 	for (size_t i = 0; i < nskip; i++)
 		if (hg_digest_cmp(&skip[i], d) == 0)
-			return (true);
-	return (false);
+			return true;
+	return false;
 }
 
 struct copy_all {
-	struct hg_entry *e;
-	size_t n;
+	struct hg_entry	       *e;
+	size_t			n;
 	const struct hg_digest *skip;
-	size_t nskip;
+	size_t			nskip;
 };
 
-static int
-copy_one(const struct hg_digest *d, uint64_t generation, void *priv)
+static int copy_one(const struct hg_digest *d, uint64_t generation, void *priv)
 {
 	struct copy_all *c = priv;
 
 	if (in_skip(c->skip, c->nskip, d))
-		return (0);
+		return 0;
 	c->e[c->n].digest = *d;
 	c->e[c->n++].generation = generation;
-	return (0);
+	return 0;
 }
 
 /* The plain way to choose: every entry not skipped and every added one,
  * copied and sorted. Returns how many. */
-static size_t
-sort_all(const struct hg_map *m, const struct hg_digest *skip, size_t nskip,
+static size_t sort_all(const struct hg_map *m, const struct hg_digest *skip, size_t nskip,
     const struct hg_entry *add, size_t nadd, struct hg_entry *out)
 {
-	struct copy_all c = { out, 0, skip, nskip };
+	struct copy_all c = {out, 0, skip, nskip};
 
 	assert(hg_map_visit(m, copy_one, &c) == 0);
 	for (size_t i = 0; i < nadd; i++)
 		out[c.n++] = add[i];
 	qsort(out, c.n, sizeof *out, entry_cmp);
-	return (c.n);
+	return c.n;
 }
 
-static void
-same_entries(const struct hg_entry *a, const struct hg_entry *b, size_t n)
+static void same_entries(const struct hg_entry *a, const struct hg_entry *b, size_t n)
 {
 	for (size_t i = 0; i < n; i++) {
 		assert(a[i].generation == b[i].generation);
@@ -242,11 +223,10 @@ same_entries(const struct hg_entry *a, const struct hg_entry *b, size_t n)
 /* A map of count random entries with unique generations in random slots,
  * up to its limit: generations are 1 + 3 * a shuffled index, so there is
  * room between them for others. */
-static struct hg_map *
-random_map(size_t limit, size_t count)
+static struct hg_map *random_map(size_t limit, size_t count)
 {
 	struct hg_map *m = hg_map_new(limit);
-	uint64_t *g;
+	uint64_t      *g;
 
 	assert(m != NULL && count <= limit);
 	g = malloc((count + 1) * sizeof *g);
@@ -254,7 +234,7 @@ random_map(size_t limit, size_t count)
 	for (size_t i = 0; i < count; i++)
 		g[i] = 1 + 3 * (uint64_t)i;
 	for (size_t i = count; i > 1; i--) {
-		size_t j = rnd() % i;
+		size_t	 j = rnd() % i;
 		uint64_t t = g[i - 1];
 
 		g[i - 1] = g[j];
@@ -268,22 +248,21 @@ random_map(size_t limit, size_t count)
 		assert(hg_map_set(m, &d, g[i]));
 	}
 	free(g);
-	return (m);
+	return m;
 }
 
 /* hg_map_oldest() against a copy and a full sort: random maps, skipped
  * digests in the map and not in it, n from 0 to more than the map. */
-static void
-oldest_vs_sort(unsigned rounds)
+static void oldest_vs_sort(unsigned rounds)
 {
 	struct hg_entry *got, *want;
 	struct hg_digest skip[16];
 
 	for (unsigned r = 0; r < rounds; r++) {
-		size_t limit = 1 + rnd() % 3000;
-		size_t count = rnd() % (limit + 1);
+		size_t	       limit = 1 + rnd() % 3000;
+		size_t	       count = rnd() % (limit + 1);
 		struct hg_map *m = random_map(limit, count);
-		size_t nskip = rnd() % 17, all, ns[5];
+		size_t	       nskip = rnd() % 17, all, ns[5];
 
 		for (size_t i = 0; i < nskip; i++)
 			/* About half of them in the map. */
@@ -314,23 +293,22 @@ oldest_vs_sort(unsigned rounds)
  * and tags in the map, some twice, with generations above every entry as
  * a store draws them, or anywhere among them. The ndrop oldest of the
  * entries not purged again and the batch's own must be the same. */
-static void
-trim_vs_sort(unsigned rounds)
+static void trim_vs_sort(unsigned rounds)
 {
 	for (unsigned r = 0; r < rounds; r++) {
-		size_t limit = 1 + rnd() % (r % 4 == 0 ? 8 : 2000);
-		size_t count = limit - rnd() % (limit < 3 ? 1 : 3);
-		struct hg_map *m = random_map(limit, count);
-		struct hg_entry upd[16], sorted[16], *old, *got, *want;
+		size_t		 limit = 1 + rnd() % (r % 4 == 0 ? 8 : 2000);
+		size_t		 count = limit - rnd() % (limit < 3 ? 1 : 3);
+		struct hg_map	*m = random_map(limit, count);
+		struct hg_entry	 upd[16], sorted[16], *old, *got, *want;
 		struct hg_digest skip[16];
-		unsigned njobs = 1 + rnd() % 16, nupd = 0, nskip = 0;
-		size_t added = 0, chunk, ndrop, nold, all;
-		uint64_t next = 1 + 3 * (uint64_t)count;
-		int anywhere = rnd() % 2;
+		unsigned	 njobs = 1 + rnd() % 16, nupd = 0, nskip = 0;
+		size_t		 added = 0, chunk, ndrop, nold, all;
+		uint64_t	 next = 1 + 3 * (uint64_t)count;
+		int		 anywhere = rnd() % 2;
 
 		for (unsigned i = 0; i < njobs; i++) {
 			struct hg_digest d;
-			unsigned j;
+			unsigned	 j;
 
 			/* Some in the map, some new, some twice. */
 			digest_n((unsigned)(rnd() % (count + 20)), &d);
@@ -345,8 +323,7 @@ trim_vs_sort(unsigned rounds)
 					added++;
 			}
 			/* 3k + 2 are not map generations. */
-			upd[j].generation = anywhere ?
-			    3 * (rnd() % (count + 1)) + 2 : (next += 3);
+			upd[j].generation = anywhere ? 3 * (rnd() % (count + 1)) + 2 : (next += 3);
 		}
 		/* Generations must be unique: draw again on a clash. */
 		for (unsigned i = 0; i < nupd; i++)
@@ -384,13 +361,12 @@ trim_vs_sort(unsigned rounds)
 
 /* The trim's choice in a full map of this limit, timed, with a copy of
  * every entry and a sort for comparison. */
-static void
-trim_timing(const struct hg_map *m, uint64_t limit)
+static void trim_timing(const struct hg_map *m, uint64_t limit)
 {
 	struct hg_entry *old, *all;
 	struct hg_digest skip[16];
-	double t0, t1, t2, t3;
-	size_t n;
+	double		 t0, t1, t2, t3;
+	size_t		 n;
 
 	old = malloc(HOGAN_TRIM_TEST_CHUNK * sizeof *old);
 	all = malloc(hg_map_count(m) * sizeof *all);
@@ -407,22 +383,20 @@ trim_timing(const struct hg_map *m, uint64_t limit)
 	assert(sort_all(m, NULL, 0, NULL, 0, all) == hg_map_count(m));
 	t3 = now();
 	printf("limit %ju: oldest %d of %zu entries in %zu slots: %.1f ms, "
-	    "%.1f ms with 16 skipped; copy and sort of all: %.1f ms\n",
-	    (uintmax_t)limit, HOGAN_TRIM_TEST_CHUNK, hg_map_count(m),
-	    hg_map_slots(m), (t1 - t0) * 1e3, (t2 - t1) * 1e3,
-	    (t3 - t2) * 1e3);
+	       "%.1f ms with 16 skipped; copy and sort of all: %.1f ms\n",
+	    (uintmax_t)limit, HOGAN_TRIM_TEST_CHUNK, hg_map_count(m), hg_map_slots(m),
+	    (t1 - t0) * 1e3, (t2 - t1) * 1e3, (t3 - t2) * 1e3);
 	free(old);
 	free(all);
 }
 
 /* The longest rebuilds a store can make with this limit, timed. */
-static void
-timing(uint64_t limit)
+static void timing(uint64_t limit)
 {
 	struct hg_map *m = hg_map_new(limit);
-	double t0, t1, t2, t3;
-	size_t slots, from = 0, moved = 0;
-	void *old;
+	double	       t0, t1, t2, t3;
+	size_t	       slots, from = 0, moved = 0;
+	void	      *old;
 
 	assert(m != NULL);
 	for (unsigned i = 1; i <= limit; i++) {
@@ -442,9 +416,9 @@ timing(uint64_t limit)
 			t3 = now();
 			if (slots == m->top)
 				printf("limit %ju: growth %zu -> %zu slots with %zu "
-				    "entries: copy %.1f ms, swap %.3f us, free of "
-				    "the old %.1f ms\n", (uintmax_t)limit, from,
-				    slots, moved, (t1 - t0) * 1e3,
+				       "entries: copy %.1f ms, swap %.3f us, free of "
+				       "the old %.1f ms\n",
+				    (uintmax_t)limit, from, slots, moved, (t1 - t0) * 1e3,
 				    (t2 - t1) * 1e6, (t3 - t2) * 1e3);
 		}
 		assert(hg_map_set(m, &d, i));
@@ -459,10 +433,9 @@ timing(uint64_t limit)
 	free(old);
 	t3 = now();
 	printf("limit %ju: full map, %zu entries into %zu slots: copy %.1f ms, "
-	    "swap %.3f us, free of the old %.1f ms; %zu bytes\n",
-	    (uintmax_t)limit, hg_map_count(m), hg_map_slots(m),
-	    (t1 - t0) * 1e3, (t2 - t1) * 1e6, (t3 - t2) * 1e3,
-	    hg_map_bytes(m));
+	       "swap %.3f us, free of the old %.1f ms; %zu bytes\n",
+	    (uintmax_t)limit, hg_map_count(m), hg_map_slots(m), (t1 - t0) * 1e3, (t2 - t1) * 1e6,
+	    (t3 - t2) * 1e3, hg_map_bytes(m));
 	/* A full history is where a store trims. */
 	trim_timing(m, limit);
 	/* The largest shrink: from the largest size, an eighth full less
@@ -484,24 +457,23 @@ timing(uint64_t limit)
 	free(old);
 	t3 = now();
 	printf("limit %ju: shrink %zu -> %zu slots with %zu entries: copy "
-	    "%.1f ms, swap %.3f us, free of the old %.1f ms\n",
-	    (uintmax_t)limit, (size_t)m->top, slots, moved, (t1 - t0) * 1e3,
-	    (t2 - t1) * 1e6, (t3 - t2) * 1e3);
+	       "%.1f ms, swap %.3f us, free of the old %.1f ms\n",
+	    (uintmax_t)limit, (size_t)m->top, slots, moved, (t1 - t0) * 1e3, (t2 - t1) * 1e6,
+	    (t3 - t2) * 1e3);
 	hg_map_destroy(m);
 }
 
-int
-main(void)
+int main(void)
 {
-	struct hg_map *m;
-	struct hg_digest a, b, c;
-	struct pruned p = { 0 };
-	struct hogan_tagset *set;
+	struct hg_map	       *m;
+	struct hg_digest	a, b, c;
+	struct pruned		p = {0};
+	struct hogan_tagset    *set;
 	const struct hg_digest *packed;
-	void *record;
-	size_t len, slots, bytes;
-	unsigned n;
-	char *err = NULL;
+	void		       *record;
+	size_t			len, slots, bytes;
+	unsigned		n;
+	char		       *err = NULL;
 
 	/* objects=off still gives purges a useful finite table. */
 	m = hg_map_new(0);
@@ -538,12 +510,13 @@ main(void)
 	/* A largest size below the smallest still gives one size. */
 	hg_map_destroy(m);
 	m = hg_map_new_min(2, 4);
-	assert(m != NULL && hg_map_slots(m) == 3 &&
-	    hg_map_grow_slots(m, 2) == 0);
+	assert(m != NULL && hg_map_slots(m) == 3 && hg_map_grow_slots(m, 2) == 0);
 	hg_map_destroy(m);
 	m = hg_map_new(2);
 	assert(m != NULL);
-	digest("one", &a); digest("two", &b); digest("three", &c);
+	digest("one", &a);
+	digest("two", &b);
+	digest("three", &c);
 	assert(hg_map_set(m, &a, 10));
 	assert(hg_map_set(m, &b, 20));
 	/* A re-purge updates in place and cannot need another slot. */
@@ -583,8 +556,7 @@ main(void)
 		pos = next;
 	}
 	assert(p.count == 100);
-	assert(hg_map_visit_run(m, hg_map_slots(m), 7, seen, &p) ==
-	    hg_map_slots(m));
+	assert(hg_map_visit_run(m, hg_map_slots(m), 7, seen, &p) == hg_map_slots(m));
 	assert(hg_map_visit_run(m, 0, SIZE_MAX, seen, &p) == hg_map_slots(m));
 	assert(p.count == 200);
 	hg_map_destroy(m);
@@ -700,13 +672,11 @@ main(void)
 	/* While a rebuild is prepared, the map serves from the old array and
 	 * both are counted. */
 	assert(hg_map_rebuild_prepare(m, slots) == 0);
-	assert(hg_map_slots(m) == 4096 && hg_map_bytes(m) == sizeof *m +
-	    4096 * 24);
+	assert(hg_map_slots(m) == 4096 && hg_map_bytes(m) == sizeof *m + 4096 * 24);
 	assert(hg_map_rebuild_bytes(m) == sizeof *m + (4096 + 1024) * 24);
 	check(m, 1, 100);
 	free(hg_map_rebuild_commit(m));
-	assert(hg_map_slots(m) == 1024 && hg_map_rebuild_bytes(m) ==
-	    hg_map_bytes(m));
+	assert(hg_map_slots(m) == 1024 && hg_map_rebuild_bytes(m) == hg_map_bytes(m));
 	check(m, 1, 100);
 	hg_map_destroy(m);
 
@@ -720,7 +690,7 @@ main(void)
 		add(m, i);
 	{
 		struct remove_visit r;
-		size_t pos = 0, gone = 0;
+		size_t		    pos = 0, gone = 0;
 
 		while (pos < hg_map_slots(m)) {
 			r.n = 0;
@@ -806,5 +776,5 @@ main(void)
 	free(record);
 	hogan_tagset_free(set);
 	printf("hogan_generations_test: ok\n");
-	return (0);
+	return 0;
 }

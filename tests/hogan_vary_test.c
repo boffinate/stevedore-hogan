@@ -7,14 +7,13 @@
 
 #include "hogan_vary.h"
 
-static void *
-insert(void *arg)
+static void *insert(void *arg)
 {
 	struct hogan_vary *v = arg;
-	uint16_t id, len;
-	unsigned i;
-	const char encoding[] = {'O', 'r', 'i', 'g', 'i', 'n', '\0', '\xff'};
-	const void *p;
+	uint16_t	   id, len;
+	unsigned	   i;
+	const char	   encoding[] = {'O', 'r', 'i', 'g', 'i', 'n', '\0', '\xff'};
+	const void	  *p;
 
 	for (i = 0; i < 10000; i++) {
 		id = hogan_vary_intern(v, encoding, sizeof encoding);
@@ -23,18 +22,17 @@ insert(void *arg)
 		assert(len == sizeof encoding);
 		assert(memcmp(p, encoding, len) == 0);
 	}
-	return (NULL);
+	return NULL;
 }
 
-int
-main(void)
+int main(void)
 {
 	struct hogan_vary *v;
-	pthread_t threads[8];
-	uint16_t len, id;
-	unsigned i;
-	size_t used;
-	char long_value[65535];
+	pthread_t	   threads[8];
+	uint16_t	   len, id;
+	unsigned	   i;
+	size_t		   used;
+	char		   long_value[65535];
 
 	assert(hogan_vary_new(0, 1000) == NULL);
 	assert(hogan_vary_new(100, 1) == NULL);
@@ -63,5 +61,5 @@ main(void)
 	assert(hogan_vary_intern(v, "Origin", 6) == 1);
 	hogan_vary_delete(&v);
 	puts("Vary dictionary: exact bytes, concurrent insertion and bounds passed");
-	return (0);
+	return 0;
 }

@@ -9,21 +9,20 @@
 #include <stdint.h>
 
 struct hogan_tag {
-	const void	*ptr;
-	size_t		len;
+	const void *ptr;
+	size_t	    len;
 };
 
 struct hogan_tagset {
-	unsigned		n;
-	size_t			bytes;
-	size_t			allocated_bytes;
-	struct hogan_tag	tag[];
+	unsigned	 n;
+	size_t		 bytes;
+	size_t		 allocated_bytes;
+	struct hogan_tag tag[];
 };
 
 /* Tags are RFC token bytes separated by commas. They remain case-sensitive;
  * applications that need case folding must do it before setting the header. */
-struct hogan_tagset *hogan_tags_parse(const void *, size_t, unsigned, size_t,
-    char **);
-void hogan_tagset_free(struct hogan_tagset *);
+struct hogan_tagset *hogan_tags_parse(const void *, size_t, unsigned, size_t, char **);
+void		     hogan_tagset_free(struct hogan_tagset *);
 
 #endif

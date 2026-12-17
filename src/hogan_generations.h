@@ -28,17 +28,17 @@ struct hg_map *hg_map_new(uint64_t cap_objects);
  * see the map rebuilt after a handful of purges; NULL outside that range.
  * The growth and shrink rules are those of every map. */
 struct hg_map *hg_map_new_min(uint64_t cap_objects, size_t min_slots);
-void hg_map_destroy(struct hg_map *);
+void	       hg_map_destroy(struct hg_map *);
 /* The logical history limit, exact whatever the size of the probe array. */
 size_t hg_map_capacity(const struct hg_map *);
 size_t hg_map_count(const struct hg_map *);
 /* Allocated now; with a rebuild prepared, hg_map_rebuild_bytes() counts
  * both arrays. */
-size_t hg_map_bytes(const struct hg_map *);
-size_t hg_map_rebuild_bytes(const struct hg_map *);
+size_t	 hg_map_bytes(const struct hg_map *);
+size_t	 hg_map_rebuild_bytes(const struct hg_map *);
 uint64_t hg_map_floor(const struct hg_map *);
-void hg_map_set_floor(struct hg_map *, uint64_t);
-bool hg_map_get(const struct hg_map *, const struct hg_digest *, uint64_t *);
+void	 hg_map_set_floor(struct hg_map *, uint64_t);
+bool	 hg_map_get(const struct hg_map *, const struct hg_digest *, uint64_t *);
 /* Generation zero marks an empty slot and is rejected. Returns false when it
  * is zero or the map has no room at its present size, which is at the
  * logical history limit once the map is at its largest: a caller that adds
@@ -63,18 +63,18 @@ bool hg_map_set(struct hg_map *, const struct hg_digest *, uint64_t);
  * hg_map_rebuilds(). hg_map_reserve() does both steps and the free. */
 size_t hg_map_grow_slots(const struct hg_map *, size_t n);
 size_t hg_map_shrink_slots(const struct hg_map *);
-int hg_map_rebuild_prepare(struct hg_map *, size_t slots);
-void *hg_map_rebuild_commit(struct hg_map *);
-int hg_map_reserve(struct hg_map *, size_t n);
+int    hg_map_rebuild_prepare(struct hg_map *, size_t slots);
+void  *hg_map_rebuild_commit(struct hg_map *);
+int    hg_map_reserve(struct hg_map *, size_t n);
 /* Rebuilds so far; a position from hg_map_visit_run() means nothing after
  * this changes. */
 uint64_t hg_map_rebuilds(const struct hg_map *);
-bool hg_map_remove(struct hg_map *, const struct hg_digest *, uint64_t *);
+bool	 hg_map_remove(struct hg_map *, const struct hg_digest *, uint64_t *);
 
 /* A history entry, copied out of the map. */
 struct hg_entry {
 	struct hg_digest digest;
-	uint64_t generation;
+	uint64_t	 generation;
 };
 
 /* The trim's choice, made in two steps so that the first, which looks at
@@ -91,11 +91,10 @@ struct hg_entry {
  * min(ndrop, all) oldest entries of a set, these are the ndrop oldest of
  * that set and add together, so the first step need not know add's
  * generations. ndrop is at most nold + nadd. */
-size_t hg_map_oldest(const struct hg_map *, size_t n,
-    const struct hg_digest *skip, size_t nskip, struct hg_entry *out);
-void hg_trim_pick(const struct hg_entry *old, size_t nold,
-    const struct hg_entry *add, size_t nadd, size_t ndrop,
+size_t hg_map_oldest(const struct hg_map *, size_t n, const struct hg_digest *skip, size_t nskip,
     struct hg_entry *out);
+void hg_trim_pick(const struct hg_entry *old, size_t nold, const struct hg_entry *add, size_t nadd,
+    size_t ndrop, struct hg_entry *out);
 /* Sorts entries oldest first. */
 void hg_entry_sort(struct hg_entry *, size_t);
 
@@ -115,23 +114,21 @@ size_t hg_map_slots(const struct hg_map *);
  * boundary between two runs can be visited twice or not at all; after a
  * rebuild, any entry can. A position past the end, as one from before a
  * rebuild to a smaller size can be, returns hg_map_slots() at once. */
-size_t hg_map_visit_run(const struct hg_map *, size_t from, size_t n,
-    hg_map_visit_f *, void *);
+size_t hg_map_visit_run(const struct hg_map *, size_t from, size_t n, hg_map_visit_f *, void *);
 
 /* Stable 128-bit digest for a parsed tag. The two independent streams make
  * accidental collisions impractical for the bounded cache namespace. */
 void hg_digest_tag(const void *, size_t, struct hg_digest *);
-int hg_digest_cmp(const struct hg_digest *, const struct hg_digest *);
+int  hg_digest_cmp(const struct hg_digest *, const struct hg_digest *);
 
 /* Packed fixed-record suffix. It always starts with a version and state:
  * an absent suffix is invalid, while HG_PACKED_UNTAGGED is a known empty
  * list. Tagged payloads are strictly sorted and have no duplicate digest. */
-#define HG_PACKED_VERSION 1
+#define HG_PACKED_VERSION  1
 #define HG_PACKED_UNTAGGED 0
-#define HG_PACKED_TAGGED 1
+#define HG_PACKED_TAGGED   1
 
 int hg_packed_encode(const struct hogan_tagset *, void **, size_t *);
-int hg_packed_decode(const void *, size_t, const struct hg_digest **,
-    unsigned *);
+int hg_packed_decode(const void *, size_t, const struct hg_digest **, unsigned *);
 
 #endif

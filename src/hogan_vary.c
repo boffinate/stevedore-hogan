@@ -7,57 +7,53 @@
 #include "hogan_vary.h"
 
 struct vary_entry {
-	uint64_t hash;
-	uint16_t length;
-	uint16_t next;
+	uint64_t      hash;
+	uint16_t      length;
+	uint16_t      next;
 	unsigned char data[];
 };
 
 struct hogan_vary {
-	pthread_mutex_t mutex;
-	uint16_t capacity;
-	uint32_t count;
-	size_t budget;
-	size_t bytes;
-	uint16_t *buckets;
+	pthread_mutex_t	    mutex;
+	uint16_t	    capacity;
+	uint32_t	    count;
+	size_t		    budget;
+	size_t		    bytes;
+	uint16_t	   *buckets;
 	struct vary_entry **entries;
 };
 
-struct hogan_vary *
-hogan_vary_new(uint16_t entries, size_t bytes)
+struct hogan_vary *hogan_vary_new(uint16_t entries, size_t bytes)
 {
 	struct hogan_vary *v;
-	size_t fixed;
+	size_t		   fixed;
 
 	if (entries == 0)
-		return (NULL);
-	fixed = sizeof *v + ((size_t)entries + 1) *
-	    (sizeof *v->entries + sizeof *v->buckets);
+		return NULL;
+	fixed = sizeof *v + ((size_t)entries + 1) * (sizeof *v->entries + sizeof *v->buckets);
 	if (fixed > bytes)
-		return (NULL);
+		return NULL;
 	v = calloc(1, sizeof *v);
 	if (v == NULL)
-		return (NULL);
+		return NULL;
 	v->entries = calloc((size_t)entries + 1, sizeof *v->entries);
 	v->buckets = calloc((size_t)entries + 1, sizeof *v->buckets);
-	if (v->entries == NULL || v->buckets == NULL ||
-	    pthread_mutex_init(&v->mutex, NULL) != 0) {
+	if (v->entries == NULL || v->buckets == NULL || pthread_mutex_init(&v->mutex, NULL) != 0) {
 		free(v->entries);
 		free(v->buckets);
 		free(v);
-		return (NULL);
+		return NULL;
 	}
 	v->capacity = entries;
 	v->budget = bytes;
 	v->bytes = fixed;
-	return (v);
+	return v;
 }
 
-void
-hogan_vary_delete(struct hogan_vary **vp)
+void hogan_vary_delete(struct hogan_vary **vp)
 {
 	struct hogan_vary *v = *vp;
-	uint32_t i;
+	uint32_t	   i;
 
 	if (v == NULL)
 		return;
@@ -70,18 +66,17 @@ hogan_vary_delete(struct hogan_vary **vp)
 	*vp = NULL;
 }
 
-uint16_t
-hogan_vary_intern(struct hogan_vary *v, const void *data, uint16_t len)
+uint16_t hogan_vary_intern(struct hogan_vary *v, const void *data, uint16_t len)
 {
 	const unsigned char *p = data;
-	struct vary_entry *e;
-	uint64_t hash = UINT64_C(14695981039346656037);
-	uint16_t slot, id;
-	uint32_t i;
-	size_t cost;
+	struct vary_entry   *e;
+	uint64_t	     hash = UINT64_C(14695981039346656037);
+	uint16_t	     slot, id;
+	uint32_t	     i;
+	size_t		     cost;
 
 	if (v == NULL || len == 0)
-		return (0);
+		return 0;
 	for (i = 0; i < len; i++) {
 		hash ^= p[i];
 		hash *= UINT64_C(1099511628211);
@@ -91,8 +86,7 @@ hogan_vary_intern(struct hogan_vary *v, const void *data, uint16_t len)
 		abort();
 	for (id = v->buckets[slot]; id != 0; id = e->next) {
 		e = v->entries[id];
-		if (e->hash == hash && e->length == len &&
-		    memcmp(e->data, data, len) == 0)
+		if (e->hash == hash && e->length == len && memcmp(e->data, data, len) == 0)
 			goto done;
 	}
 	cost = sizeof *e + len;
@@ -113,11 +107,10 @@ hogan_vary_intern(struct hogan_vary *v, const void *data, uint16_t len)
 done:
 	if (pthread_mutex_unlock(&v->mutex) != 0)
 		abort();
-	return (id);
+	return id;
 }
 
-const void *
-hogan_vary_get(const struct hogan_vary *v, uint16_t id, uint16_t *len)
+const void *hogan_vary_get(const struct hogan_vary *v, uint16_t id, uint16_t *len)
 {
 	struct vary_entry *e;
 
@@ -125,11 +118,10 @@ hogan_vary_get(const struct hogan_vary *v, uint16_t id, uint16_t *len)
 	e = __atomic_load_n(&v->entries[id], __ATOMIC_ACQUIRE);
 	assert(e != NULL);
 	*len = e->length;
-	return (e->data);
+	return e->data;
 }
 
-size_t
-hogan_vary_bytes(struct hogan_vary *v)
+size_t hogan_vary_bytes(struct hogan_vary *v)
 {
 	size_t bytes;
 
@@ -138,5 +130,5 @@ hogan_vary_bytes(struct hogan_vary *v)
 	bytes = v->bytes;
 	if (pthread_mutex_unlock(&v->mutex) != 0)
 		abort();
-	return (bytes);
+	return bytes;
 }

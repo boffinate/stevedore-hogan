@@ -9,9 +9,9 @@ struct hogan_vary;
 
 /* Indices and returned bytes remain valid until the store is destroyed. */
 struct hogan_vary *hogan_vary_new(uint16_t entries, size_t bytes);
-void hogan_vary_delete(struct hogan_vary **);
-uint16_t hogan_vary_intern(struct hogan_vary *, const void *, uint16_t);
-const void *hogan_vary_get(const struct hogan_vary *, uint16_t, uint16_t *);
-size_t hogan_vary_bytes(struct hogan_vary *);
+void		   hogan_vary_delete(struct hogan_vary **);
+uint16_t	   hogan_vary_intern(struct hogan_vary *, const void *, uint16_t);
+const void	  *hogan_vary_get(const struct hogan_vary *, uint16_t, uint16_t *);
+size_t		   hogan_vary_bytes(struct hogan_vary *);
 
 #endif
