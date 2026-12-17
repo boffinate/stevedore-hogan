@@ -26,7 +26,7 @@ vinyld -f /etc/vinyl/default.vcl \
     -s hogan=hogan,/var/lib/hogan,2G,tags=X-Cache-Tags
 ```
 
-The following VCL shows the tag calls and a purge route restricted to loopback callers. Merge the subroutines into your own VCL and adapt the access control to your deployment. This basic example uses the default `readiness=legacy`; production recovery needs [required readiness](production-readiness.md#startup-and-replay) and its additional serving VCL checks.
+The following VCL shows the tag calls, connection-close handling on stop, and a purge route restricted to loopback callers. It matches the tested canonical reference VCL at [vcl/hogan_tags.vcl](../vcl/hogan_tags.vcl). Merge the subroutines into your own VCL and adapt the access control to your deployment. This basic example uses the default `readiness=legacy`; production recovery needs [required readiness](production-readiness.md#startup-and-replay) and its additional serving VCL checks.
 
 ```vcl
 import hogan from "/opt/hogan/lib/libvmod_hogan.so";
@@ -47,7 +47,7 @@ sub vcl_recv {
         return (synth(200, "Tag purge complete"));
     }
     # The last attempt: 4 is the default max_restarts.
-    if (req.restarts == 4) {
+    if (req.restarts >= 4) {
         return (pass);
     }
 }
@@ -62,6 +62,11 @@ sub vcl_hit {
 
 sub vcl_deliver {
     if (hogan.stale()) { return (restart); }
+    if (hogan.stopping("hogan")) { set resp.http.Connection = "close"; }
+}
+
+sub vcl_synth {
+    if (hogan.stopping("hogan")) { set resp.http.Connection = "close"; }
 }
 
 sub vcl_backend_refresh {

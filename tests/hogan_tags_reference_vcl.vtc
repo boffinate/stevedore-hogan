@@ -1,0 +1,132 @@
+vtest "hogan: canonical reference VCL handles hits, purges, and final-restart pass"
+
+barrier b_ready cond 2 -cyclic
+barrier b_release cond 2 -cyclic
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: foo" -body "v1"
+
+	# 3 fetches interrupted by purges (restarts 1..3 after initial vcl_hit restart),
+	# then 1 final pass (restart 4), followed by 1 normal cacheable fetch.
+	rxreq
+	expect req.url == "/a"
+	barrier b_ready sync
+	barrier b_release sync
+	txresp -hdr "Connection: close" -hdr "X-Cache-Tags: foo" -body "v2"
+	accept
+
+	rxreq
+	expect req.url == "/a"
+	barrier b_ready sync
+	barrier b_release sync
+	txresp -hdr "Connection: close" -hdr "X-Cache-Tags: foo" -body "v3"
+	accept
+
+	rxreq
+	expect req.url == "/a"
+	barrier b_ready sync
+	barrier b_release sync
+	txresp -hdr "Connection: close" -hdr "X-Cache-Tags: foo" -body "v4"
+	accept
+
+	rxreq
+	expect req.url == "/a"
+	barrier b_ready sync
+	barrier b_release sync
+	txresp -hdr "Connection: close" -hdr "X-Cache-Tags: foo" -body "v5-pass"
+	accept
+
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: foo" -body "v6-cached"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+		include "${testdir}/../vcl/hogan_tags.vcl";
+
+		sub vcl_backend_response {
+			set beresp.ttl = 1h;
+		}
+		sub vcl_deliver {
+			set resp.http.X-Restarts = req.restarts;
+		}
+	} -start
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.status == 200
+	expect resp.body == "v1"
+
+	txreq -url "/a"
+	rxresp
+	expect resp.status == 200
+	expect resp.body == "v1"
+
+	txreq -req PURGE -hdr "X-Purge-Tag: foo"
+	rxresp
+	expect resp.status == 200
+} -run
+
+vinyl v1 -expect MAIN.backend_req == 1
+
+client cpurge {
+	txreq -req PURGE -hdr "X-Purge-Tag: foo"
+	rxresp
+	expect resp.status == 200
+}
+
+client c_storm {
+	txreq -url "/a"
+	rxresp
+	expect resp.status == 200
+	expect resp.body == "v5-pass"
+	expect resp.http.X-Restarts == "4"
+} -start
+
+# Reject 3 cacheable fetch attempts (restarts 1..3).
+barrier b_ready sync
+client cpurge -run
+barrier b_release sync
+
+barrier b_ready sync
+client cpurge -run
+barrier b_release sync
+
+barrier b_ready sync
+client cpurge -run
+barrier b_release sync
+
+# Attempt 4 (req.restarts == 4) is passed; a concurrent purge does not block delivery.
+barrier b_ready sync
+client cpurge -run
+barrier b_release sync
+
+client c_storm -wait
+
+vinyl v1 -expect MAIN.s_pass == 1
+vinyl v1 -expect HOGAN.hogan.c_tag_reject == 3
+
+client cafter {
+	txreq -url "/a"
+	rxresp
+	expect resp.status == 200
+	expect resp.body == "v6-cached"
+	expect resp.http.X-Restarts == "0"
+
+	txreq -url "/a"
+	rxresp
+	expect resp.status == 200
+	expect resp.body == "v6-cached"
+	expect resp.http.X-Restarts == "0"
+} -run
+
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 6
+vinyl v1 -expect MAIN.s_pass == 1

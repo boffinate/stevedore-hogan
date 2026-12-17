@@ -10,7 +10,7 @@ Tags are extensively tested and disabled by default; see the [requirements for e
 
 After a successful matching purge, every later final `hogan.stale()` decision rejects an older matching object. A response whose final decision preceded acknowledgement can finish afterward. Origin-commit time and client-receipt time do not define this boundary.
 
-Use `begin_fetch()` before origin access and the checks in both `vcl_hit` and `vcl_deliver`, including grace and error paths. Pass a request on its last restart, as the [complete example](disk-tags.md#configure-tags) does, or frequent purges of its tags can end it with a 503. Preserve the configured origin tag header. Treat failed invalidations as failures, retaining them for retry or reconciliation.
+Use `begin_fetch()` before origin access and the checks in both `vcl_hit` and `vcl_deliver`, including grace and error paths, plus `vcl_backend_refresh` and `hogan.stopping("hogan")` as shown in [vcl/hogan_tags.vcl](../vcl/hogan_tags.vcl) and [the complete example](disk-tags.md#configure-tags). Pass a request on its last restart (`req.restarts >= 4` for the default `max_restarts`), or frequent purges of its tags can end it with a 503. Preserve the configured origin tag header (never move a 304 replacement outside Hogan while stripping its tag header). Treat failed invalidations as failures, retaining them for retry or reconciliation.
 
 An origin change without a delivered invalidation is invisible to Hogan. Keep invalidation intent durably with the origin mutation, for example in a transactional outbox. Retry until every serving target acknowledges or is removed from service. Duplicate delivery is safe. Multi-node service requires a separate replay and readiness decision for each returning child.
 
