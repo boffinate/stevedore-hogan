@@ -96,7 +96,7 @@ ALL_CFLAGS	:= $(CFLAGS) $(DEBUG_DEFS) -std=gnu11 -fPIC -pthread \
 # runtime is named here; it stays a shared library.
 LDLIBS		:= $(ROCKSDB)/lib/librocksdb.a $(BUILT_LIBS) -lstdc++ -lm
 
-OBJS		:= $(BUILDDIR)/hogan_storage.o $(BUILDDIR)/hogan_tags.o $(BUILDDIR)/hogan_generations.o $(BUILDDIR)/hogan_vary.o $(BUILDDIR)/VSC_hogan.o
+OBJS		:= $(BUILDDIR)/hogan_storage.o $(BUILDDIR)/hogan_tags.o $(BUILDDIR)/hogan_generations.o $(BUILDDIR)/hogan_tag_filter.o $(BUILDDIR)/hogan_vary.o $(BUILDDIR)/VSC_hogan.o
 
 # Rebuild when the compiler, flags, Vinyl tree or RocksDB directory change.
 # A library built against another Vinyl tree would load and then misbehave,
@@ -139,6 +139,11 @@ $(BUILDDIR)/hogan_tags.o: $(HOGAN_SRCDIR)src/hogan_tags.c \
 
 $(BUILDDIR)/hogan_generations.o: $(HOGAN_SRCDIR)src/hogan_generations.c \
     $(HOGAN_SRCDIR)src/hogan_generations.h $(HOGAN_SRCDIR)src/hogan_tags.h \
+    $(FLAGS_STAMP)
+	$(CC) $(ALL_CFLAGS) -c -o $@ $<
+
+$(BUILDDIR)/hogan_tag_filter.o: $(HOGAN_SRCDIR)src/hogan_tag_filter.c \
+    $(HOGAN_SRCDIR)src/hogan_tag_filter.h $(HOGAN_SRCDIR)src/hogan_generations.h \
     $(FLAGS_STAMP)
 	$(CC) $(ALL_CFLAGS) -c -o $@ $<
 

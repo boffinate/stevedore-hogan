@@ -23,7 +23,7 @@ else
     cflags="-O2 -g"
 fi
 cc $cflags -std=gnu11 -Wall -Wextra -Werror -Isrc -o "$work/hogan-generations-test" \
-		src/hogan_tags.c tests/hogan_generations_test.c
+		src/hogan_tags.c src/hogan_tag_filter.c tests/hogan_generations_test.c
 	[ -n "$HOGAN_GEN_TIMING" ] || unset HOGAN_GEN_TIMING
 	"$work/hogan-generations-test"
 	'
