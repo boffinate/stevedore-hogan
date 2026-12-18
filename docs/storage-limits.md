@@ -30,7 +30,7 @@ Use a size such as `disk=16G`. Hogan counts the database directory’s SST files
 
 ### Live data
 
-Hogan keeps primary-record bytes (`g_live_bytes`) near half of `disk=`, called the *live target*. The other half accommodates obsolete data and compaction output. Purge history and other database files contribute to physical use separately.
+Hogan keeps primary-record bytes (`g_live_bytes`) near half of `disk=`, called the *live target*. The other half accommodates obsolete data and compaction output. Purge history (`tag_gen`, which is not trimmed and grows with distinct purged tags) and other database files contribute to physical use and `g_disk_reserve` separately.
 
 A new object immediately reserves its expected record size so concurrent fetches see each other’s demand. The estimate uses Content-Length when available, otherwise a moving average of recent saves. Vinyl removes Content-Length when gzip, gunzip or ESI changes the length. Queueing the save replaces the estimate with its actual size.
 
@@ -96,7 +96,7 @@ Three things can still take a saved object away during a stop:
 - An allocation that was already under way at the instant of the warning. It may remove up to `nuke_limit` objects from the LRU.
 - ESI data for an object whose fetch began before the warning, when it finds no room without removing something.
 
-A tagged response that goes to Transient storage cannot be shared: it is marked dying before it becomes visible, and only the requests waiting for its fetch have it. If one of its tags was purged while it was being fetched, Hogan also marks it rejected, `hogan.stale()` is true for it, and a VCL that restarts on `hogan.stale()` fetches again, as for a rejected object in Hogan's own storage. Each purge crossed costs the request one restart; a request that uses up `max_restarts` this way gets Vinyl's 503, as it does for objects in Hogan's storage. The check needs the fetch to have called `hogan.begin_fetch()` and a tag header Hogan can read: a response with the header repeated, with a header that does not parse or exceeds the tag limits, or fetched while the purge history is not usable, is delivered to its waiting requests unchecked, as before. It applies whenever a tagged object reaches Transient storage, not only during a stop; a stop sends more of them there. A purge answered after the object was published, in the moment before its requests reach `vcl_deliver`, is not seen.
+A tagged response that goes to Transient storage cannot be shared: it is marked dying before it becomes visible, and only the requests waiting for its fetch have it. If one of its tags was purged while it was being fetched—or if a reserved fetch cannot validate its tags because the store became uncertain/unready or a tag-history check failed—Hogan also marks it rejected, `hogan.stale()` is true for it, and a VCL that restarts on `hogan.stale()` fetches again (failing `begin_fetch()` with 503 if the store is uncertain), as for a rejected object in Hogan's own storage. Each purge crossed costs the request one restart; a request that uses up `max_restarts` this way gets Vinyl's 503, as it does for objects in Hogan's storage. A response without a reservation, or with the header repeated, unparseable or over the tag limits, is killed without rejection and delivered to its waiting requests unchecked so waiters do not loop on restarts. It applies whenever a tagged object reaches Transient storage, not only during a stop; a stop sends more of them there. A purge answered after the object was published, in the moment before its requests reach `vcl_deliver`, is not seen.
 
 ### Disk reserve
 
@@ -115,7 +115,7 @@ At `memtable=16M,queue=16M`, the settings-only reserve is 272 MiB before compact
 
 ### Freeing space after deletes
 
-Tagged stores run [background cleanup](background-cleanup.md) by default (`walk=on`), removing purged objects without waiting for requests or expiry. Outstanding readers can delay their final free and disk-record deletion. `walk=off` and `walk=count` do not remove objects.
+Invalidated objects are removed lazily when a request hits them, or when they expire or are evicted for capacity. Outstanding readers can delay their final free and disk-record deletion.
 
 Deletion removes logical records first. SST entries disappear at compaction; obsolete bodies disappear when blob garbage collection rewrites their files. A successful purge is not a disk-space acknowledgement.
 

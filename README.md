@@ -82,7 +82,7 @@ The check in `vcl_recv` matters when purges are frequent. A response is rejected
 
 Setting `tags=` alone is insufficient: tagged responses without a successful fetch reservation cannot be reused. The [complete VCL example](docs/disk-tags.md#configure-tags) adds a restricted purge route to these calls.
 
-Enabling tags on an existing database clears cached objects before restoration, so plan for a refill from the origin. Tag history, pending memberships and background cleanup also need resources beyond the configured cache RAM size; see [tag storage and memory](docs/disk-tags.md#storage-and-memory).
+Enabling tags on an existing database clears cached objects before restoration, so plan for a refill from the origin. Tag history and pending memberships also need resources beyond the configured cache RAM size; see [tag storage and memory](docs/disk-tags.md#storage-and-memory).
 
 ## Options
 
@@ -101,12 +101,11 @@ Sizes accept a byte count or a binary suffix: `16777216` and `16M` both mean 16 
 | `sst_index=binary\|fixed\|partitioned` | `fixed` | How RocksDB indexes its sorted table files. `fixed` uses two-level indexes for object metadata; `partitioned` uses them for all column families. All use the block-cache budget. See [index tuning](docs/memory.md#rocksdb-indexes-and-direct-io). |
 | `min_blob=<size>` | `0` | Smallest stored body record put in a separate blob file. `0` puts every body record there. A record includes headers and ESI data as well as the body. Must remain `0` with `disk=`. |
 | `tags=<header>` | Disabled | Read invalidation tags from this response header, for example `tags=X-Cache-Tags`. Requires the [tag VCL setup](docs/disk-tags.md#configure-tags). |
-| `tag_history=<count>` | Object cap, or `1048576` if no cap | Maximum distinct purged tags remembered, for example `tag_history=2000000`. Trimming a full history also invalidates unrelated older objects. Memory grows with the history retained. See [history limits](docs/disk-tags.md#history-limits). |
+| `tag_filter=<size>` | `32M` (when `tags=` is set) | Fixed RAM budget for the 3-partition tag generation upper-bound filter, for example `tag_filter=64M` or `tag_filter=0` to disable the filter and query `tag_gen` directly. Requires `tags=`; nonzero sizes must be `24` bytes to `4G`. See [tag filter sizing](docs/disk-tags.md#purge-history-and-the-tag-filter). |
 | `readiness=legacy\|required` | `legacy` | With `required`, a tagged store cannot serve cached content after startup until a trusted controller confirms recovery. Requires `tags=` and the [recovery procedure](docs/production-readiness.md). |
-| `walk=off\|count\|kill\|on` | `on` with tags; `off` without | Background cleanup after purges. `kill` removes invalidated objects; `on` also removes purge-history entries no object needs. `count` reports what a pass finds without changing the store. All active modes require `tags=`. See [background cleanup](docs/background-cleanup.md). |
 | `flush_threads=<count>` | `2` | RocksDB threads that flush memtables, `1`–`4`. Compactions have three threads of their own. With one thread, a flush of a small buffer can wait behind a body flush long enough to stop writes. |
 | `small_memtable_div=<count>` | `4` | The write buffers of object metadata and purge history are `memtable=` divided by this, `1`–`64`. Each of those column families can hold two buffers. This memory is additional to the RAM size; see [RocksDB buffers](docs/memory.md#rocksdb-buffers). |
-| `read_filter=<bits>` | `10` | Bloom filter bits per key in new table files, `0`–`20`, except files in the last level. A read then skips most newer table files that do not hold its key. `0` writes no filters. The filters use the `blockcache=` budget. |
+| `read_filter=<bits>` | `10` | Bloom filter bits per key in new table files, `0`–`20`, above the last level for object families and on all levels (including the last level) for `tag_gen`. A read then skips most table files that do not hold its key. `0` writes no filters. The filters use the `blockcache=` budget. |
 | `direct_reads=0\|1` | `1` | Read table and blob files with direct I/O, bypassing the operating system’s page cache. Use `0` on filesystems without direct I/O support. |
 | `direct_writes=0\|1` | `1` | Use direct I/O for flushes and compactions. The write-ahead log remains buffered. Use `0` on filesystems without direct I/O support. |
 | `blob_gc=0\|1` | `1` | Reclaim obsolete bodies from blob files. `0` disables collection for diagnosis and can let the database grow indefinitely. Must remain `1` with `disk=`. |
@@ -127,7 +126,6 @@ On a filesystem without direct I/O support, set both `direct_reads=0,direct_writ
 - [Object and disk limits](docs/storage-limits.md): capacity, unsaved objects and space reclamation.
 - [Persistence and restart](docs/persistence.md): what survives a clean stop, and why a crash or failed write empties the store.
 - [Tag invalidation](docs/disk-tags.md): purge related responses without loading them all into RAM.
-- [Background cleanup](docs/background-cleanup.md): remove invalidated objects and reclaim unneeded purge history.
 - [Deployment and recovery](docs/production-readiness.md): prevent stale content after missed purges or storage errors.
 - [Documentation index](docs/README.md): monitoring, storage format, audit tools and testing.
 

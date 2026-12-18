@@ -39,45 +39,27 @@ Use unsigned integer IDs and generations, never floating-point values. Each atte
 
 | Object state | Expected stored records |
 |---|---|
-| `retained` | All three object records (`meta`, `fixed`, `body`), exact tags and matching body hash, even if a purge has made the object stale; see the cleanup exceptions below |
+| `retained` | All three object records (`meta`, `fixed`, `body`), exact tags and matching body hash, even if a purge has made the object stale |
 | `deleted`, `cancelled`, `failed` | No object records |
 
 An HTTP response carrying `hogan.object_id()` proves the ID was reserved; it does not prove the save committed. The audit must detect attempts that never reached storage.
 
-Provide the complete retained purge history and independently expected floor and high-water values, including floor raises and repeated purges. A missing older generation fails even if the highest remains, except for permitted retirement with `--walk on` as described below. Do not infer those expectations from the database being audited. Empty history has no persisted floor/high records and uses zero in the ledger.
+Provide the complete retained purge history and independently expected floor (`0` for current builds) and high-water values, including repeated purges. A missing older generation fails even if the highest remains. Do not infer those expectations from the database being audited. Empty history has no persisted floor/high records and uses zero in the ledger.
 
 `boundary` must be `intermediate` or `covered`; the tool checks both the same way and copies the value to its report. The label does not prove coverage. A historical `index_enabled` field is accepted but ignored.
-
-## Auditing a store that used background cleanup
-
-Tell the verifier the strongest `walk=` mode the store used at any time covered by the ledger, not merely its setting at shutdown. Use `--walk off`, `--walk count`, `--walk kill` or `--walk on`; Python test helpers pass `walk=` to `audit()`. A tagged store with no explicit setting uses `on`.
-
-The verifier defaults to `off`, which requires every object and history entry described above. Forgetting the flag therefore makes the check stricter. `count` follows the same rules because it changes nothing. The JSON report records the chosen mode.
-
-With `--walk kill` or `--walk on`, a `retained` object covered by the ledger’s own floor or tag generations may have all three records or none. The ledger, not the store’s remaining history, determines whether it was purged. A missing unpurged object or a partial set of records still fails as `missing_primary`. `purged_absent` counts purged objects whose records are all gone.
-
-With `--walk on`, a ledger history entry may also be absent, provided:
-
-- It is not the newest generation. The stored high-water mark and highest retained generation must still match the ledger’s `high`.
-- No different generation for that tag replaces it in the store.
-- No object left on disk carries that tag with an ID older than the missing generation. Such an object would become reusable after retirement; the audit reports `history_still_needed`, including the tag, generation and lowest affected ID.
-
-`history_retired` counts absent entries meeting those rules. With `--walk kill`, every expected history entry must remain. In all modes, unexpected history still fails as `history_mismatch`, and any stored object marked `deleted`, `cancelled` or `failed` still fails as `unexpected_primary`.
 
 ## Run and interpret the result
 
 ```sh
 python3 -I tools/hogan_cleanup_verify.py /data/store.db \
-    --store-id node-a/rebuild-42 --ledger /evidence/ledger.jsonl --walk on
+    --store-id node-a/rebuild-42 --ledger /evidence/ledger.jsonl
 ```
-
-This example audits the default tagged-store cleanup mode. Adjust `--walk` for the store’s actual history.
 
 Keep the full JSON report and its ledger/checkpoint hashes, including failed audits. Exit status is `0` for all declared checks passing, `1` for logical mismatches and `2` when prerequisites or parsing prevent the audit.
 
-The audit detects missing whole objects, unexpected or malformed records, wrong tags or body hashes, inconsistent record lengths, checkpoint mismatch, history mismatch and retired entries still needed by saved objects.
+The audit detects missing whole objects, unexpected or malformed records, wrong tags or body hashes, inconsistent record lengths, checkpoint mismatch and history mismatch.
 
-`invalidated_primaries` counts retained objects covered by a purge generation or floor. `valid_primaries` means valid against that history only: it does not validate TTLs, bans, HTTP headers, URL hashes or bytes actually delivered. Those require versioned HTTP checks and recovery tests.
+`invalidated_primaries` counts retained objects covered by a purge generation. `valid_primaries` means valid against that history only: it does not validate TTLs, bans, HTTP headers, URL hashes or bytes actually delivered. Those require versioned HTTP checks and recovery tests.
 
 The report also records allocated directory bytes, filesystem availability and RocksDB’s per-family SST/blob/live-data estimates. These describe one checkpoint. They do not prove that disk space has finished being reclaimed, measure write amplification or replace observations over a workload and drain interval. Separately sampled counters cannot establish a consistent checkpoint.
 

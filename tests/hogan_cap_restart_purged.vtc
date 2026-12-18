@@ -4,7 +4,7 @@ vtest "hogan: records of a purged tag take no room from live objects at a restar
 # freed, and the loader skips them. The capacity scan must skip them too:
 # counted, they would take the room of live objects older than them, which
 # would then be dropped for the caps although they fit. Here a tag covering
-# most of the objects is purged, and walk=off keeps the records on disk
+# most of the objects is purged, leaving the invalidated records on disk
 # until the stop.
 #
 # Part one, objects=: v1 saves u0 and u1, then t0 to t7 tagged "broad",
@@ -27,7 +27,7 @@ server s1 -repeat 12 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Tags,walk=off" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Tags" \
 	-vcl+backend {
 	import hogan from "${vmodhogan}";
 
@@ -75,7 +75,7 @@ shell {cp -a ${tmpdir}/hogan.db ${tmpdir}/hogan3.db}
 
 vinyl v2 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Tags,walk=off,objects=4" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Tags,objects=4" \
 	-vcl+backend {
 	import hogan from "${vmodhogan}";
 
@@ -102,7 +102,7 @@ server s1 -repeat 1 {
 
 vinyl v3 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan3.db,16M,tags=X-Tags,walk=off,objects=3" \
+	-arg "-shogan=hogan,${tmpdir}/hogan3.db,16M,tags=X-Tags,objects=3" \
 	-vcl+backend {
 	import hogan from "${vmodhogan}";
 
@@ -134,7 +134,7 @@ server s1 -repeat 46 {
 
 vinyl v4 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan4.db,16M,tags=X-Tags,walk=off" \
+	-arg "-shogan=hogan,${tmpdir}/hogan4.db,16M,tags=X-Tags" \
 	-vcl+backend {
 	import hogan from "${vmodhogan}";
 
@@ -176,7 +176,7 @@ vinyl v4 -stop
 
 vinyl v5 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan4.db,16M,tags=X-Tags,walk=off,disk=66M,memtable=64K,queue=1M" \
+	-arg "-shogan=hogan,${tmpdir}/hogan4.db,16M,tags=X-Tags,disk=66M,memtable=64K,queue=1M" \
 	-vcl+backend {
 	import hogan from "${vmodhogan}";
 

@@ -35,7 +35,7 @@
 #   malloc-xkey, malloc  MALLOC_SIZE [32G]
 #   fellow-xkey          FELLOW_DSK [192g] FELLOW_MEM [1g] FELLOW_OBJSIZE_HINT [16384]
 #   hogan                HOGAN_RAM [512M]
-#                        HOGAN_OPTIONS [memtable=16M,blockcache=512M,sst_index=fixed,tag_history=1048576,tags=xkey]
+#                        HOGAN_OPTIONS [memtable=16M,blockcache=512M,sst_index=fixed,tags=xkey]
 #                        HOGAN_DISK [192G] HOGAN_OBJECTS [6000000]
 #                        (an empty HOGAN_DISK or HOGAN_OBJECTS leaves the option out)
 set -uo pipefail
@@ -63,9 +63,21 @@ case "$config" in
 malloc-xkey|malloc) storage=(MALLOC_SIZE="${MALLOC_SIZE:-32G}") ;;
 fellow-xkey) storage=(FELLOW_DSK="${FELLOW_DSK:-192g}" FELLOW_MEM="${FELLOW_MEM:-1g}" FELLOW_OBJSIZE_HINT="${FELLOW_OBJSIZE_HINT:-16384}") ;;
 hogan)
+    hogan_opts="${HOGAN_OPTIONS-memtable=16M,blockcache=512M,sst_index=fixed,tags=xkey}"
+    hogan_objs="${HOGAN_OBJECTS-6000000}"
+    if [[ " $* " =~ " --hogan-objects"[=\ ]([0-9]+)" " ]]; then
+        hogan_objs="${BASH_REMATCH[1]}"
+    fi
+    if [[ " $* " =~ " --hogan-extra-options"[=\ ]([^[:space:]]+)" " ]]; then
+        if [[ -n "$hogan_opts" ]]; then
+            hogan_opts+=",${BASH_REMATCH[1]}"
+        else
+            hogan_opts="${BASH_REMATCH[1]}"
+        fi
+    fi
     storage=(HOGAN_RAM="${HOGAN_RAM:-512M}"
-        HOGAN_OPTIONS="${HOGAN_OPTIONS-memtable=16M,blockcache=512M,sst_index=fixed,tag_history=1048576,tags=xkey}"
-        HOGAN_DISK="${HOGAN_DISK-192G}" HOGAN_OBJECTS="${HOGAN_OBJECTS-6000000}")
+        HOGAN_OPTIONS="$hogan_opts"
+        HOGAN_DISK="${HOGAN_DISK-192G}" HOGAN_OBJECTS="$hogan_objs")
     # The restart run's second start uses objects=N; everything else stays.
     if [[ " $* " =~ " --second-restart-objects"[=\ ]([0-9]+)" " ]]; then
         storage+=(HOGAN_OBJECTS_LATER="${BASH_REMATCH[1]}")

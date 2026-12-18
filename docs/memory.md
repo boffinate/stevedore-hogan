@@ -4,7 +4,7 @@ The RAM size in `-s hogan=hogan,/var/lib/hogan,2G` covers cached bodies and obje
 
 ## RocksDB buffers
 
-RocksDB can use up to three body write buffers of `memtable=` bytes, plus two buffers of a quarter of that size for each of `meta` and `fixed` (`small_memtable_div=4`), plus two of one eighth for the default column family, which holds ban keys and the purge history's floor. Add the shared `blockcache=` budget:
+RocksDB can use up to three body write buffers of `memtable=` bytes, plus two buffers of a quarter of that size for each of `meta` and `fixed` (`small_memtable_div=4`), plus two of one eighth for the default column family, which holds ban keys and the purge history's boundary keys. Add the shared `blockcache=` budget:
 
 ```text
 3 × memtable + 2 × memtable/4 + 2 × memtable/4 + 2 × memtable/8 + blockcache
@@ -19,21 +19,15 @@ With default settings and tags disabled, those budgets add up to 1,104 MiB besid
 
 The default memtable is one eighth of the RAM size, with a minimum of `16M` and maximum of `256M`. For example, a `256M` RAM size gets `memtable=32M`. An explicit setting overrides that calculation. Smaller buffers reduce memory but cause more flushes and can increase compaction work.
 
-With tags enabled, the `tag_gen` buffers add up to another half of `memtable=`, two buffers of a quarter each. The purge-history table, temporary trim lists, object registry, pending tag sets and background-walker workspace also use memory outside the RAM size. Pending tags have a fixed 4,096-bucket directory, 32 KiB on 64-bit builds, plus live allocations counted by `g_tag_pending_bytes`. The directory stays allocated when that gauge returns to zero. See [tag storage and memory](disk-tags.md#storage-and-memory).
+With tags enabled, the `tag_gen` buffers add up to another half of `memtable=`, two buffers of a quarter each. The tag filter (`tag_filter=`, `32M` by default) and pending tag sets also use memory outside the RAM size. Pending tags have a fixed 4,096-bucket directory, 32 KiB on 64-bit builds, plus live allocations counted by `g_tag_pending_bytes`. The directory stays allocated when that gauge returns to zero. See [tag storage and memory](disk-tags.md#storage-and-memory).
 
 The writer’s batch can hold up to `queue=` bytes of copied save records in addition to the queued objects. Without `disk=`, a single save larger than `queue=` is allowed into an empty queue and can also make the batch exceed that size. Budget for both queued objects and copied records, including this exception.
 
-## Purge history memory
+## Tag filter memory
 
-A tagged store’s history table normally starts at 1,024 slots of 24 bytes, or 24 KiB; a small `tag_history=` limit reduces that initial size. It doubles before becoming more than three quarters full, up to the size needed for `tag_history=` entries. At the default limit of 1,048,576 entries, the largest table has 1,398,102 slots and uses about 33.6 MB. This allocation follows actual retained history rather than reserving the maximum at startup.
+Purge generations live on disk in RocksDB's `tag_gen` column family rather than in a full RAM hash table. In front of `tag_gen`, a tagged store allocates one fixed-size 3-partition 64-bit tag filter of `tag_filter=` bytes (`32M`, or 33,554,432 bytes, by default; `0` disables it; maximum `4G`). That allocation never resizes or triggers rebuild pauses during purges, and is reported by `g_tag_filter_bytes`.
 
-With `walk=on`, the walker rebuilds the table smaller when occupancy falls below one eighth. It chooses a size at most one quarter full, so subsequent growth and shrinkage need a substantial change in population. Restart loads a table sized for the history then retained. `walk=kill` does not retire history or shrink it during operation.
-
-Both tables coexist during a rebuild. Full-history trimming also needs temporary lists, at most 48 bytes per dropped entry, normally under 200 KB. `g_tag_history_bytes` reports the current table, `g_tag_history_peak_bytes` includes copies and trim workspace, and `c_tag_history_rebuild` counts rebuilds during operation.
-
-History changes are serialised separately from hit readers. A trim chooses old entries before taking the lock that orders new IDs and purges. A rebuild fills the new table while hit checks use the old one, then briefly locks the reader view to swap them. Fetch starts and purges can still wait for copying: the generation unit test in an arm64 Docker VM measured the largest growth step at 20–22 ms for the default history limit and 147–153 ms with `objects=3600000`, with the view swap under a microsecond. These are test observations, not latency guarantees.
-
-If growth or trim-list allocation fails, Hogan refuses the purge before writing anything; a later purge can retry. A failed shrink allocation leaves the existing table for a later pass.
+`tag_gen` also keeps Bloom filters on its bottommost level (`read_filter=`, 10 bits/key by default), which share the `blockcache=` budget (`16M` default). When `tag_gen` retains millions of distinct purged tags, consider raising `blockcache=` as well as `tag_filter=`; see [purge history and the tag filter](disk-tags.md#purge-history-and-the-tag-filter).
 
 ## Memory per object
 

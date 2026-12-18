@@ -15,24 +15,6 @@
 #                       checks (default: 1)
 #   HOGAN_ASAN          set to 1 to build Vinyl and hogan with
 #                       AddressSanitizer and run the tests under it
-#   HOGAN_WALK_SUITE    set to off, count, kill or on to build hogan with
-#                       that walk= value as the default for every store
-#                       with tags= (the shipped default is on), and
-#                       0.1 s in place of 60 s as the shortest gap between
-#                       passes, so that walker passes run during the
-#                       tests; off runs every such store without a
-#                       walker. Every purge history table starts at 4
-#                       slots instead of 1,024 (a store's own
-#                       test_tag_history_min= still wins), so that tests
-#                       rebuild it as a matter of course, and each rebuild
-#                       prints "hogan: walk suite: history rebuilt" on the
-#                       child's stderr for counting. The build goes to
-#                       .work/hogan-walk-off for off,
-#                       .work/hogan-walk-suite for count,
-#                       .work/hogan-walk-kill for kill and
-#                       .work/hogan-walk-on for on (with -production
-#                       or -asan before -walk for those builds). For
-#                       testing only: the shipped default does not change.
 #   HOGAN_EXPERIMENT_SUITE  comma-separated RocksDB tuning options
 #                       (docs/experiments.md), for example
 #                       "flush_threads=1,read_filter=0", to build hogan
@@ -98,7 +80,6 @@ exec docker run --rm ${HOGAN_CONTAINER:+--name "$HOGAN_CONTAINER"} \
     -e HOGAN_VTC_JOBS="${HOGAN_VTC_JOBS:-4}" \
     -e HOGAN_CFLAGS="${HOGAN_CFLAGS:-}" \
     -e HOGAN_ASAN="${HOGAN_ASAN:-0}" \
-    -e HOGAN_WALK_SUITE="${HOGAN_WALK_SUITE:-}" \
     -e HOGAN_EXPERIMENT_SUITE="${HOGAN_EXPERIMENT_SUITE:-}" \
     -e HOGAN_DEBUG="${HOGAN_DEBUG:-1}" \
     -e HOGAN_REBUILD_VINYL="${HOGAN_REBUILD_VINYL:-0}" \
@@ -118,28 +99,6 @@ else
 		OUT=$W/hogan-production
 	fi
 	VTC_TIMEOUT=300
-fi
-if [ -n "$HOGAN_WALK_SUITE" ]; then
-	case "$HOGAN_WALK_SUITE" in
-	off)	WSFX=-walk-off ;;
-	count)	WSFX=-walk-suite ;;
-	kill)	WSFX=-walk-kill ;;
-	on)	WSFX=-walk-on ;;
-	*)
-		echo "HOGAN_WALK_SUITE must be off, count, kill or on" >&2
-		exit 2
-		;;
-	esac
-	if [ "$OUT" = /hogan ]; then
-		OUT=$W/hogan$WSFX
-	else
-		OUT=$OUT$WSFX
-	fi
-	if [ "$HOGAN_WALK_SUITE" = off ]; then
-		echo "=== walker suite: walk=off by default"
-	else
-		echo "=== walker suite: walk=$HOGAN_WALK_SUITE by default, 0.1 s between passes"
-	fi
 fi
 
 if [ -n "$HOGAN_EXPERIMENT_SUITE" ]; then
@@ -201,13 +160,11 @@ echo "=== building hogan$SFX"
 if [ -n "$HOGAN_CFLAGS" ]; then
 	make -B -C /hogan VINYLSRC="$SRC" VINYLBUILD="$BLD" O="$OUT" \
 	    ROCKSDB="$ROCKSDB" HOGAN_DEBUG="$HOGAN_DEBUG" \
-	    HOGAN_WALK_SUITE="$HOGAN_WALK_SUITE" \
 	    HOGAN_EXPERIMENT_SUITE="$HOGAN_EXPERIMENT_SUITE" \
 	    CFLAGS="$HOGAN_CFLAGS"
 else
 	make -B -C /hogan VINYLSRC="$SRC" VINYLBUILD="$BLD" O="$OUT" \
 	    ROCKSDB="$ROCKSDB" HOGAN_DEBUG="$HOGAN_DEBUG" \
-	    HOGAN_WALK_SUITE="$HOGAN_WALK_SUITE" \
 	    HOGAN_EXPERIMENT_SUITE="$HOGAN_EXPERIMENT_SUITE"
 fi
 

@@ -71,9 +71,7 @@ scripts/docker-test-cleanup-verifier.sh
 scripts/docker-layout.sh
 ```
 
-Run the main debug suite before the mutation checks, which reuse its build. The layout check needs the non-ASan Vinyl build and verifies allocator classes. See [fault injection](testing.md) for debug options and WAL error tests.
-
-The [walker test modes](testing.md#walker-tests) exercise cleanup under different defaults, including model and mutation checks. The verifier suite also checks databases after walker cleanup; HTTP-ledger tests pass their configured `walk=` mode to the audit.
+Run the main debug suite before the mutation checks, which reuse its build. The layout check needs the non-ASan Vinyl build and verifies allocator classes. See [fault injection](testing.md) for debug options and error tests.
 
 For a short mixed read, insert and tag-purge exercise after a production build:
 
@@ -83,7 +81,7 @@ HOGAN_VMOD_DIR=/hogan/.work/hogan-production \
     scripts/docker-mixed-load.sh 256M 100000 30 5 hogan
 ```
 
-The arguments are RAM size, prefilled objects, duration in seconds, requested purges per second and mode. For historical comparability, `hogan` mode explicitly uses `walk=off` unless the RAM argument includes `walk=`, for example `256M,walk=kill`. The script otherwise defaults to the debug library at `/hogan/libhogan.so`. A short local run checks behaviour; use the [additional test tools](../qualification/README.md) for gzip, pressure and recovery checks.
+The arguments are RAM size, prefilled objects, duration in seconds, requested purges per second and mode. The script defaults to the debug library at `/hogan/libhogan.so`. A short local run checks behaviour; use the [additional test tools](../qualification/README.md) for gzip, pressure and recovery checks.
 
 For a fetch-start comparison, set `HOGAN_LOAD_MISS_READS=1` so each reader requests a fresh URL, and `HOGAN_LOAD_WRITERS=0` to remove the separate insertion stream. `HOGAN_LOAD_READERS` defaults to 12 and `HOGAN_LOAD_WRITERS` to 2. With `hogan` mode, `HOGAN_LOAD_PURGE_TAG_PREFIX=unused-` makes each purge use a distinct unrelated tag instead of `site`. Reader traffic is closed-loop: a faster cache receives more requests, so compare throughput as well as latency and actual purge completion rate.
 

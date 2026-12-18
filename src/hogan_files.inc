@@ -97,7 +97,7 @@ static int hogan_marker_read(const struct hogan_sc *sc, uint64_t *below)
 	return 1;
 }
 
-/* With tag_order_mtx held, before n more ids are issued. */
+/* With tags.order_mtx held, before n more ids are issued. */
 static void hogan_id_promise_locked(struct hogan_sc *sc, uint64_t n)
 {
 	uint64_t want;

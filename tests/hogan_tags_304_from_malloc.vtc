@@ -1,0 +1,94 @@
+vtest "hogan: valid 304 replacements from malloc move cleanly into tagged hogan storage"
+
+# Both an untagged 304 replacement and a newly-tagged 304 replacement moving from
+# non-hogan malloc storage into tagged hogan storage must succeed without a
+# spurious id == 0 rejection, while subsequent tag invalidation still works.
+
+server s1 {
+	rxreq
+	expect req.url == "/u"
+	txresp -hdr {ETag: "u"} -body "u-v1"
+	rxreq
+	expect req.url == "/t"
+	txresp -hdr {ETag: "t"} -body "t-v1"
+	rxreq
+	expect req.url == "/u"
+	expect req.http.If-None-Match == {"u"}
+	txresp -status 304 -nolen
+	rxreq
+	expect req.url == "/t"
+	expect req.http.If-None-Match == {"t"}
+	txresp -status 304 -nolen
+	rxreq
+	expect req.url == "/t"
+	txresp -hdr {ETag: "t2"} -hdr "X-Cache-Tags: foo" -body "t-v2"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-smalloc=malloc,16M" \
+	-arg "-sA=hogan,${tmpdir}/a.db,16M,tags=X-Cache-Tags" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+		sub vcl_recv {
+			if (req.method == "PURGE") {
+				if (hogan.invalidate("A", req.http.X-Purge-Tag)) { return (synth(200)); }
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("A"); }
+		sub vcl_backend_response {
+			set beresp.ttl = 1s;
+			set beresp.grace = 0s;
+			set beresp.keep = 1h;
+			if (beresp.was_304) {
+				if (bereq.url == "/t") {
+					set beresp.http.X-Cache-Tags = "foo";
+				}
+				set beresp.storage = storage.A;
+			} else {
+				set beresp.storage = storage.malloc;
+			}
+		}
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	} -start
+
+client c1 {
+	txreq -url "/u"
+	rxresp
+	expect resp.body == "u-v1"
+	txreq -url "/t"
+	rxresp
+	expect resp.body == "t-v1"
+} -run
+
+delay 1.2
+
+client c304 {
+	txreq -url "/u"
+	rxresp
+	expect resp.body == "u-v1"
+	txreq -url "/u"
+	rxresp
+	expect resp.body == "u-v1"
+
+	txreq -url "/t"
+	rxresp
+	expect resp.body == "t-v1"
+	txreq -url "/t"
+	rxresp
+	expect resp.body == "t-v1"
+
+	txreq -req PURGE -url "/" -hdr "X-Purge-Tag: foo"
+	rxresp
+	expect resp.status == 200
+
+	txreq -url "/t"
+	rxresp
+	expect resp.body == "t-v2"
+} -run
+
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 5
+vinyl v1 -expect HOGAN.A.c_tag_reject == 0

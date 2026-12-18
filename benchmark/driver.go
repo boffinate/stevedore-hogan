@@ -52,13 +52,21 @@ import (
 )
 
 var (
-	action        = flag.String("action", "", "serve|layout|fill|read|paced|closed|purge")
+	action        = flag.String("action", "", "serve|layout|fill|read|paced|closed|purge|purge-synthetic|purge-class-groups|probe-retention")
 	listen        = flag.String("listen", "127.0.0.1:29181", "serve: data address")
 	control       = flag.String("control", "127.0.0.1:29182", "origin control address")
 	target        = flag.String("cache", "127.0.0.1:29180", "address GETs and purges go to (the cache, or the origin for capacity checks)")
 	population    = flag.Int("population", 1000, "object ids are 0..population-1")
 	seed          = flag.Int64("seed", 20261211, "")
 	hotN          = flag.Int("hot", 20000, "hot set size, drawn from the c00 keys")
+	hotLimit      = flag.Int("hot-limit", 0, "draw hot set only from c00 ids below this limit (0 = population)")
+	extraTags     = flag.Int("extra-tags", 0, "append this many deterministic multi-scale unpurged tags per object")
+	carriersLimit = flag.Int("carriers-limit", 0, "purge: count carrier ids only below this limit (0 = population)")
+	synthCount    = flag.Int("synthetic-count", 0, "purge-synthetic: number of distinct unrelated tags to purge")
+	synthPrefix   = flag.String("synthetic-prefix", "z", "purge-synthetic: tag prefix")
+	purgeClassGrp = flag.String("purge-class-groups", "", "purge-class-groups: coverage class whose distinct group tags are purged")
+	groupCovOut   = flag.String("group-cov-out", "", "layout: write compact per-group coverage digits ('0'..'4') to this file")
+	stopFile      = flag.String("stop-file", "", "paced: stop issuing slots cleanly once this file exists")
 	workers       = flag.Int("workers", 64, "fill/read/closed workers; paced read workers")
 	fillFrom      = flag.Int("from", 0, "fill: first id")
 	fillTo        = flag.Int("to", 0, "fill: one past the last id")
@@ -147,8 +155,12 @@ func buildLayout(n int) {
 			}
 		}
 	}
+	hl := n
+	if *hotLimit > 0 && *hotLimit < hl {
+		hl = *hotLimit
+	}
 	reserved := []int32{}
-	for id := 0; id < n; id++ {
+	for id := 0; id < hl; id++ {
 		if groupCov[id/10] == 0 {
 			reserved = append(reserved, int32(id))
 		}
@@ -179,6 +191,8 @@ func parseClass(t string) int {
 	panic("unknown coverage tag " + t)
 }
 
+var extraTagScales = [8]int{1, 1, 10, 10, 100, 100, 1000, 1000}
+
 func appendTags(b []byte, id int) []byte {
 	b = append(b, 'u')
 	b = appendDigits(b, uint64(id), 8)
@@ -186,7 +200,18 @@ func appendTags(b []byte, id int) []byte {
 	b = appendDigits(b, uint64(id/10), 7)
 	b = append(b, ',')
 	b = append(b, covName[classOf(id)]...)
-	return append(b, ",site"...)
+	b = append(b, ",site"...)
+	for e := 0; e < *extraTags; e++ {
+		sc := 1000
+		if e < len(extraTagScales) {
+			sc = extraTagScales[e]
+		}
+		b = append(b, ",e"...)
+		b = appendDigits(b, uint64(e), 2)
+		b = append(b, '_')
+		b = appendDigits(b, uint64(id/sc), 8)
+	}
+	return b
 }
 
 func appendDigits(b []byte, v uint64, w int) []byte {
@@ -778,6 +803,97 @@ func (h *hconn) getID(id int, r *rec) {
 	}
 }
 
+// probeID reads one id with origin fetches forbidden: 200 must validate and be
+// fresh (hit), 503 counts as a miss without incrementing errors, and any other
+// status, stale body, bad body, xkey leak or transport error fails hard.
+func (h *hconn) probeID(id int, r *rec) (hit bool, miss bool) {
+	need := acked.of(id)
+	d := h.get[7:15]
+	v := id
+	for i := 7; i >= 0; i-- {
+		d[i] = byte('0' + v%10)
+		v /= 10
+	}
+	r.id = int32(id)
+	r.sent = time.Now().UnixNano()
+	rp, err := h.do(h.get, *reqTimeout)
+	r.done = time.Now().UnixNano()
+	r.status = int16(rp.status)
+	if err != nil {
+		note("probe error", C.errs.Add(1), "id=%d err=%v", id, err)
+		return false, false
+	}
+	if rp.xkey && !*allowXkey {
+		r.flags |= fXkeyLeak
+		note("xkey header delivered", C.leak.Add(1), "id=%d", id)
+	}
+	if rp.status == 503 {
+		if r.flags&fXkeyLeak != 0 {
+			return false, false
+		}
+		return false, true
+	}
+	if rp.status != 200 {
+		note("probe bad status", C.errs.Add(1), "id=%d status=%d", id, rp.status)
+		return false, false
+	}
+	got, ok := validate(id, rp.body)
+	if !ok {
+		r.flags |= fBadBody
+		note("bad body", C.badBody.Add(1), "id=%d len=%d", id, len(rp.body))
+		C.errs.Add(1)
+		return false, false
+	}
+	r.obs = got[0] + got[1] + got[2] + got[3]
+	for i := range got {
+		if got[i] < need[i] {
+			r.flags |= fStale
+			note("stale delivery", C.stale.Add(1), "id=%d tag=%d got=%d required=%d", id, i, got[i], need[i])
+			return false, false
+		}
+	}
+	if r.flags&fXkeyLeak == 0 {
+		r.flags |= fOK
+		C.ok.Add(1)
+		return true, false
+	}
+	return false, false
+}
+
+// purgeUnversioned sends a purge for a synthetic tag that no object carries,
+// skipping origin /bump and /ack while still retrying HTTP 503 up to -purge-timeout.
+func (h *hconn) purgeUnversioned(tag string, r *rec) {
+	req := []byte("PURGE / HTTP/1.1\r\nHost: bench\r\nX-Purge-Tag: " + tag + "\r\n\r\n")
+	r.sent = time.Now().UnixNano()
+	deadline := time.Now().Add(*purgeTimeout)
+	var rp reply
+	var err error
+	for {
+		rp, err = h.do(req, time.Until(deadline))
+		if err != nil || rp.status != 503 || time.Now().Add(100*time.Millisecond).After(deadline) {
+			break
+		}
+		r.retries++
+		C.purgeRetries.Add(1)
+		time.Sleep(100 * time.Millisecond)
+	}
+	r.done = time.Now().UnixNano()
+	r.status = int16(rp.status)
+	r.obs = uint32(max(rp.purged, 0))
+	if err != nil || rp.status != 200 {
+		note("synthetic purge failed", C.purgeFail.Add(1), "tag=%s status=%d err=%v", tag, rp.status, err)
+		return
+	}
+	if *expectPurged && rp.purged != 0 {
+		r.flags |= fPurgeCount
+		note("synthetic purge count", C.purgeCount.Add(1), "tag=%s purged=%d expected=0", tag, rp.purged)
+		C.purgeFail.Add(1)
+		return
+	}
+	r.flags |= fOK
+	C.ok.Add(1)
+}
+
 // purge advances the tag's version at the origin, sends the purge and
 // records the acknowledgement. A 503 is retried every 100 ms until
 // -purge-timeout; the record's times start at the first attempt.
@@ -885,6 +1001,43 @@ func idsOf(spec string) []int32 {
 			a = a[:min(atoi(p[2]), len(a))]
 		}
 		return a
+	case "class-range", "notclass-range":
+		c := uint8(parseClass(p[1]))
+		lo, hi := max(atoi(p[2]), 0), min(atoi(p[3]), N)
+		a := []int32{}
+		for id := lo; id < hi; id++ {
+			if (classOf(id) == c) == (p[0] == "class-range") {
+				a = append(a, int32(id))
+			}
+		}
+		a = shuffle(a)
+		if len(p) > 4 {
+			a = a[:min(atoi(p[4]), len(a))]
+		}
+		return a
+	case "cohort-groups":
+		// Deterministic label-independent cohort of G whole groups of class cXX,
+		// so warm-up, paced, and closed phases share the exact same key set.
+		c := uint8(parseClass(p[1]))
+		gWant := atoi(p[2])
+		groups := []int{}
+		for g := 0; g < len(groupCov); g++ {
+			if groupCov[g] == c && g*10+9 < N {
+				groups = append(groups, g)
+			}
+		}
+		cr := rand.New(rand.NewSource(streamSeed("cohort/" + spec)))
+		cr.Shuffle(len(groups), func(i, j int) { groups[i], groups[j] = groups[j], groups[i] })
+		if gWant < len(groups) {
+			groups = groups[:gWant]
+		}
+		a := make([]int32, 0, len(groups)*10)
+		for _, g := range groups {
+			for id := g * 10; id < g*10+10; id++ {
+				a = append(a, int32(id))
+			}
+		}
+		return a
 	case "groups":
 		// The keys of the groups a paced run's -mix-offset range purged.
 		order := groupOrder()
@@ -912,24 +1065,35 @@ func groupOrder() []int {
 	return order
 }
 
-// carriers lists the ids carrying a tag.
+// carriers lists the ids carrying a tag, bounded by -carriers-limit when set.
 func carriers(tag string) []int32 {
+	lim := N
+	if *carriersLimit > 0 && *carriersLimit < lim {
+		lim = *carriersLimit
+	}
 	a := []int32{}
 	switch {
 	case tag == "site":
-		return idsOf("all")
+		a = make([]int32, lim)
+		for i := 0; i < lim; i++ {
+			a[i] = int32(i)
+		}
+		return a
 	case tag[0] == 'u':
 		x, _ := parseDigits([]byte(tag[1:]))
-		return append(a, int32(x))
+		if int(x) < lim {
+			return append(a, int32(x))
+		}
+		return a
 	case tag[0] == 'g':
 		x, _ := parseDigits([]byte(tag[1:]))
-		for id := int(x) * 10; id < int(x)*10+10 && id < N; id++ {
+		for id := int(x) * 10; id < int(x)*10+10 && id < lim; id++ {
 			a = append(a, int32(id))
 		}
 		return a
 	}
 	c := uint8(parseClass(tag))
-	for id := 0; id < N; id++ {
+	for id := 0; id < lim; id++ {
 		if classOf(id) == c {
 			a = append(a, int32(id))
 		}
@@ -1189,11 +1353,19 @@ func runPaced(sum map[string]any) [][]rec {
 	interval := float64(time.Second) / *rate
 	nslots := int(math.Floor(end.Sub(start).Seconds() * *rate))
 	r := rand.New(rand.NewSource(streamSeed(*label + "/reads")))
+	var cohort []int32
+	if strings.HasPrefix(*set, "cohort-groups:") {
+		cohort = idsOf(*set)
+		sum["cohort_size"], sum["cohort_sha256"] = len(cohort), hashIDs(cohort)
+	}
 	stream := make([]int32, nslots)
 	for k := range stream {
-		if *set == "hot" {
+		switch {
+		case *set == "hot":
 			stream[k] = hot[r.Intn(len(hot))]
-		} else {
+		case cohort != nil:
+			stream[k] = cohort[r.Intn(len(cohort))]
+		default:
 			stream[k] = int32(r.Intn(N))
 		}
 	}
@@ -1221,8 +1393,14 @@ func runPaced(sum map[string]any) [][]rec {
 		// are prepared now, so the purge leaves at its scheduled time and
 		// the time it was sent is time zero of the purge timeline.
 		c := parseClass(*covPurge)
+		var covIDs []int32
+		if *carriersLimit > 0 {
+			covIDs = carriers(covName[c])
+		} else {
+			covIDs = idsOf("class:" + covName[c])
+		}
 		jobs = append(jobs, sideJob{at: epoch(*covPurgeAt), kind: kCovPurge, class: c,
-			ids: idsOf("class:" + covName[c]), version: bump(covName[c])})
+			ids: covIDs, version: bump(covName[c])})
 	}
 
 	nw := *workers
@@ -1342,7 +1520,7 @@ func runPaced(sum map[string]any) [][]rec {
 					sum["cov_purge"] = map[string]any{"tag": covName[j.class], "keys": len(ids), "keys_sha256": hashIDs(ids),
 						"sched_ns": x.sched, "sent_ns": x.sent, "ack_ns": x.done, "status": x.status, "retries": x.retries,
 						"purged": x.obs, "ok": x.flags&fOK != 0}
-					if x.flags&fOK != 0 {
+					if x.flags&fOK != 0 && !*noRefill {
 						refillWG.Add(len(ids))
 						for _, id := range ids {
 							refills <- slot{sched: x.done, id: id}
@@ -1360,6 +1538,19 @@ func runPaced(sum map[string]any) [][]rec {
 		close(side)
 	}()
 
+	var stopNow atomic.Bool
+	if *stopFile != "" {
+		go func() {
+			for !stopNow.Load() {
+				if _, err := os.Stat(*stopFile); err == nil {
+					stopNow.Store(true)
+					return
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+		}()
+	}
+
 	// The pacer never sends a slot early. If the pacer itself falls behind,
 	// it hands out the overdue slots as fast as it can, so they leave close
 	// together; each is flagged late, and a phase with more than 1% late
@@ -1368,14 +1559,19 @@ func runPaced(sum map[string]any) [][]rec {
 	time.Sleep(time.Until(start))
 	s0 := start.UnixNano()
 	var grown, waited int64
+	actualEnd := end
 	for k := 0; k < nslots; k++ {
+		if stopNow.Load() {
+			actualEnd = time.Now()
+			break
+		}
 		t := s0 + int64(float64(k)*interval)
 		// Go's timers wake up to about a millisecond late, which would show
 		// as lateness on every slot; the last stretch before a slot yields
 		// instead of sleeping.
 		for {
 			d := t - time.Now().UnixNano()
-			if d <= 0 {
+			if d <= 0 || stopNow.Load() {
 				break
 			}
 			if d > 2e6 {
@@ -1383,6 +1579,10 @@ func runPaced(sum map[string]any) [][]rec {
 			} else {
 				runtime.Gosched()
 			}
+		}
+		if stopNow.Load() {
+			actualEnd = time.Now()
+			break
 		}
 		pw := takeIdle()
 		switch {
@@ -1402,6 +1602,7 @@ func runPaced(sum map[string]any) [][]rec {
 		}
 		pw.ch <- slot{sched: t, id: stream[k]}
 	}
+	stopNow.Store(true)
 	for _, pw := range pool {
 		close(pw.ch)
 	}
@@ -1413,6 +1614,9 @@ func runPaced(sum map[string]any) [][]rec {
 	// until the waits above, and a reallocation here would lose them.
 	recs = append(recs, readRecs...)
 	sum["read_workers_added"], sum["read_workers_at_end"], sum["slots_waited_for_worker"] = grown, len(pool), waited
+	if *stopFile != "" {
+		sum["actual_end"] = float64(actualEnd.UnixNano()) / 1e9
+	}
 
 	// Measured-window read summary, from schedule and from send.
 	var fromSched, fromSend []int64
@@ -1445,7 +1649,7 @@ func runPaced(sum map[string]any) [][]rec {
 	// more than -late-ms after their time.
 	valid := missed == 0 && failed == 0 && waited == 0 && C.stale.Load() == 0 && lateN*100 <= offered
 	sum["measured"] = map[string]any{"offered": offered, "missed": missed, "late": lateN, "failed": failed, "valid": valid,
-		"seconds": end.Sub(measure).Seconds(), "from_schedule": percentiles(fromSched), "from_send": percentiles(fromSend)}
+		"seconds": actualEnd.Sub(measure).Seconds(), "from_schedule": percentiles(fromSched), "from_send": percentiles(fromSend)}
 	return recs
 }
 
@@ -1492,8 +1696,201 @@ func runPurge(sum map[string]any) [][]rec {
 	return append(recs, rs...)
 }
 
+func runPurgeSynthetic(sum map[string]any) [][]rec {
+	count := *synthCount
+	prefix := *synthPrefix
+	var next atomic.Int64
+	recs := make([][]rec, *workers)
+	lat := make([][]int64, *workers)
+	began := time.Now()
+	var wg sync.WaitGroup
+	for w := 0; w < *workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			h := newConn()
+			var buf [24]byte
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= count {
+					return
+				}
+				tag := string(appendDigits(append(buf[:0], prefix...), uint64(i), 8))
+				x := rec{kind: kCovPurge, id: int32(i)}
+				x.sched = time.Now().UnixNano()
+				h.purgeUnversioned(tag, &x)
+				recs[w] = append(recs[w], x)
+				if x.flags&fOK != 0 {
+					lat[w] = append(lat[w], x.done-x.sent)
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	elapsed := time.Since(began).Seconds()
+	all := make([]int64, 0, count)
+	for _, l := range lat {
+		all = append(all, l...)
+	}
+	sum["synthetic_count"], sum["prefix"] = count, prefix
+	if elapsed > 0 {
+		sum["purges_per_s"] = float64(len(all)) / elapsed
+	}
+	sum["latency"] = percentiles(all)
+	return recs
+}
+
+func runPurgeClassGroups(sum map[string]any) [][]rec {
+	c := uint8(parseClass(*purgeClassGrp))
+	lim := N
+	if *carriersLimit > 0 && *carriersLimit < lim {
+		lim = *carriersLimit
+	}
+	groups := []int{}
+	affected := []int32{}
+	for g := 0; g < len(groupCov) && g*10 < lim; g++ {
+		if groupCov[g] == c {
+			groups = append(groups, g)
+			for id := g * 10; id < g*10+10 && id < lim; id++ {
+				affected = append(affected, int32(id))
+			}
+		}
+	}
+	var next atomic.Int64
+	recs := make([][]rec, *workers)
+	plat := make([][]int64, *workers)
+	began := time.Now()
+	var wg sync.WaitGroup
+	for w := 0; w < *workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			h := newConn()
+			var buf [16]byte
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= len(groups) {
+					return
+				}
+				g := groups[i]
+				expect := min(lim, g*10+10) - g*10
+				tag := string(appendDigits(append(buf[:0], 'g'), uint64(g), 7))
+				x := rec{kind: kGroupPurge, id: int32(g)}
+				x.sched = time.Now().UnixNano()
+				h.purge(tag, expect, &x)
+				recs[w] = append(recs[w], x)
+				if x.flags&fOK != 0 {
+					plat[w] = append(plat[w], x.done-x.sent)
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	purgeSecs := time.Since(began).Seconds()
+	allP := make([]int64, 0, len(groups))
+	for _, l := range plat {
+		allP = append(allP, l...)
+	}
+	sum["class"], sum["groups"], sum["affected"] = *purgeClassGrp, len(groups), len(affected)
+	sum["purge_seconds"] = purgeSecs
+	if purgeSecs > 0 {
+		sum["purges_per_s"] = float64(len(allP)) / purgeSecs
+	}
+	sum["purge_latency"] = percentiles(allP)
+	if *noRefill {
+		return recs
+	}
+	rr := rand.New(rand.NewSource(streamSeed(*label + "/refill")))
+	rr.Shuffle(len(affected), func(i, j int) { affected[i], affected[j] = affected[j], affected[i] })
+	next.Store(0)
+	rs := make([][]rec, *workers)
+	rlat := make([][]int64, *workers)
+	rbegan := time.Now()
+	for w := 0; w < *workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			h := newConn()
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= len(affected) {
+					return
+				}
+				x := rec{kind: kRefill, sched: time.Now().UnixNano()}
+				h.getID(int(affected[i]), &x)
+				rs[w] = append(rs[w], x)
+				if x.flags&fOK != 0 {
+					rlat[w] = append(rlat[w], x.done-x.sent)
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	refillSecs := time.Since(rbegan).Seconds()
+	allR := make([]int64, 0, len(affected))
+	for _, l := range rlat {
+		allR = append(allR, l...)
+	}
+	sum["refill_seconds"] = refillSecs
+	if refillSecs > 0 {
+		sum["refill_rate_per_s"] = float64(len(allR)) / refillSecs
+	}
+	sum["refill_latency"] = percentiles(allR)
+	return append(recs, rs...)
+}
+
+func runProbeRetention(sum map[string]any) [][]rec {
+	ids := idsOf(*set)
+	sum["set"], sum["ids"], sum["ids_sha256"] = *set, len(ids), hashIDs(ids)
+	var next, hits, misses atomic.Int64
+	recs := make([][]rec, *workers)
+	lat := make([][]int64, *workers)
+	var wg sync.WaitGroup
+	for w := 0; w < *workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			h := newConn()
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= len(ids) {
+					return
+				}
+				r := rec{kind: kProbe}
+				hit, miss := h.probeID(int(ids[i]), &r)
+				r.sched = r.sent
+				recs[w] = append(recs[w], r)
+				if hit {
+					hits.Add(1)
+					lat[w] = append(lat[w], r.done-r.sent)
+				} else if miss {
+					misses.Add(1)
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	all := []int64{}
+	for _, l := range lat {
+		all = append(all, l...)
+	}
+	hN, mN := hits.Load(), misses.Load()
+	sum["hits"], sum["misses"] = hN, mN
+	if len(ids) > 0 {
+		sum["hit_pct"] = 100.0 * float64(hN) / float64(len(ids))
+	}
+	sum["latency"] = percentiles(all)
+	return recs
+}
+
 func runClosed(sum map[string]any) [][]rec {
 	start, measure, end := epoch(*startAt), epoch(*measureFrom), epoch(*endAt)
+	var cohort []int32
+	if strings.HasPrefix(*set, "cohort-groups:") {
+		cohort = idsOf(*set)
+		sum["cohort_size"], sum["cohort_sha256"] = len(cohort), hashIDs(cohort)
+	}
+	sum["set"] = *set
 	recs := make([][]rec, *workers)
 	time.Sleep(time.Until(start))
 	var wg sync.WaitGroup
@@ -1506,9 +1903,14 @@ func runClosed(sum map[string]any) [][]rec {
 			h := newConn()
 			ids := []int32{}
 			for time.Now().Before(end) {
-				id := int32(r.Intn(N))
-				if *set == "hot" {
+				var id int32
+				switch {
+				case *set == "hot":
 					id = hot[r.Intn(len(hot))]
+				case cohort != nil:
+					id = cohort[r.Intn(len(cohort))]
+				default:
+					id = int32(r.Intn(N))
 				}
 				ids = append(ids, id)
 				x := rec{kind: kClosed}
@@ -1591,6 +1993,13 @@ func main() {
 			}
 			os.WriteFile(*idsOut, []byte(b.String()), 0o644)
 		}
+		if *groupCovOut != "" {
+			buf := make([]byte, len(groupCov))
+			for i, c := range groupCov {
+				buf[i] = '0' + c
+			}
+			os.WriteFile(*groupCovOut, buf, 0o644)
+		}
 		json.NewEncoder(os.Stdout).Encode(sum)
 		return
 	}
@@ -1610,6 +2019,12 @@ func main() {
 		recs = runClosed(sum)
 	case "purge":
 		recs = runPurge(sum)
+	case "purge-synthetic":
+		recs = runPurgeSynthetic(sum)
+	case "purge-class-groups":
+		recs = runPurgeClassGroups(sum)
+	case "probe-retention":
+		recs = runProbeRetention(sum)
 	default:
 		panic("unknown action " + *action)
 	}

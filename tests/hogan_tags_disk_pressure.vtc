@@ -169,11 +169,6 @@ vinyl v1 -expect HOGAN.hogan.g_objects == 3
 vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
 vinyl v1 -expect HOGAN.hogan.c_persist_fail == 0
 vinyl v1 -stop
-# The store ran with the default walk= setting (kill, or the walker suite's),
-# which the ledger check must be told: with walk=on, late's entry may have
-# been retired.
 shell {
-	walk=$HOGAN_WALK_SUITE
-	test -n "$walk" || walk=kill
-	python3 -I ${testdir}/hogan_cap_ledger.py ${tmpdir}/hogan.db ${tmpdir}/disk-ledger.jsonl disk $walk
+	python3 -I ${testdir}/hogan_cap_ledger.py ${tmpdir}/hogan.db ${tmpdir}/disk-ledger.jsonl disk
 }

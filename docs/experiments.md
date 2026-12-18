@@ -24,7 +24,7 @@ The reserve that [`disk=`](storage-limits.md#limiting-disk-use) keeps free is ca
 
 The supported settings `small_memtable_div=`, `flush_threads=` and `read_filter=` are described in the [storage options](../README.md#options). Measure changes with your workload, keeping the memory budget and storage configuration explicit.
 
-When one of the buffers of `meta`, `fixed` or `tag_gen` is full and the one before it is still waiting for the single flush thread, which is busy with a body buffer, RocksDB stops all writes until that flush is done. A second flush thread takes the small buffer at once. Filters are written for every column family except in files of the last level: most reads of an object that exists find its key there, where a filter would only cost memory, and the filters that help are those of the newer files such a read has to pass first. Files written before a change of `read_filter=` keep what they have until a compaction rewrites them.
+When one of the buffers of `meta`, `fixed` or `tag_gen` is full and the one before it is still waiting for the single flush thread, which is busy with a body buffer, RocksDB stops all writes until that flush is done. A second flush thread takes the small buffer at once. For object families (`default`, `meta`, `fixed` and `body`), filters are omitted from files of the last level because most reads of an existing object find its key there; `tag_gen` keeps filters on its last level too because exact checks frequently miss for tags that have never been purged. Files written before a change of `read_filter=` keep what they have until a compaction rewrites them.
 
 ## Running the test suite with other values
 

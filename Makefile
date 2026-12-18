@@ -79,23 +79,6 @@ ifeq ($(HOGAN_DEBUG),1)
 DEBUG_DEFS	:= -DHOGAN_DEBUG
 endif
 
-# HOGAN_WALK_SUITE=off, count, kill or on builds hogan for running the
-# whole test suite with that walk= default in every store with tags=, a
-# short gap between passes and a purge history table that starts at 4
-# slots. For testing only; see scripts/docker-test.sh.
-ifeq ($(HOGAN_WALK_SUITE),off)
-DEBUG_DEFS	+= -DHOGAN_WALK_SUITE=HOGAN_WALK_OFF
-endif
-ifeq ($(HOGAN_WALK_SUITE),count)
-DEBUG_DEFS	+= -DHOGAN_WALK_SUITE=HOGAN_WALK_COUNT
-endif
-ifeq ($(HOGAN_WALK_SUITE),kill)
-DEBUG_DEFS	+= -DHOGAN_WALK_SUITE=HOGAN_WALK_KILL
-endif
-ifeq ($(HOGAN_WALK_SUITE),on)
-DEBUG_DEFS	+= -DHOGAN_WALK_SUITE=HOGAN_WALK_ON
-endif
-
 # HOGAN_EXPERIMENT_SUITE=<options> builds hogan for running the test suite
 # with those RocksDB tuning options (docs/experiments.md), comma-separated,
 # as the defaults of every store. For testing only; see
@@ -113,7 +96,7 @@ ALL_CFLAGS	:= $(CFLAGS) $(DEBUG_DEFS) -std=gnu11 -fPIC -pthread \
 # runtime is named here; it stays a shared library.
 LDLIBS		:= $(ROCKSDB)/lib/librocksdb.a $(BUILT_LIBS) -lstdc++ -lm
 
-OBJS		:= $(BUILDDIR)/hogan_storage.o $(BUILDDIR)/hogan_tags.o $(BUILDDIR)/hogan_generations.o $(BUILDDIR)/hogan_vary.o $(BUILDDIR)/VSC_hogan.o
+OBJS		:= $(BUILDDIR)/hogan_storage.o $(BUILDDIR)/hogan_tags.o $(BUILDDIR)/hogan_generations.o $(BUILDDIR)/hogan_tag_filter.o $(BUILDDIR)/hogan_vary.o $(BUILDDIR)/VSC_hogan.o
 
 # Rebuild when the compiler, flags, Vinyl tree or RocksDB directory change.
 # A library built against another Vinyl tree would load and then misbehave,
@@ -143,10 +126,11 @@ $(BUILDDIR)/VSC_hogan.c $(BUILDDIR)/VSC_hogan.h: \
 
 $(BUILDDIR)/hogan_storage.o: $(HOGAN_SRCDIR)src/hogan_storage.c \
 	$(HOGAN_SRCDIR)src/hogan_api.h $(HOGAN_SRCDIR)src/hogan_tags.h \
+	$(HOGAN_SRCDIR)src/hogan_generations.h $(HOGAN_SRCDIR)src/hogan_tag_filter.h \
 	$(HOGAN_SRCDIR)src/hogan_vary.h $(HOGAN_SRCDIR)src/hogan_codec.inc \
 	$(HOGAN_SRCDIR)src/hogan_files.inc $(HOGAN_SRCDIR)src/hogan_disk.inc \
 	$(HOGAN_SRCDIR)src/hogan_options.inc $(HOGAN_SRCDIR)src/hogan_purge.inc \
-	$(HOGAN_SRCDIR)src/hogan_stale.inc $(HOGAN_SRCDIR)src/hogan_walk.inc \
+	$(HOGAN_SRCDIR)src/hogan_stale.inc \
     $(BUILDDIR)/VSC_hogan.h $(FLAGS_STAMP)
 	$(CC) $(ALL_CFLAGS) -c -o $@ $<
 
@@ -156,6 +140,11 @@ $(BUILDDIR)/hogan_tags.o: $(HOGAN_SRCDIR)src/hogan_tags.c \
 
 $(BUILDDIR)/hogan_generations.o: $(HOGAN_SRCDIR)src/hogan_generations.c \
     $(HOGAN_SRCDIR)src/hogan_generations.h $(HOGAN_SRCDIR)src/hogan_tags.h \
+    $(FLAGS_STAMP)
+	$(CC) $(ALL_CFLAGS) -c -o $@ $<
+
+$(BUILDDIR)/hogan_tag_filter.o: $(HOGAN_SRCDIR)src/hogan_tag_filter.c \
+    $(HOGAN_SRCDIR)src/hogan_tag_filter.h $(HOGAN_SRCDIR)src/hogan_generations.h \
     $(FLAGS_STAMP)
 	$(CC) $(ALL_CFLAGS) -c -o $@ $<
 

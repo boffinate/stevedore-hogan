@@ -6,7 +6,6 @@ struct hogan_stale_memo {
 	const struct objcore *oc;
 	uint64_t	      id;
 	uint64_t	      purge_counter;
-	uint64_t	      floor;
 	unsigned	      magic;
 #define HOGAN_STALE_MEMO_MAGIC 0x30547a91
 	int result;
@@ -22,8 +21,8 @@ static void hogan_stale_unref(const struct vrt_ctx *ctx, struct objcore **oc)
 /* Return a request-local answer only while its object is still selectable and
  * the full published purge view is unchanged. next_id cannot certify this:
  * ordinary saves advance it without changing which cached verdict is valid. */
-static int hogan_stale_memo_get(const struct vrt_ctx *ctx, const struct objcore *oc,
-    uint64_t counter, uint64_t floor, int *result)
+static int hogan_stale_memo_get(
+    const struct vrt_ctx *ctx, const struct objcore *oc, uint64_t counter, int *result)
 {
 	struct vmod_priv	*priv;
 	struct hogan_stale_memo *memo;
@@ -33,14 +32,14 @@ static int hogan_stale_memo_get(const struct vrt_ctx *ctx, const struct objcore 
 		return 0;
 	CAST_OBJ_NOTNULL(memo, priv->priv, HOGAN_STALE_MEMO_MAGIC);
 	if (memo->oc != oc || memo->id != hogan_ho(oc)->id || (oc->flags & OC_F_DYING) ||
-	    memo->purge_counter != counter || memo->floor != floor)
+	    memo->purge_counter != counter)
 		return 0;
 	*result = memo->result;
 	return 1;
 }
 
-static void hogan_stale_memo_put(const struct vrt_ctx *ctx, const struct objcore *oc,
-    uint64_t counter, uint64_t floor, int result)
+static void hogan_stale_memo_put(
+    const struct vrt_ctx *ctx, const struct objcore *oc, uint64_t counter, int result)
 {
 	struct vmod_priv	*priv;
 	struct hogan_stale_memo *memo;
@@ -60,7 +59,6 @@ static void hogan_stale_memo_put(const struct vrt_ctx *ctx, const struct objcore
 	memo->oc = oc;
 	memo->id = hogan_ho(oc)->id;
 	memo->purge_counter = counter;
-	memo->floor = floor;
 	memo->result = result;
 }
 
@@ -187,24 +185,55 @@ static int hogan_stale_unstubbed(const struct vrt_ctx *ctx, struct objcore *oc)
 	return hogan_stale_gap(ctx, oc, (flags & OC_F_DYING) != 0);
 }
 
+static inline int hogan_stale_dying(
+    const struct hogan_sc *sc, const struct objcore *oc, const struct hogan_obj *ho)
+{
+
+	return (oc->flags & OC_F_DYING) != 0 && !(hogan_closing(sc) && hogan_unsaved_expired(ho));
+}
+
+static int hogan_stale_finish(const struct vrt_ctx *ctx, struct hogan_sc *sc, struct objcore *oc,
+    const struct hogan_obj *ho, struct objcore **held, uint64_t id, uint64_t counter,
+    enum hogan_tag_verdict tv, int uncertain, int startup)
+{
+	int stale;
+
+	stale = (tv != HTG_FRESH) || hogan_stale_dying(sc, oc, ho) || hogan_ho(oc)->id != id;
+	if (uncertain)
+		HSTAT_ADD(sc, c_tag_stale_uncertain, 1);
+	else if (startup)
+		HSTAT_ADD(sc, c_tag_stale_startup, 1);
+	else if (tv == HTG_UNAVAILABLE)
+		HSTAT_ADD(sc, c_tag_stale_read_fail, 1);
+	else if (tv == HTG_STALE)
+		HSTAT_ADD(sc, c_tag_stale_generation, 1);
+	if (stale)
+		HSH_Kill(oc);
+	if (tv != HTG_UNAVAILABLE && !stale)
+		hogan_stale_memo_put(ctx, oc, counter, 0);
+	else if (tv == HTG_STALE)
+		hogan_stale_memo_put(ctx, oc, counter, 1);
+	hogan_stale_unref(ctx, held);
+	return stale;
+}
+
 int hogan_tag_stale(const struct vrt_ctx *ctx)
 {
 	struct objcore		 *oc, *held;
 	struct hogan_sc		 *sc;
 	struct hogan_obj	 *ho;
-	struct hogan_res	 *res;
 	struct hogan_tag_pending *pending;
 	struct hogan_fixed	  fixed;
 	rocksdb_perfcontext_t	 *perf;
 	struct hg_digest	  res_stack[16];
 	struct hg_digest	 *res_heap = NULL;
 	const struct hg_digest	 *digests;
-	uint64_t		  floor, counter, id;
+	uint64_t		  counter, id;
 	uint64_t		  block_reads;
 	size_t			  len;
 	char			 *value, *err = NULL;
 	unsigned		  n, res_n = 0, want_n = 0;
-	int			  stale, result, uncertain, startup;
+	int			  result, uncertain, startup;
 	char			  key[8];
 
 	if (ctx == NULL)
@@ -237,7 +266,7 @@ int hogan_tag_stale(const struct vrt_ctx *ctx)
 	if (ctx->method == VCL_MET_DELIVER && hogan_stale_body_on_disk(ho) &&
 	    hogan_stale_sends_body(ctx->req, oc) && hogan_stale_body(ctx->req->wrk, oc))
 		return 1;
-	if (sc->cfg.tags_header == NULL || sc->tags.gen == NULL)
+	if (sc->cfg.tags_header == NULL)
 		return 0;
 	HSTAT_ADD(sc, c_tag_stale, 1);
 	/* A dying object is stale, except one that hogan_bocdone() expired
@@ -250,9 +279,9 @@ int hogan_tag_stale(const struct vrt_ctx *ctx)
 	 * reason, a purge among them, is stale like any other. A URL purge
 	 * that comes after hogan's own kill finds the object dying and
 	 * leaves no trace, so it is not seen here. */
-	if ((oc->flags & OC_F_DYING) && !(hogan_closing(sc) && hogan_unsaved_expired(ho)))
+	if (hogan_stale_dying(sc, oc, ho))
 		return 1;
-	/* Take the extra lifetime reference before tag_view_mtx: publication can
+	/* Take the extra lifetime reference before tags.view_mtx: publication can
 	 * reach that mutex while holding an object lock. */
 	HSH_Ref(oc);
 	held = oc;
@@ -273,110 +302,99 @@ int hogan_tag_stale(const struct vrt_ctx *ctx)
 		hogan_stale_unref(ctx, &held);
 		return 1;
 	}
-	floor = hg_map_floor(sc->tags.gen);
 	counter = sc->tags.epoch;
-	if (hogan_stale_memo_get(ctx, oc, counter, floor, &result)) {
+	if (hogan_stale_memo_get(ctx, oc, counter, &result)) {
 		PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));
 		HSTAT_ADD(sc, c_tag_stale_memo, 1);
 		hogan_stale_unref(ctx, &held);
 		return result;
 	}
 	id = ho->id;
-	if (id < floor || id == 0) {
+	if (id == 0) {
 		PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));
-		HSTAT_ADD(sc, c_tag_stale_floor, 1);
+		HSTAT_ADD(sc, c_tag_stale_bad_record, 1);
 		HSH_Kill(oc);
 		hogan_stale_unref(ctx, &held);
 		return 1;
 	}
-	/* The floor precedes this shortcut: an untagged record below a forced
-	 * floor is deliberately no longer safe to serve. */
 	if (!(hogan_flags(ho) & HO_F_TAGGED)) {
 		PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));
 		HSTAT_ADD(sc, c_tag_stale_skip, 1);
-		hogan_stale_memo_put(ctx, oc, counter, floor, 0);
+		hogan_stale_memo_put(ctx, oc, counter, 0);
 		hogan_stale_unref(ctx, &held);
 		return 0;
 	}
 	if (id > sc->tags.gen_high) {
 		PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));
 		HSTAT_ADD(sc, c_tag_stale_skip, 1);
-		hogan_stale_memo_put(ctx, oc, counter, floor, 0);
+		hogan_stale_memo_put(ctx, oc, counter, 0);
 		hogan_stale_unref(ctx, &held);
 		return 0;
 	}
+	/* Copy pending set digests while tags.view_mtx holds pending valid so no
+	 * RocksDB cf_tag_gen lookup runs under any lock. */
 	pending = hogan_tag_pending_find_locked(sc, id);
 	if (pending != NULL) {
-		stale = hogan_tag_set_stale_locked(sc, id, pending->set);
-		counter = sc->tags.epoch;
-		floor = hg_map_floor(sc->tags.gen);
-		PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));
-		if (stale)
-			HSTAT_ADD(sc, c_tag_stale_generation, 1);
-		if (stale)
-			HSH_Kill(oc);
-		HSTAT_ADD(sc, c_tag_stale_queued, 1);
-		hogan_stale_memo_put(ctx, oc, counter, floor, stale);
-		hogan_stale_unref(ctx, &held);
-		return stale;
-	}
-	PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));
-
-	/* Read resident digests under res_mtx (never nested with tag_view_mtx)
-	 * so resident hits skip cf_fixed while staying safe against eviction. */
-	digests = NULL;
-	PTOK(pthread_mutex_lock(&sc->res_mtx));
-	res = hogan_res_of(oc);
-	if (res != NULL && res->digests != NULL && res->ndigests > 0) {
-		if (res->ndigests <= 16) {
-			res_n = res->ndigests;
-			memcpy(res_stack, res->digests, res_n * sizeof res_stack[0]);
+		unsigned pn = pending->set->n;
+		digests = NULL;
+		if (pn <= 16) {
+			res_n = pn;
+			for (unsigned pi = 0; pi < pn; pi++)
+				hg_digest_tag(pending->set->tag[pi].ptr, pending->set->tag[pi].len,
+				    &res_stack[pi]);
 			digests = res_stack;
 		} else {
-			want_n = res->ndigests;
+			want_n = pn;
 		}
-	}
-	PTOK(pthread_mutex_unlock(&sc->res_mtx));
-	if (digests == NULL && want_n > 0) {
-		res_heap = malloc((size_t)want_n * sizeof *res_heap);
-		if (res_heap != NULL) {
-			PTOK(pthread_mutex_lock(&sc->res_mtx));
-			res = hogan_res_of(oc);
-			if (res != NULL && res->digests != NULL && res->ndigests == want_n) {
-				res_n = want_n;
-				memcpy(res_heap, res->digests, res_n * sizeof *res_heap);
-				digests = res_heap;
-			}
-			PTOK(pthread_mutex_unlock(&sc->res_mtx));
-			if (digests == NULL) {
-				free(res_heap);
-				res_heap = NULL;
-			}
-		}
-	}
-	if (digests != NULL) {
-		HSTAT_ADD(sc, c_tag_stale_resident, 1);
-		PTOK(pthread_mutex_lock(&sc->tags.view_mtx));
-		uncertain = sc->tags.uncertain;
-		startup = sc->tags.startup_unready;
-		stale = uncertain || startup || (oc->flags & OC_F_DYING) != 0 ||
-		    hogan_ho(oc)->id != id ||
-		    hogan_tag_digests_stale_locked(sc, id, digests, res_n);
-		counter = sc->tags.epoch;
-		floor = hg_map_floor(sc->tags.gen);
 		PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));
+		if (digests == NULL && want_n > 0) {
+			res_heap = malloc((size_t)want_n * sizeof *res_heap);
+			if (res_heap != NULL) {
+				PTOK(pthread_mutex_lock(&sc->tags.view_mtx));
+				pending = hogan_tag_pending_find_locked(sc, id);
+				if (pending != NULL && pending->set->n == want_n) {
+					res_n = want_n;
+					for (unsigned pi = 0; pi < want_n; pi++)
+						hg_digest_tag(pending->set->tag[pi].ptr,
+						    pending->set->tag[pi].len, &res_heap[pi]);
+					digests = res_heap;
+				}
+				PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));
+				if (digests == NULL) {
+					free(res_heap);
+					res_heap = NULL;
+				}
+			} else {
+				HSTAT_ADD(sc, c_tag_stale_read_fail, 1);
+				HSH_Kill(oc);
+				hogan_stale_unref(ctx, &held);
+				return 1;
+			}
+		}
+		if (digests != NULL) {
+			enum hogan_tag_verdict tv;
+
+			HSTAT_ADD(sc, c_tag_stale_queued, 1);
+			tv = hogan_tag_digests_check(
+			    sc, id, digests, res_n, &counter, NULL, &uncertain, &startup, 0);
+			free(res_heap);
+			return hogan_stale_finish(
+			    ctx, sc, oc, ho, &held, id, counter, tv, uncertain, startup);
+		}
+		want_n = 0;
+	} else {
+		PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));
+	}
+
+	if (hogan_res_copy_digests(sc, oc, res_stack, 16, &digests, &res_heap, &res_n)) {
+		enum hogan_tag_verdict tv;
+
+		HSTAT_ADD(sc, c_tag_stale_resident, 1);
+		tv = hogan_tag_digests_check(
+		    sc, id, digests, res_n, &counter, NULL, &uncertain, &startup, 0);
 		free(res_heap);
-		if (uncertain)
-			HSTAT_ADD(sc, c_tag_stale_uncertain, 1);
-		else if (startup)
-			HSTAT_ADD(sc, c_tag_stale_startup, 1);
-		else if (stale)
-			HSTAT_ADD(sc, c_tag_stale_generation, 1);
-		if (stale)
-			HSH_Kill(oc);
-		hogan_stale_unref(ctx, &held);
-		hogan_stale_memo_put(ctx, oc, counter, floor, stale);
-		return stale;
+		return hogan_stale_finish(
+		    ctx, sc, oc, ho, &held, id, counter, tv, uncertain, startup);
 	}
 
 	hogan_key(id, key);
@@ -434,26 +452,16 @@ int hogan_tag_stale(const struct vrt_ctx *ctx)
 		hogan_stale_unref(ctx, &held);
 		return 1;
 	}
-	PTOK(pthread_mutex_lock(&sc->tags.view_mtx));
-	uncertain = sc->tags.uncertain;
-	startup = sc->tags.startup_unready;
-	stale = uncertain || startup || (oc->flags & OC_F_DYING) != 0 || hogan_ho(oc)->id != id ||
-	    hogan_tag_digests_stale_locked(sc, id, digests, n);
-	counter = sc->tags.epoch;
-	floor = hg_map_floor(sc->tags.gen);
-	PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));
-	if (!stale && !(hogan_flags(ho) & HO_F_STUB))
-		hogan_res_attach_digests(sc, oc, digests, n);
-	rocksdb_free(value);
-	if (uncertain)
-		HSTAT_ADD(sc, c_tag_stale_uncertain, 1);
-	else if (startup)
-		HSTAT_ADD(sc, c_tag_stale_startup, 1);
-	else if (stale)
-		HSTAT_ADD(sc, c_tag_stale_generation, 1);
-	if (stale)
-		HSH_Kill(oc);
-	hogan_stale_unref(ctx, &held);
-	hogan_stale_memo_put(ctx, oc, counter, floor, stale);
-	return stale;
+	{
+		enum hogan_tag_verdict tv;
+
+		tv = hogan_tag_digests_check(
+		    sc, id, digests, n, &counter, NULL, &uncertain, &startup, 0);
+		if (tv == HTG_FRESH && !hogan_stale_dying(sc, oc, ho) && hogan_ho(oc)->id == id &&
+		    !(hogan_flags(ho) & HO_F_STUB))
+			hogan_res_attach_digests(sc, oc, digests, n);
+		rocksdb_free(value);
+		return hogan_stale_finish(
+		    ctx, sc, oc, ho, &held, id, counter, tv, uncertain, startup);
+	}
 }

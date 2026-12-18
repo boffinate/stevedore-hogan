@@ -14,9 +14,7 @@
 # "cachetag" needs HOGAN_CACHETAG_SRC, a libvmod-cachetag checkout, which is
 # copied and built under .work/cachetag-src. HOGAN_LIB overrides the library.
 # RAM is pasted into -shogan=hogan,<dir>,RAM, so hogan options can follow it
-# ("256M,memtable=16M"). MODE hogan runs walk=off, as the figures this load
-# was compared against did, unless RAM sets walk=. MALLOC_ARENA_MAX is
-# passed through when set.
+# ("256M,memtable=16M"). MALLOC_ARENA_MAX is passed through when set.
 # HOGAN_STORAGE=malloc runs the same load on Vinyl's malloc storage with the
 # same size, as a baseline for memory and throughput.
 #
@@ -140,10 +138,7 @@ if [ "$STORAGE" = malloc ]; then
 else
 	SARGS="-E$LIB -shogan=hogan,$D/hogan.db,$RAM"
 	if [ "$MODE" = hogan ]; then
-		case "$RAM" in
-		*walk=*)	SARGS="$SARGS,tags=X-Cache-Tags" ;;
-		*)	SARGS="$SARGS,tags=X-Cache-Tags,walk=off" ;;
-		esac
+		SARGS="$SARGS,tags=X-Cache-Tags"
 	fi
 fi
 # shellcheck disable=SC2086

@@ -16,8 +16,6 @@ import tempfile
 FAMILIES = ('default', 'meta', 'fixed', 'body', 'tag_gen')
 TOKEN = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 MASK = (1 << 64) - 1
-# The store's walk= setting. count deletes nothing, so it is audited as off.
-WALK_MODES = ('off', 'count', 'kill', 'on')
 
 
 def mix(n):
@@ -208,31 +206,8 @@ def fixed_record(value):
     return body_length, attr_length, tags
 
 
-def purged(sql, oid, tags, floor):
-    """Whether the ledger's own purges cover the object, whatever the store
-    kept of its history."""
-    if int.from_bytes(oid, 'big') < floor:
-        return True
-    for tag in tags:
-        row = sql.execute('SELECT generation FROM expected_history WHERE digest=?', (digest(tag),)).fetchone()
-        if row is not None and oid < row[0]:
-            return True
-    return False
-
-
-def audit(store, ledger_path, store_id, walk='off'):
-    """walk is the strongest walk= setting any run of the store used.
-
-    With kill or on, the records of a purged object may be gone. With on,
-    an entry may be gone too, but only where the walker may retire it: it
-    is not the newest, and no object left in the store carries its tag
-    with an ID below its generation, because such an object would be
-    served again once the entry is gone.
-    """
-    if walk not in WALK_MODES:
-        raise ValueError('walk must be one of ' + ', '.join(WALK_MODES))
-    kills, retires = walk in ('kill', 'on'), walk == 'on'
-    result = {'schema': 1, 'store': store_id, 'walk': walk, **store.identity(), 'errors': {}, 'samples': {}}
+def audit(store, ledger_path, store_id):
+    result = {'schema': 1, 'store': store_id, **store.identity(), 'errors': {}, 'samples': {}}
     def problem(kind, detail):
         result['errors'][kind] = result['errors'].get(kind, 0) + 1
         examples = result['samples'].setdefault(kind, [])
@@ -250,9 +225,7 @@ def audit(store, ledger_path, store_id, walk='off'):
                 CREATE TABLE history(digest BLOB PRIMARY KEY, generation BLOB);
                 CREATE TABLE expected_history(digest BLOB PRIMARY KEY, generation BLOB);
                 CREATE TABLE lengths(id BLOB PRIMARY KEY, fixed_body INTEGER, fixed_attr INTEGER, actual_body INTEGER, actual_attr INTEGER);
-                CREATE TABLE carried(digest BLOB, id BLOB, PRIMARY KEY(digest,id));
             ''')
-            tag_names = {}
             sha = hashlib.sha256()
             with open(ledger_path, 'rb') as ledger:
                 first = next(ledger)
@@ -278,7 +251,6 @@ def audit(store, ledger_path, store_id, walk='off'):
                         if not isinstance(tag, str) or not TOKEN.fullmatch(tag):
                             raise ValueError('invalid generation witness tag')
                         generation = object_id(item['generation'])
-                        tag_names[digest(tag)] = tag
                         sql.execute('INSERT INTO expected_history VALUES(?,?)', (digest(tag), generation))
                         continue
                     oid = object_id(item['id'])
@@ -325,14 +297,7 @@ def audit(store, ledger_path, store_id, walk='off'):
                 raise ValueError('history high-water mark does not match retained rows or floor')
             for key, value in sql.execute('SELECT digest,generation FROM history EXCEPT SELECT digest,generation FROM expected_history'):
                 problem('history_mismatch', 'history:' + key.hex() + ':' + value.hex())
-            # Entries the walker may have retired: whether one was still
-            # needed is known only once every fixed record has been read.
-            sql.execute('''CREATE TABLE retired AS SELECT digest,generation FROM expected_history
-                           WHERE ? AND generation != ? AND digest NOT IN (SELECT digest FROM history)''',
-                        (retires, high.to_bytes(8, 'big')))
-            for key, value in sql.execute('''SELECT digest,generation FROM expected_history
-                                             EXCEPT SELECT digest,generation FROM history
-                                             EXCEPT SELECT digest,generation FROM retired'''):
+            for key, value in sql.execute('SELECT digest,generation FROM expected_history EXCEPT SELECT digest,generation FROM history'):
                 problem('history_mismatch', 'expected_history:' + key.hex() + ':' + value.hex())
             result.update(history_rows=history_count, floor=floor, high=high)
             invalidated = retained = 0
@@ -356,7 +321,6 @@ def audit(store, ledger_path, store_id, walk='off'):
                                 problem('fixed_tags_mismatch', int.from_bytes(key, 'big'))
                             stale = int.from_bytes(key, 'big') < floor
                             for tag in packed:
-                                sql.execute('INSERT INTO carried VALUES(?,?)', (tag, key))
                                 row = sql.execute('SELECT generation FROM history WHERE digest=?', (tag,)).fetchone()
                                 stale |= row is not None and key < row[0]
                             invalidated += int(stale)
@@ -373,27 +337,13 @@ def audit(store, ledger_path, store_id, walk='off'):
                                 problem('body_version_mismatch', int.from_bytes(key, 'big'))
                     except ValueError as exc:
                         problem('malformed_primary', family + ':' + key.hex() + ':' + str(exc))
-            history_retired = sql.execute('SELECT count(*) FROM retired').fetchone()[0]
-            for key, value, oid in sql.execute('''SELECT r.digest,r.generation,min(c.id) FROM retired r
-                                                  JOIN carried c ON c.digest=r.digest AND c.id<r.generation
-                                                  GROUP BY r.digest,r.generation'''):
-                history_retired -= 1
-                problem('history_still_needed', 'tag %s generation %d is gone from the history, but object %d on disk '
-                        'carries it below that generation' % (tag_names[key], int.from_bytes(value, 'big'),
-                                                              int.from_bytes(oid, 'big')))
-            purged_absent = 0
-            for oid, tags, count in sql.execute('''SELECT id,tags,(SELECT count(*) FROM primary_rows p WHERE p.id=e.id) AS n
-                                                   FROM expected e WHERE state='retained' AND n != 3'''):
-                if kills and count == 0 and purged(sql, oid, json.loads(tags), expected_floor):
-                    purged_absent += 1
-                else:
-                    problem('missing_primary', int.from_bytes(oid, 'big'))
+            for (oid,) in sql.execute('''SELECT id FROM expected e
+                                         WHERE state='retained' AND (SELECT count(*) FROM primary_rows p WHERE p.id=e.id) != 3'''):
+                problem('missing_primary', int.from_bytes(oid, 'big'))
             for (oid,) in sql.execute('SELECT id FROM lengths WHERE fixed_body != actual_body OR fixed_attr != actual_attr'):
                 problem('primary_length_mismatch', int.from_bytes(oid, 'big'))
             result['invalidated_primaries'] = invalidated
             result['valid_primaries'] = retained
-            result['purged_absent'] = purged_absent
-            result['history_retired'] = history_retired
             result['ledger_states'] = dict(sql.execute('SELECT state,count(*) FROM expected GROUP BY state'))
             result['space'] = store.space()
         finally:
@@ -408,17 +358,13 @@ def main():
     parser.add_argument('--describe', action='store_true', help='print checkpoint identity only; not an audit')
     parser.add_argument('--ledger', type=Path)
     parser.add_argument('--store-id', help='external store incarnation, changed on rebuild')
-    parser.add_argument('--walk', choices=WALK_MODES, default='off',
-                        help='the strongest walk= setting any run of the store used '
-                             '(default off, the strictest; a store with tags= and no '
-                             'walk= runs on)')
     args = parser.parse_args()
     if not args.describe and (args.ledger is None or not args.store_id):
         parser.error('--ledger and --store-id are required for an audit')
     store = None
     try:
         store = Store(args.database)
-        result = store.identity() if args.describe else audit(store, args.ledger, args.store_id, args.walk)
+        result = store.identity() if args.describe else audit(store, args.ledger, args.store_id)
         print(json.dumps(result, sort_keys=True))
         return 0 if args.describe or result['ok'] else 1
     except (ValueError, OSError, KeyError, TypeError, StopIteration, sqlite3.Error) as exc:

@@ -60,6 +60,7 @@ client cqueued {
 	rxresp
 	expect resp.body == "a-1"
 } -run
+vinyl v1 -expect HOGAN.hogan.c_tag_stale_queued == 1
 
 client cpurge {
 	txreq -url "/invalidate" -hdr "X-Purge-Tag: foo"

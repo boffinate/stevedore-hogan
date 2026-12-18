@@ -1,0 +1,76 @@
+vtest "hogan: uncertainty during a held Transient fetch still rejects an acknowledged purge"
+
+# A 1.8 MB response with 17 tags (> 16 stack capacity, exercising heap digest
+# allocation) is held at the origin while:
+# 1. Its tag "foo" is purged (200).
+# 2. An unrelated purge hits test_tag_gen_ambiguous and raises g_tag_uncertain.
+# Because the Transient fetch holds a reservation, hogan_pub_judge() must still
+# reject it rather than falling back to HOGAN_PUB_KILL and serving gen 1.
+
+barrier b_ready cond 2
+barrier b_release cond 2
+
+server s1 {
+	rxreq
+	expect req.url == "/big"
+	barrier b_ready sync
+	barrier b_release sync
+	txresp -hdr "Connection: close" \
+	    -hdr "X-Cache-Tags: t0,t1,t2,t3,t4,t5,t6,t7,t8,t9,t10,t11,t12,t13,t14,t15,foo" \
+	    -hdr "X-Gen: 1" -bodylen 1800000
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=128M,memtable=256K,queue=256K,tags=X-Cache-Tags,test_tag_gen_ambiguous=${tmpdir}/ambiguous" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver {
+			if (hogan.stale()) { return (restart); }
+			set resp.http.X-Restarts = req.restarts;
+		}
+		sub vcl_recv {
+			if (req.url == "/invalidate") {
+				if (hogan.invalidate("hogan", req.http.X-Purge-Tag)) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch {
+			hogan.begin_fetch("hogan");
+		}
+		sub vcl_backend_response {
+			set beresp.ttl = 1h;
+		}
+	} -start
+
+client coriginator {
+	txreq -url "/big"
+	rxresp
+	expect resp.status == 503
+} -start
+
+barrier b_ready sync
+
+client cpurge {
+	txreq -url "/invalidate" -hdr "X-Purge-Tag: foo"
+	rxresp
+	expect resp.status == 200
+} -run
+
+shell {touch ${tmpdir}/ambiguous}
+client cpurge_ambig {
+	txreq -url "/invalidate" -hdr "X-Purge-Tag: bar"
+	rxresp
+	expect resp.status == 503
+} -run
+vinyl v1 -expect HOGAN.hogan.g_tag_uncertain == 1
+
+barrier b_release sync
+client coriginator -wait
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 1
+vinyl v1 -expect HOGAN.hogan.c_tag_reject == 1

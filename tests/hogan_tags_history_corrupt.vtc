@@ -42,7 +42,7 @@ shell {
 		-o ${tmpdir}/hogan-history-fault \
 		${testdir}/hogan_history_fault.c \
 		-L${rocksdb}/tools -Wl,-rpath,${rocksdb}/tools -lrocksdb
-	for c in missing-floor missing-high zero max high-low; do
+	for c in missing-floor nonzero-floor missing-high zero max high-low; do
 		cp -a ${tmpdir}/base.db ${tmpdir}/$c.db
 		${tmpdir}/hogan-history-fault ${tmpdir}/$c.db $c
 	done
@@ -56,6 +56,15 @@ vinyl vfloor -jail "-jnone" \
 vinyl vfloor -clierr 400 start
 vinyl vfloor -cliok "panic.clear"
 vinyl vfloor -expectexit 0x40
+
+vinyl vnzfloor -jail "-jnone" \
+	-arg "-p feature=+no_coredump" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/nonzero-floor.db,16M,tags=X-Cache-Tags" \
+	-vcl+backend { sub vcl_backend_response { set beresp.ttl = 1h; } }
+vinyl vnzfloor -clierr 400 start
+vinyl vnzfloor -cliok "panic.clear"
+vinyl vnzfloor -expectexit 0x40
 
 vinyl vhigh -jail "-jnone" \
 	-arg "-p feature=+no_coredump" \

@@ -7,7 +7,7 @@ HOGAN_DIR=$(cd "$(dirname "$0")/.." && pwd)
 . "$HOGAN_DIR/scripts/docker-image.sh"
 
 exec docker run --rm --label ai.ephemeral=true -v "$HOGAN_DIR:/hogan" -w /hogan \
-	-e HOGAN_MUTANTS="${HOGAN_MUTANTS:-publication history_load next_id restore_tagged queued_tags durability_ack early_view lock_order read_barrier pending_linear uncertainty_fence startup_fence}" \
+	-e HOGAN_MUTANTS="${HOGAN_MUTANTS:-publication history_load next_id restore_tagged queued_tags durability_ack early_view lock_order read_barrier pending_linear uncertainty_fence startup_fence ring_check exact_compare read_fail_closed}" \
     "$IMAGE" sh -ceu '
 W=/hogan/.work
 SRC=$W/vinyl-src
@@ -29,7 +29,7 @@ mkdir -p "$RESULTS"
 trap "rm -rf $ROOT" EXIT
 for name in $HOGAN_MUTANTS; do
 	case "$name" in
-	publication|history_load|next_id|restore_tagged|queued_tags|durability_ack|early_view|lock_order|read_barrier|pending_linear|uncertainty_fence|startup_fence) ;;
+	publication|history_load|next_id|restore_tagged|queued_tags|durability_ack|early_view|lock_order|read_barrier|pending_linear|uncertainty_fence|startup_fence|ring_check|exact_compare|read_fail_closed) ;;
 	*) echo "unknown mutant: $name" >&2; exit 2 ;;
 	esac
 done
@@ -111,16 +111,16 @@ def replace(path, old, new):
     path.write_text(text.replace(old, new, 1))
 
 if name == "publication":
-    replace(storage, "hogan_tag_set_stale_locked(sc, fs->reservation, set)", "0")
-    replace(storage, "hogan_tag_set_stale_locked(sc, reservation, set)", "0")
+    replace(storage, "hogan_tag_digests_check(\n\t\t\tsc, ho->id, set_d, set_n, NULL, &set_cseq, NULL, NULL, 0) != HTG_FRESH", "0")
+    replace(storage, "r_set = hogan_tag_ring_stale_locked(sc, set_cseq, fs->reservation, set_d, set_n);", "(void)set_cseq; r_set = 0;")
 elif name == "history_load":
-    replace(storage, "sc->tags.gen != NULL && !hg_map_set", "0 && !hg_map_set")
+    replace(storage, "if (sc->tags.filter_enabled)\n\t\t\thogan_tag_filter_observe_purge(&sc->tags.filter, &digest, generation);", "if (0)\n\t\t\thogan_tag_filter_observe_purge(&sc->tags.filter, &digest, generation);")
 elif name == "next_id":
     replace(storage, "sc->tags.gen_high >= sc->next_id", "0")
 elif name == "restore_tagged":
     replace(storage, "if (ntags != 0)\n\t\thogan_flag_set(ho, HO_F_TAGGED);", "if (0)\n\t\thogan_flag_set(ho, HO_F_TAGGED);")
 elif name == "queued_tags":
-    replace(stale, "pending != NULL", "0")
+    replace(stale, "if (pending != NULL) {", "(void)pending; if (0) {")
 elif name == "read_barrier":
     replace(purge, "PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));\n\tPTOK(pthread_mutex_unlock(&sc->tags.order_mtx));", "/* Mutant: readers wait for durable sync. */\n\tPTOK(pthread_mutex_unlock(&sc->tags.order_mtx));")
     replace(purge, "rocksdb_write(sc->db, wopt, wb, &err);", "rocksdb_write(sc->db, wopt, wb, &err);\n\tPTOK(pthread_mutex_unlock(&sc->tags.view_mtx));")
@@ -130,13 +130,20 @@ elif name == "pending_linear":
 elif name == "durability_ack":
     replace(purge, "if (injected)", "(void)injected;\n\tif (0)")
 elif name == "early_view":
-    replace(purge, "AN(hg_map_set(sc->tags.gen, &updates[i].digest, updates[i].generation));", "(void)updates[i];")
+    replace(purge, "sc->tags.in_flight.n = nupdates;", "sc->tags.in_flight.n = 0;")
+    replace(purge, "if (sc->tags.filter_enabled)\n\t\tfor (i = 0; i < nupdates; i++)", "if (0)\n\t\tfor (i = 0; i < nupdates; i++)")
 elif name == "lock_order":
     replace(purge, "PTOK(pthread_mutex_unlock(&sc->tags.order_mtx));\n\torder_locked = 0;\n#ifdef HOGAN_DEBUG\n\tif (sc->test_tag_gen_gate != NULL)", "/* Mutant: retain the reservation barrier through synced storage. */\n#ifdef HOGAN_DEBUG\n\tif (sc->test_tag_gen_gate != NULL)")
 elif name == "uncertainty_fence":
     replace(stale, "if (uncertain || startup)", "if (0)")
 elif name == "startup_fence":
     replace(storage, "sc->tags.startup_unready = 1;", "sc->tags.startup_unready = 0;")
+elif name == "ring_check":
+    replace(storage, "r = hogan_tag_ring_stale_locked(sc, cseq0, id, digests, n);", "(void)cseq0; r = 0;")
+elif name == "exact_compare":
+    replace(storage, "if (id < gen) {", "(void)gen; if (0) {")
+elif name == "read_fail_closed":
+    replace(stale, "stale = (tv != HTG_FRESH)", "stale = (tv == HTG_STALE)")
 else:
     raise SystemExit(f"unknown mutant: {name}")
 PY
@@ -145,7 +152,7 @@ PY
 # Baselines prevent an unrelated broken VTC from looking like a caught mutant.
 BASE=$(copy_source baseline)
 build "$BASE"
-run_vtc "$BASE" "hogan_tags_fetch_race.vtc hogan_tags_fetch_race_sync.vtc hogan_tags_empty_restart.vtc hogan_tags_restart.vtc hogan_tags_pending.vtc hogan_tags_write_fail.vtc hogan_tags_uncertain_fence.vtc hogan_tags_readiness.vtc hogan_tags_generation_order.vtc hogan_tags_sync_resident.vtc hogan_tags_sync_stub.vtc hogan_tags_deliver_race.vtc hogan_tags_304_race.vtc hogan_tags_304_race_sync.vtc hogan_tags_floor.vtc hogan_tags_unrelated_fetch.vtc hogan_tags_pending_lookup.vtc hogan_tags_pending_collision.vtc hogan_restart_purges.vtc" baseline
+run_vtc "$BASE" "hogan_tags_fetch_race.vtc hogan_tags_fetch_race_sync.vtc hogan_tags_empty_restart.vtc hogan_tags_restart.vtc hogan_tags_pending.vtc hogan_tags_write_fail.vtc hogan_tags_uncertain_fence.vtc hogan_tags_readiness.vtc hogan_tags_generation_order.vtc hogan_tags_sync_resident.vtc hogan_tags_sync_stub.vtc hogan_tags_deliver_race.vtc hogan_tags_304_race.vtc hogan_tags_304_race_sync.vtc hogan_disk_gen_basic.vtc hogan_disk_gen_read_fail.vtc hogan_tag_filter_collision.vtc hogan_tag_filter_crossing_purge.vtc hogan_tags_unrelated_fetch.vtc hogan_tags_pending_lookup.vtc hogan_tags_pending_collision.vtc hogan_restart_purges.vtc" baseline
 
 # The third argument names the log when a mutant is checked more than once.
 check_mutant() {
@@ -184,4 +191,7 @@ check_mutant read_barrier "hogan_tags_sync_resident.vtc hogan_tags_sync_stub.vtc
 check_mutant pending_linear "hogan_tags_pending_lookup.vtc"
 check_mutant uncertainty_fence "hogan_tags_uncertain_fence.vtc"
 check_mutant startup_fence "hogan_tags_readiness.vtc"
+check_mutant ring_check "hogan_tag_filter_crossing_purge.vtc"
+check_mutant exact_compare "hogan_disk_gen_basic.vtc hogan_tag_filter_collision.vtc"
+check_mutant read_fail_closed "hogan_disk_gen_read_fail.vtc"
 '

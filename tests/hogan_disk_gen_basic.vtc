@@ -1,0 +1,123 @@
+vtest "hogan: disk tag generations survive restart with zero collateral invalidation"
+
+# Seed three tagged objects (/w witness, /p and /q victims), issue duplicate
+# purges and 24 unrelated purges, and verify:
+# 1. Untouched witness /w remains a cache hit before and after clean restart.
+# 2. Duplicate purge victim /p is replaced before restart and hits p-v2 after.
+# 3. Untouched purged victim /q is skipped on restart by restored cf_tag_gen.
+# 4. Default 32 MiB tag filter is allocated and skips unrelated tag checks.
+
+server s1 {
+	rxreq
+	expect req.url == "/w"
+	txresp -hdr "X-Cache-Tags: witness" -body "w-v1"
+	rxreq
+	expect req.url == "/p"
+	txresp -hdr "X-Cache-Tags: victim" -body "p-v1"
+	rxreq
+	expect req.url == "/q"
+	txresp -hdr "X-Cache-Tags: victim2" -body "q-v1"
+	rxreq
+	expect req.url == "/p"
+	txresp -hdr "X-Cache-Tags: victim" -body "p-v2"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.method == "PURGE") {
+				if (hogan.invalidate("hogan", req.http.X-Purge-Tag)) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	} -start
+
+client c1 {
+	txreq -url "/w"
+	rxresp
+	expect resp.body == "w-v1"
+	txreq -url "/p"
+	rxresp
+	expect resp.body == "p-v1"
+	txreq -url "/q"
+	rxresp
+	expect resp.body == "q-v1"
+
+	# Duplicate purges of victim, purge of victim2 (left untouched until
+	# after restart), plus 24 distinct unrelated purges.
+	txreq -req PURGE -url "/" -hdr "X-Purge-Tag: victim"
+	rxresp
+	expect resp.status == 200
+	txreq -req PURGE -url "/" -hdr "X-Purge-Tag: victim"
+	rxresp
+	expect resp.status == 200
+	txreq -req PURGE -url "/" -hdr "X-Purge-Tag: victim2"
+	rxresp
+	expect resp.status == 200
+} -run
+
+shell {
+	python3 -I - ${v1_addr} ${v1_port} <<-'PY'
+	import http.client, sys
+	c = http.client.HTTPConnection(sys.argv[1], int(sys.argv[2]))
+	for i in range(24):
+	    c.request("PURGE", "/", headers={"X-Purge-Tag": f"unrelated-{i}"})
+	    r = c.getresponse()
+	    r.read()
+	    assert r.status == 200, r.status
+	PY
+}
+
+# Witness remains a hit; victim fetches v2.
+client c2 {
+	txreq -url "/w"
+	rxresp
+	expect resp.body == "w-v1"
+	txreq -url "/p"
+	rxresp
+	expect resp.body == "p-v2"
+} -run
+
+vinyl v1 -expect HOGAN.hogan.c_persist == 4
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.c_tag_gen_lookup > 0
+vinyl v1 -expect HOGAN.hogan.c_tag_filter_skip > 0
+vinyl v1 -expect HOGAN.hogan.g_tag_filter_bytes == 33554432
+vinyl v1 -expect HOGAN.hogan.c_tag_gen_read_fail == 0
+server s1 -wait
+
+vinyl v1 -stop
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.c_restored == 2
+vinyl v1 -expect HOGAN.hogan.g_tag_filter_bytes == 33554432
+vinyl v1 -expect HOGAN.hogan.g_tag_history_entries == 26
+
+server s1 {
+	rxreq
+	expect req.url == "/q"
+	txresp -hdr "X-Cache-Tags: victim2" -body "q-v2"
+} -start
+
+client c3 {
+	txreq -url "/w"
+	rxresp
+	expect resp.body == "w-v1"
+	txreq -url "/p"
+	rxresp
+	expect resp.body == "p-v2"
+	txreq -url "/q"
+	rxresp
+	expect resp.body == "q-v2"
+} -run
+
+server s1 -wait

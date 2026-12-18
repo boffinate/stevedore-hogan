@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause
-"""Bounded freshness reference model and controllable origin for a Hogan VTC."""
-from collections import OrderedDict
+"""Exact freshness reference model and controllable origin for a Hogan VTC."""
 import http.client
 import http.server
 import json
@@ -68,7 +67,7 @@ def drive(host, port, origin_port, output):
     model = {key: {"version": value, "tags": set(tags), "model_id": None,
                    "observed_id": None}
              for key, (value, tags) in INITIAL.items()}
-    history, floor, trace, ids = OrderedDict(), 0, [], set()
+    history, trace, ids = {}, [], set()
     next_id, last_observed = 1, 0
 
     def request(method, path, headers=None):
@@ -103,22 +102,17 @@ def drive(host, port, origin_port, output):
         trace.append(["get", key, expected, oid, model[key]["model_id"]])
 
     def purge(tag):
-        nonlocal floor, next_id
+        nonlocal next_id
         status, _, _ = request("PURGE", "purge", {"X-Purge-Tag": tag})
         if status != 200:
             raise RuntimeError("purge %s was not acknowledged" % tag)
         generation = next_id
         next_id += 1
         history[tag] = generation
-        if len(history) > 2:
-            _, floor = history.popitem(last=False)
-            for item in model.values():
-                if item["model_id"] is not None and item["model_id"] < floor:
-                    item["model_id"] = item["observed_id"] = None
         for item in model.values():
             if tag in item["tags"]:
                 item["model_id"] = item["observed_id"] = None
-        trace.append(["purge", tag, generation, floor])
+        trace.append(["purge", tag, generation])
 
     def mutate(key, version):
         conn = http.client.HTTPConnection("127.0.0.1", origin_port, timeout=10)
@@ -141,15 +135,15 @@ def drive(host, port, origin_port, output):
     mutate("b", "b-2")
     purge("beta")
     get("b")
-    for tag in ("floor-1", "floor-2", "floor-3"):
+    for tag in ("unrelated-1", "unrelated-2", "unrelated-3"):
         purge(tag)
     get("c")
     get("d")
-    if len(trace) != EVENTS or len(ids) != 9:
+    if len(trace) != EVENTS or len(ids) != 7:
         raise RuntimeError("frozen scenario drift")
     with open(output, "w") as out:
         json.dump({"events": trace, "ids": sorted(ids),
-                   "expected_origin_requests": 9}, out)
+                   "expected_origin_requests": 7}, out)
 
 
 if __name__ == "__main__":
