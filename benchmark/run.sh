@@ -35,7 +35,7 @@
 #   malloc-xkey, malloc  MALLOC_SIZE [32G]
 #   fellow-xkey          FELLOW_DSK [192g] FELLOW_MEM [1g] FELLOW_OBJSIZE_HINT [16384]
 #   hogan                HOGAN_RAM [512M]
-#                        HOGAN_OPTIONS [memtable=16M,blockcache=512M,sst_index=fixed,tags=xkey]
+#                        HOGAN_OPTIONS [memtable=16M,blockcache=512M,sst_index=partitioned,tags=xkey]
 #                        HOGAN_DISK [192G] HOGAN_OBJECTS [6000000]
 #                        (an empty HOGAN_DISK or HOGAN_OBJECTS leaves the option out)
 set -uo pipefail
@@ -63,7 +63,7 @@ case "$config" in
 malloc-xkey|malloc) storage=(MALLOC_SIZE="${MALLOC_SIZE:-32G}") ;;
 fellow-xkey) storage=(FELLOW_DSK="${FELLOW_DSK:-192g}" FELLOW_MEM="${FELLOW_MEM:-1g}" FELLOW_OBJSIZE_HINT="${FELLOW_OBJSIZE_HINT:-16384}") ;;
 hogan)
-    hogan_opts="${HOGAN_OPTIONS-memtable=16M,blockcache=512M,sst_index=fixed,tags=xkey}"
+    hogan_opts="${HOGAN_OPTIONS-memtable=16M,blockcache=512M,sst_index=partitioned,tags=xkey}"
     hogan_objs="${HOGAN_OBJECTS-6000000}"
     if [[ " $* " =~ " --hogan-objects"[=\ ]([0-9]+)" " ]]; then
         hogan_objs="${BASH_REMATCH[1]}"

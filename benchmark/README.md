@@ -135,7 +135,7 @@ Every configuration runs the same Vinyl binary with `-p debug=none -p auto_resta
 | --- | --- | --- | --- | --- |
 | `malloc-xkey` | `-s malloc=malloc,<size>` | xkey | `32G` | `MALLOC_SIZE` |
 | `fellow-xkey` | `-E libvmod_slash.so -s fellow=fellow,/store/fellow.stv,<dsk>,<mem>,<hint>` | xkey | `192g`, `1g`, `16384` | `FELLOW_DSK`, `FELLOW_MEM`, `FELLOW_OBJSIZE_HINT` |
-| `hogan` | `-E libhogan.so -s hogan=hogan,/store/hogan,<RAM>,<options>,disk=<disk>,objects=<objects>` | Hogan's own | `512M`, `memtable=16M,blockcache=512M,sst_index=fixed,tags=xkey`, `192G`, `6000000` | `HOGAN_RAM`, `HOGAN_OPTIONS`, `HOGAN_DISK`, `HOGAN_OBJECTS` |
+| `hogan` | `-E libhogan.so -s hogan=hogan,/store/hogan,<RAM>,<options>,disk=<disk>,objects=<objects>` | Hogan's own | `512M`, `memtable=16M,blockcache=512M,sst_index=partitioned,tags=xkey`, `192G`, `6000000` | `HOGAN_RAM`, `HOGAN_OPTIONS`, `HOGAN_DISK`, `HOGAN_OBJECTS` |
 | `malloc` | `-s malloc=malloc,<size>` | none | `32G` | `MALLOC_SIZE` |
 
 The storage defaults are sized for the benchmark host. On a smaller host, lower `HOGAN_DISK` and `FELLOW_DSK` to fit the store's filesystem and `MALLOC_SIZE` to fit its memory: Hogan refuses a `disk=` larger than the filesystem, and `run.sh` then stops with exit 2 and the reason from the cache log. Hogan's other options keep Hogan's own defaults unless `HOGAN_OPTIONS` sets them. An empty `HOGAN_DISK` or `HOGAN_OBJECTS` leaves that option out. Per-run `run.py` flags `--hogan-objects N` and `--hogan-extra-options opts` let `campaign.sh` interleave runs with different object caps or options (such as `tag_filter=0`) on the same image. The exact `vinyld` command is in `cache-evidence/vinyld-command.txt`.

@@ -234,13 +234,35 @@ def paced_phase(R, label, ids, S):
         # Group purges and their refills scheduled in the measured window only.
         inwin = lambda r: mf <= r[0] < en
     else:
+        mf = None
         inwin = lambda r: True
-    gp = [r for r in recs if r[5] == 1 and inwin(r)]
-    if gp:
+    def purge_event(r):
+        return dict(
+            id=r[3],
+            sched_s=round(r[0]/1e9, 6),
+            sent_s=round(r[1]/1e9, 6),
+            done_s=round(r[2]/1e9, 6),
+            rel_s=round((r[1]-mf)/1e9, 6) if mf is not None else None,
+            ack_ms=round((r[2]-r[1])/1e6, 4) if r[6] & OK else None,
+            from_schedule_ms=round((r[2]-r[0])/1e6, 4) if r[6] & OK else None,
+            status=r[4],
+            ok=bool(r[6] & OK),
+            late=bool(r[6] & LATE),
+            missed=bool(r[6] & MISSED),
+            in_window=bool(inwin(r)),
+            retries=r[7],
+        )
+    gp_all = [r for r in recs if r[5] == 1]
+    gp = [r for r in gp_all if inwin(r)]
+    if gp or gp_all:
         out['group_purges'] = dict(n=len(gp), ok=sum(1 for r in gp if r[6] & OK), ack=pct([r[2]-r[1] for r in gp if r[6] & OK]),
-                                   from_schedule=pct([r[2]-r[0] for r in gp if r[6] & OK]), retries=sum(r[7] for r in gp))
+                                   from_schedule=pct([r[2]-r[0] for r in gp if r[6] & OK]), retries=sum(r[7] for r in gp),
+                                   events=[purge_event(r) for r in gp_all])
         rf = [r for r in recs if r[5] == 2 and inwin(r)]
         out['refills'] = dict(n=len(rf), ok=sum(1 for r in rf if r[6] & OK), latency=pct([r[2]-r[1] for r in rf if r[6] & OK]))
+    pe = [r for r in recs if r[5] == 3]
+    if pe:
+        out['purge_events'] = [purge_event(r) for r in pe]
     out['timeline'] = timeline(recs, w.get('measure_from'), w.get('end'), miss)
     return out
 
