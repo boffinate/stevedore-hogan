@@ -47,7 +47,9 @@
  *   blockcache=<bytes>	RocksDB block cache for metadata (default 16M)
  *   sst_index=binary|fixed|partitioned
  *			SST index layout: binary, two-level for fixed only,
- *			or two-level for every column family (default fixed)
+ *			or two-level for every column family (default
+ *			partitioned). Two-level indexes also partition Bloom
+ *			filters (read_filter=) into ~4 KiB cacheable blocks
  *   min_blob=<bytes>	smallest body column family value stored as a
  *			blob; the value is the attribute block and the
  *			body (default 0). Refused above 0 with disk=
@@ -7119,9 +7121,12 @@ static void hogan_db_open(struct hogan_sc *sc)
 	if (sc->cfg.sst_index == 2)
 		rocksdb_block_based_options_set_index_type(
 		    sc->bbto, rocksdb_block_based_table_index_type_two_level_index_search);
-	if (sc->cfg.read_filter > 0)
+	if (sc->cfg.read_filter > 0) {
 		rocksdb_block_based_options_set_filter_policy(
 		    sc->bbto, rocksdb_filterpolicy_create_bloom_full(sc->cfg.read_filter));
+		if (sc->cfg.sst_index == 2)
+			rocksdb_block_based_options_set_partition_filters(sc->bbto, 1);
+	}
 	if (sc->cfg.read_pin_l0)
 		rocksdb_block_based_options_set_pin_l0_filter_and_index_blocks_in_cache(
 		    sc->bbto, 1);
@@ -7192,9 +7197,11 @@ static void hogan_db_open(struct hogan_sc *sc)
 		rocksdb_block_based_options_set_cache_index_and_filter_blocks(fixed_bbto, 1);
 		rocksdb_block_based_options_set_index_type(
 		    fixed_bbto, rocksdb_block_based_table_index_type_two_level_index_search);
-		if (sc->cfg.read_filter > 0)
+		if (sc->cfg.read_filter > 0) {
 			rocksdb_block_based_options_set_filter_policy(fixed_bbto,
 			    rocksdb_filterpolicy_create_bloom_full(sc->cfg.read_filter));
+			rocksdb_block_based_options_set_partition_filters(fixed_bbto, 1);
+		}
 		if (sc->cfg.read_pin_l0)
 			rocksdb_block_based_options_set_pin_l0_filter_and_index_blocks_in_cache(
 			    fixed_bbto, 1);
@@ -7861,7 +7868,7 @@ static void v_matchproto_(storage_init_f)
 	sc->cfg.blob_gc = 1;
 	sc->cfg.direct_reads = 1;
 	sc->cfg.direct_writes = 1;
-	sc->cfg.sst_index = 1;
+	sc->cfg.sst_index = 2;
 	sc->cfg.flush_threads = 2;
 	sc->cfg.small_memtable_div = 4;
 	sc->cfg.body_memtables = 3;

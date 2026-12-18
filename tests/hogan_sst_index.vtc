@@ -33,7 +33,7 @@ shell {
 vinyl v1 -stop
 
 vinyl v2 -jail "-jnone" -arg "-E${libhogan}" \
-    -arg "-shogan=hogan,${tmpdir}/hogan.db,16M,memtable=64K,sst_index=fixed" \
+    -arg "-shogan=hogan,${tmpdir}/hogan.db,16M,memtable=64K,sst_index=fixed,read_filter=10" \
     -vcl+backend { sub vcl_backend_response { set beresp.ttl = 1h; set beresp.http.X-Obj = bereq.url; } } -start
 vinyl v2 -expect HOGAN.hogan.c_restored == 1001
 client c2 -connect ${v2_sock} {
@@ -60,11 +60,11 @@ shell {
 vinyl v2 -stop
 
 shell {
-	python3 -c 'import configparser,glob; p=configparser.ConfigParser(); p.read(sorted(glob.glob("${tmpdir}/hogan.db/OPTIONS-*"))[-1]); names=["default","meta","fixed","body","tag_gen"]; sections=[p["TableOptions/BlockBasedTable " + chr(34) + n + chr(34)] for n in names]; assert [s["index_type"] for s in sections] == ["kBinarySearch", "kBinarySearch", "kTwoLevelIndexSearch", "kBinarySearch", "kBinarySearch"]; assert all(s["metadata_block_size"] == "4096" and s["pin_top_level_index_and_filter"] == "true" for s in sections)'
+	python3 -c 'import configparser,glob; p=configparser.ConfigParser(); p.read(sorted(glob.glob("${tmpdir}/hogan.db/OPTIONS-*"))[-1]); names=["default","meta","fixed","body","tag_gen"]; sections=[p["TableOptions/BlockBasedTable " + chr(34) + n + chr(34)] for n in names]; assert [s["index_type"] for s in sections] == ["kBinarySearch", "kBinarySearch", "kTwoLevelIndexSearch", "kBinarySearch", "kBinarySearch"]; assert [s["partition_filters"] for s in sections] == ["false", "false", "true", "false", "false"]; assert all(s["metadata_block_size"] == "4096" and s["pin_top_level_index_and_filter"] == "true" for s in sections)'
 }
 
 vinyl v3 -jail "-jnone" -arg "-E${libhogan}" \
-    -arg "-shogan=hogan,${tmpdir}/hogan.db,16M,memtable=64K,sst_index=partitioned" \
+    -arg "-shogan=hogan,${tmpdir}/hogan.db,16M,memtable=64K,sst_index=partitioned,read_filter=10" \
     -vcl+backend { sub vcl_backend_response { set beresp.ttl = 1h; set beresp.http.X-Obj = bereq.url; } } -start
 vinyl v3 -expect HOGAN.hogan.c_restored == 2002
 client c3 -connect ${v3_sock} {
@@ -93,7 +93,7 @@ shell {
 }
 vinyl v3 -stop
 shell {
-	python3 -c 'import configparser,glob; p=configparser.ConfigParser(); p.read(sorted(glob.glob("${tmpdir}/hogan.db/OPTIONS-*"))[-1]); names=["default","meta","fixed","body","tag_gen"]; sections=[p["TableOptions/BlockBasedTable " + chr(34) + n + chr(34)] for n in names]; assert all(s["index_type"] == "kTwoLevelIndexSearch" and s["metadata_block_size"] == "4096" and s["pin_top_level_index_and_filter"] == "true" for s in sections)'
+	python3 -c 'import configparser,glob,json; p=configparser.ConfigParser(); p.read(sorted(glob.glob("${tmpdir}/hogan.db/OPTIONS-*"))[-1]); names=["default","meta","fixed","body","tag_gen"]; sections=[p["TableOptions/BlockBasedTable " + chr(34) + n + chr(34)] for n in names]; assert all(s["index_type"] == "kTwoLevelIndexSearch" and s["partition_filters"] == "true" and s["metadata_block_size"] == "4096" and s["pin_top_level_index_and_filter"] == "true" for s in sections); log=open("${tmpdir}/hogan.db/LOG").read(); assert "partition_filters: 1" in log; created=[json.loads(l.split("EVENT_LOG_v1 ",1)[1]) for l in log.splitlines() if "table_file_creation" in l and "EVENT_LOG_v1 " in l]; assert any(e.get("table_properties",{}).get("index_partitions",0) > 0 and e.get("table_properties",{}).get("top_level_index_size",0) > 0 for e in created)'
 }
 
 vinyl v4 -jail "-jnone" -arg "-E${libhogan}" \
@@ -121,4 +121,8 @@ shell -exit 0 -expect " 0 errors" {
 }
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v4_addr} ${v4_port} partitionedfill 0 499 9 hit
+}
+vinyl v4 -stop
+shell {
+	python3 -c 'import configparser,glob; p=configparser.ConfigParser(); p.read(sorted(glob.glob("${tmpdir}/hogan.db/OPTIONS-*"))[-1]); names=["default","meta","fixed","body","tag_gen"]; sections=[p["TableOptions/BlockBasedTable " + chr(34) + n + chr(34)] for n in names]; assert all(s["index_type"] == "kBinarySearch" and s["partition_filters"] == "false" for s in sections)'
 }

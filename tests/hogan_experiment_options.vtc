@@ -153,7 +153,8 @@ for n in ("default", "meta", "fixed", "body", "tag_gen"):
     assert cf(n)["optimize_filters_for_hits"] == want_opt, (n, cf(n)["optimize_filters_for_hits"])
     assert tb(n)["filter_policy"] == "bloomfilter", (n, tb(n)["filter_policy"])
     assert tb(n)["pin_l0_filter_and_index_blocks_in_cache"] == "false", n
-assert [tb(n)["index_type"] for n in ("default", "meta", "fixed", "body", "tag_gen")] == ["kBinarySearch", "kBinarySearch", "kTwoLevelIndexSearch", "kBinarySearch", "kBinarySearch"]
+    assert tb(n)["partition_filters"] == "true", (n, tb(n)["partition_filters"])
+assert all(tb(n)["index_type"] == "kTwoLevelIndexSearch" for n in ("default", "meta", "fixed", "body", "tag_gen"))
 '
 }
 
@@ -180,6 +181,7 @@ for n in ("default", "meta", "fixed", "body", "tag_gen"):
     assert cf(n)["optimize_filters_for_hits"] == "false", n
     assert tb(n)["filter_policy"] == "nullptr", (n, tb(n)["filter_policy"])
     assert tb(n)["pin_l0_filter_and_index_blocks_in_cache"] == "false", n
-assert [tb(n)["index_type"] for n in ("default", "meta", "fixed", "body", "tag_gen")] == ["kBinarySearch", "kBinarySearch", "kTwoLevelIndexSearch", "kBinarySearch", "kBinarySearch"]
+    assert tb(n)["partition_filters"] == "false", (n, tb(n)["partition_filters"])
+assert all(tb(n)["index_type"] == "kTwoLevelIndexSearch" for n in ("default", "meta", "fixed", "body", "tag_gen"))
 '
 }

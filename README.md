@@ -98,7 +98,7 @@ Sizes accept a byte count or a binary suffix: `16777216` and `16M` both mean 16 
 |---|---|---|
 | `memtable=<size>` | RAM size ÷ 8, clamped to `16M`–`256M` | Size of each RocksDB body write buffer, for example `memtable=32M`. Up to three buffers can exist, with smaller buffers for metadata (`small_memtable_div=`). This memory is additional to the RAM size. |
 | `blockcache=<size>` | `16M` | Shared RocksDB cache for data, index and filter blocks, for example `blockcache=64M`. Blob bodies have no separate blob cache. |
-| `sst_index=binary\|fixed\|partitioned` | `fixed` | How RocksDB indexes its sorted table files. `fixed` uses two-level indexes for object metadata; `partitioned` uses them for all column families. All use the block-cache budget. See [index tuning](docs/memory.md#rocksdb-indexes-and-direct-io). |
+| `sst_index=binary\|fixed\|partitioned` | `partitioned` | How RocksDB indexes its sorted table files and partitions Bloom filters. `partitioned` uses two-level indexes and ~4 KiB partitioned Bloom filters for all column families; `fixed` uses them for fixed object metadata only; `binary` uses monolithic binary indexes and filters. All use the block-cache budget. See [index tuning](docs/memory.md#rocksdb-indexes-and-direct-io). |
 | `min_blob=<size>` | `0` | Smallest stored body record put in a separate blob file. `0` puts every body record there. A record includes headers and ESI data as well as the body. Must remain `0` with `disk=`. |
 | `tags=<header>` | Disabled | Read invalidation tags from this response header, for example `tags=X-Cache-Tags`. Requires the [tag VCL setup](docs/disk-tags.md#configure-tags). |
 | `reaper=on\|off` | `on` with `tags=` | Remove stale objects in the background after tag purges. Requires `tags=`. |
