@@ -110,6 +110,34 @@ The store is restored while Vinyl opens it, before the child answers the manager
 
 The manager kills a child that has not answered within the larger of `startup_timeout` (0 by default) and `cli_timeout` (60 seconds by default). The marker is in place by then, so the next start empties the store. Set `startup_timeout` well above the restore time of the largest store you expect. If opening the store took more than half of that limit, the log says so, with both times: `hogan: opening the store took ... s, more than half of the ... s the manager waits for the child to start (the larger of startup_timeout and cli_timeout); raise startup_timeout, or a slower start will be killed and the store emptied`.
 
+### Sizing the startup timeout
+
+The 60-second default is small for a persistent store with millions of objects. Just as Varnish Cache's MSE4 advises raising the startup limit to 10 minutes and adjusting the systemd unit, set Vinyl's `-p startup_timeout=600` as a starting floor and raise the service manager's start timeout above it so systemd does not kill `vinyld` before Vinyl's own limit expires:
+
+```ini
+# /etc/systemd/system/vinyld.service.d/hogan-startup.conf
+[Service]
+TimeoutStartSec=660
+```
+
+As a rule of thumb, budget at least **10 seconds per million objects** for an untagged store or a tagged store with a properly sized `tag_filter=`, or **20–40 seconds per million objects** when budgeting for a two-pass capacity scan, many tags per object, or a saturated/disabled tag filter — with a **600-second (10-minute) floor**.
+
+For larger stores, use the following formula (in seconds) to pick `startup_timeout`, then set `TimeoutStartSec` higher (for example `startup_timeout + 60` or `infinity`):
+
+$$T_{\text{timeout}} \ge \max\!\Big(600,\; m \cdot \big(0.4\,K + s \cdot r \cdot N\big)\Big)$$
+
+- $N$: maximum stored objects in millions (for example $N = 10$ for `objects=10000000`).
+- $K$: expected lifetime count of distinct purged tags retained in `tag_gen`, in millions ($K = 0$ for untagged stores; scanning and seeding `tag_gen` measured about 0.39 s per million tags).
+- $s$: pass count — $s = 1$ for a normal clean restart that skips the capacity scan, or $s = 2$ to cover a restart that runs the capacity scan (for example after lowering `objects=` or `disk=`, or if `hogan.closed` is unusable).
+- $r$: single-core restore baseline in seconds per million objects per pass on fast NVMe (measured on a 4.2 GHz core with `tag_gen` cached in `blockcache=`):
+  - $r \approx 3.2$: untagged store, or tagged store with no purge history;
+  - $r \approx 4.5$: tagged store (~4 tags/object) with `tag_filter=` sized for churn;
+  - $r \approx 8$: tagged store (~4 tags/object) with `tag_filter=0` or a saturated filter;
+  - $r \approx 16$: tagged store (~12 tags/object) with `tag_filter=0` or a saturated filter.
+- $m$: headroom and scale multiplier — use at least $m = 2$ up to a few million objects (the warning log fires at half of `startup_timeout`), and raise to $m = 3\text{–}4$ on slower CPU cores, stores above 10 million objects, or whenever uncompressed `tag_gen` (roughly 35 MiB per million keys) can outgrow `blockcache=` and force direct NVMe reads during restore.
+
+Always check the `hogan: restored ... in ... s` log line after a real stop/start on your hardware and adjust `startup_timeout` if restore time approaches half the configured limit.
+
 The restore does not wait for failing writes to resume. While batch writes fail and more than 4,096 metadata updates are queued, a restored object keeps its saved ban rather than being [moved to the newest one](storage-format.md#ban-references); its first lookup moves it.
 
 `g_loaded=1` means the loader ended, including an empty store. It is 1 by the time the child serves. It does not mean restoration succeeded. Inspect the restore log, final counts and persistence errors. Loader metadata updates can still be queued after restoration ends; `g_queue_items=0` shows they have drained.
