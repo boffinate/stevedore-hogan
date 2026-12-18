@@ -839,15 +839,41 @@
 	:level:	diag
 	:oneliner:	Fixed tag records read for resident objects
 
-.. vinyl_vsc:: c_tag_stale_floor
-	:type:	counter
-	:level:	info
-	:oneliner:	Objects rejected below the tag history floor
-
 .. vinyl_vsc:: c_tag_stale_generation
 	:type:	counter
 	:level:	info
 	:oneliner:	Objects rejected by a recorded tag generation
+
+.. vinyl_vsc:: c_tag_digests_checked
+	:type:	counter
+	:level:	info
+	:oneliner:	Tag digests evaluated against purge generation state
+
+.. vinyl_vsc:: c_tag_filter_skip
+	:type:	counter
+	:level:	info
+	:oneliner:	Tag digests cleared by the tag filter without a RocksDB lookup
+
+.. vinyl_vsc:: c_tag_gen_lookup
+	:type:	counter
+	:level:	info
+	:oneliner:	Exact tag generation lookups in RocksDB
+
+.. vinyl_vsc:: c_tag_gen_match
+	:type:	counter
+	:level:	info
+	:oneliner:	Exact tag generation lookups finding a stale generation
+
+.. vinyl_vsc:: c_tag_gen_read_fail
+	:type:	counter
+	:level:	info
+	:oneliner:	Exact tag generation lookups that failed or decoded corrupt
+
+.. vinyl_vsc:: g_tag_filter_bytes
+	:type:	gauge
+	:level:	info
+	:format: bytes
+	:oneliner:	RAM allocated for the 3-partition tag generation filter
 
 .. vinyl_vsc:: c_tag_stale_read_fail
 	:type:	counter
@@ -932,30 +958,10 @@
 	:type:	gauge
 	:level:	info
 	:format: integer
-	:oneliner:	Retained digest generation entries
+	:oneliner:	Retained digest generation entries on disk
 
-	At most tag_history=. A purge that finds it full trims it to the
-	limit less 4,096, or less a quarter of a limit under 16,384, and
-	raises g_tag_history_floor over the entries it drops.
-
-.. vinyl_vsc:: g_tag_history_bytes
-	:type:	gauge
-	:level:	info
-	:format: bytes
-	:oneliner:	Allocated purge history table memory
-
-	What the table has allocated now. It starts at 24 KiB and doubles when
-	three quarters full, up to the size for tag_history= entries. A
-	restart loads it at the size the history needs.
-
-.. vinyl_vsc:: g_tag_history_floor
-	:type:	gauge
-	:level:	info
-	:format: integer
-	:oneliner:	Published purge history floor
-
-	The conservative RAM view can advance before the purge's write
-	finishes. A gauge observation is not a durable purge acknowledgement.
+	Estimated number of distinct purged tag digests retained in the
+	tag_gen column family, floored at the exact count loaded at start-up.
 
 .. vinyl_vsc:: g_tag_history_high
 	:type:	gauge
@@ -963,25 +969,9 @@
 	:format:	integer
 	:oneliner:	Highest purge generation published to readers
 
-	Publication precedes the storage write. Only a successful invalidate()
-	return acknowledges completion.
-
-.. vinyl_vsc:: g_tag_history_peak_bytes
-	:type:	gauge
-	:level:	info
-	:format: bytes
-	:oneliner:	Peak history table and trim scratch bytes
-
-	Includes both tables while one is copied into the other, and a
-	trim's lists of the oldest entries.
-
-.. vinyl_vsc:: c_tag_history_rebuild
-	:type:	counter
-	:level:	info
-	:oneliner:	Purge history table rebuilds to a larger size
-
-	Counted when a purge fills the table's present size. The size loaded
-	at start-up is not counted.
+	Initialized on open and sampled about once a second by the gauges
+	thread. Publication precedes the storage write; only a successful
+	invalidate() return acknowledges completion.
 
 .. vinyl_vsc:: c_tag_stale_block_read
 	:type:	counter

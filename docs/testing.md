@@ -13,6 +13,8 @@ Use these only in disposable test stores. Paths must be absolute paths inside th
 | `test_read_fail=<n>` | off | the *n*th RocksDB read of a reload, counted from 1, fails as if RocksDB had returned an error. |
 | `test_tag_gen_gate=<path>` | off | hold the generation writer after it has published its conservative view but before the history write while the file exists. |
 | `test_tag_gen_fail=<path>` | off | fail a generation batch before the RocksDB write, without publishing history. |
+| `test_tag_gen_read_fail=<path>` | off | while the file exists, fail exact `cf_tag_gen` point lookups as if RocksDB returned an error (fails closed with `c_tag_gen_read_fail`). |
+| `test_tag_lookup_gate=<path>` | off | hold unlocked tag-generation checks after the filter/RocksDB loop and before the closing commit-ring validation; `<path>.held` signals the wait. |
 | `test_tag_gen_ambiguous=<path>` | off | while `<path>` exists, report an ambiguous outcome after RocksDB accepts the batch; while `<path>.before` exists, report the same error without committing. Both fence cached service. |
 | `test_tag_save_fail=<path>` | off | while the file exists, fail tagged saves after their primary records and ID reservation enter the batch, exercising rollback. |
 | `test_tag_read_fail=<n>` | off | fail the *n*th fixed tag-record read made by `hogan.stale()`. |
@@ -44,9 +46,6 @@ All switches below require a debug build.
 
 | Option | Default | Behaviour |
 |---|---|---|
-| `test_tag_history_min=<slots>` | `1024` | Start the history table with 4–1,024 slots to exercise growth with fewer purges. |
-| `test_tag_trim=<count>` | Disabled | Trim to the history limit minus this many entries instead of the normal 4,096 or quarter-limit allowance. The allowance is capped at the limit minus one. |
-| `test_tag_trim_gate=<path>` | Disabled | Hold the purger after trim selection with only the history-change lock held; `<path>.held` signals the wait. |
 | `test_stale_gate=<path>` | Disabled | Hold `stale()` after taking an object reference but before reading history; `<path>.held` signals the wait. |
 | `test_publish_gate=<path>` | Disabled | Hold a fetch inside `OEV_INSERT`, after Vinyl has made the object visible and before this tagged store judges an object it did not store with a stub; `<path>.held` signals the wait. |
 | `test_fetch_end_gate=<path>` | Disabled | Hold a fetch that called `begin_fetch()` for this store at the end of its task, after Vinyl has finished the object and killed the one it replaces, while the fetch still holds its reservation; `<path>.held` signals the wait. |

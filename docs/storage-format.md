@@ -20,11 +20,11 @@ A complete reload is one RocksDB `Get` of the `body` value. If headers are alrea
 
 ## Purge history and IDs
 
-The `tag_gen` family maps each 16-byte tag digest to its latest purge generation, encoded as an 8-byte big-endian integer. The `default` family stores the history floor and high-water mark under `tag_gen_floor` and `tag_gen_high`, also as 8-byte big-endian integers. A purge writes its generations and both boundary records in one batch.
+The `tag_gen` family maps each 16-byte tag digest to its latest purge generation, encoded as an 8-byte big-endian integer. Every purged tag's latest generation is retained on disk without trimming. The `default` family stores paired boundary keys `tag_gen_floor` (always `0`) and `tag_gen_high`, also as 8-byte big-endian integers. A purge writes its generations and both boundary records in one batch.
 
 A purge's history skips the write-ahead log like every other ordinary write and reaches disk at a flush (see [the write-ahead log](persistence.md#the-write-ahead-log)). See [tag invalidation](disk-tags.md) for the comparisons and publication ordering.
 
-The `default` family also holds Vinyl’s bans and `id_mark`. `id_mark` is a durable reservation boundary for object IDs. A save reaching that boundary advances it by 1,048,576 IDs in the same batch. On startup, the allocator starts at that mark or above the largest saved object ID, purge high-water mark or floor, whichever is higher. An ID that reached disk is never reused, even after deleting the newest objects or clearing an incompatible object format. When the store is emptied after a stop that was not clean, IDs carry on above a bound the marker file records, which the running child keeps at least one ID ahead of every ID it issues. Stores from builds without the mark acquire one at startup.
+The `default` family also holds Vinyl’s bans and `id_mark`. `id_mark` is a durable reservation boundary for object IDs. A save reaching that boundary advances it by 1,048,576 IDs in the same batch. On startup, the allocator starts at that mark or above the largest saved object ID or purge high-water mark, whichever is higher. An ID that reached disk is never reused, even after deleting the newest objects or clearing an incompatible object format. When the store is emptied after a stop that was not clean, IDs carry on above a bound the marker file records, which the running child keeps at least one ID ahead of every ID it issues. Stores from builds without the mark acquire one at startup.
 
 ## Restoration
 
@@ -50,6 +50,6 @@ Two persistent Hogan stores in one child are unsupported: the second store’s r
 
 Hogan does not migrate earlier object formats. At the first incompatible magic or version, it range-deletes all object records and keeps the bans. `c_restore_skip` counts dropped records. Tag-configuration resets also clear objects while retaining allocator ordering and purge history.
 
-The expected column families are `default`, `meta`, `fixed`, `body` and `tag_gen`. RocksDB refuses a database with additional families, including `tag_objects` and `object_tags` from historical builds that retained a tag index. The log names those families; the child then fails with `hogan: cannot open RocksDB`.
+The expected column families are `default`, `meta`, `fixed`, `body` and `tag_gen`. RocksDB refuses a database with additional families, including `tag_objects` and `object_tags` from historical builds that retained a tag index. The log names those families; the child then fails with `hogan: cannot open RocksDB`. Opening a database written by an older build whose trimmed history left a nonzero `tag_gen_floor` also fails at startup; start from a new empty database directory instead.
 
 Use a new empty database directory for an incompatible store. Keep the old one only as long as needed for diagnosis or rollback. Reusing any older snapshot of a tagged cache requires [invalidation replay](production-readiness.md#startup-and-replay) before serving its content.

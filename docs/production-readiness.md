@@ -37,7 +37,7 @@ A trusted controller must complete this sequence:
 
 Never retain a VCL that calls `reconcile(store, incarnation(store))`: Vinyl reruns `vcl_init` for every replacement child, which would automatically trust that child without replay. A retained literal cannot match the next child. A successful VCL load alone is also insufficient: a stale literal can be refused harmlessly while the child stays unready.
 
-A healthy local history table cannot prove the controller delivered every invalidation. Replaying only recent missed messages cannot recover an older generation lost through corruption. Full authoritative replay or an empty rebuild must cover the content you intend to retain.
+A healthy local purge history cannot prove the controller delivered every invalidation. Replaying only recent missed messages cannot recover an older generation lost through corruption. Full authoritative replay or an empty rebuild must cover the content you intend to retain.
 
 After anything but a clean stop, Hogan does the empty rebuild itself: the child starts with an empty store and `g_unclean_wipe=1` (see [the marker](persistence.md#the-marker)). It holds nothing to replay against, so step 2 has no content to protect, though invalidations sent while it was down still belong in the controller's retained history. Keep steps 1, 3 and 4: readiness is still per child, and a controller should not admit traffic on the strength of a gauge it read from a different child.
 
@@ -72,7 +72,7 @@ Reopening alone does not reconcile the caller’s intent. Recovery needs a bound
 - An increase in `c_tag_purge_fail` or `c_tag_purge_refused`: that target has not acknowledged the purge. Retain and replay it; distinguish known refusal from an ambiguous write.
 - An increase in `c_persist_fail`, `c_write_fail`, or sustained `g_write_failing`: investigate storage and persistence. Record the fault; a lost write is not a normal capacity refusal.
 - `g_unclean=1`: the next start empties the store. Plan for the origin refill. `g_unclean_wipe=1` after a start means it has happened.
-- A rise in `g_tag_history_floor`: expect older unrelated objects to refetch. Compare externally recorded history with the store; floor and high-water gauges cannot detect every missing generation.
+- `c_tag_gen_read_fail > 0` or a sustained drop in `c_tag_filter_skip / c_tag_digests_checked`: investigate `tag_gen` storage errors or resize `tag_filter=` if distinct purge churn has saturated the filter. Compare externally recorded history with the store; high-water and entry-count gauges cannot detect every missing generation.
 - Directory bytes plus `g_disk_reserve` approaching `disk=`, low filesystem space or save refusals: reduce pressure before history and recovery run out of room. Distinguish invalidated objects from reclaimed physical bytes.
 - Loader completion or failure: `g_loaded=1` once the child answers; check logs, persistence failures and expected inventory before trusting the restored contents. The flag means the loader ended, not that it succeeded. `c_restore_skip` does not prove deletion committed.
 - The log line `hogan: opening the store took ...`: the restore used more than half of the time the manager allows a start. Raise `startup_timeout` before the store grows further.

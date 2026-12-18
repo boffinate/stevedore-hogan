@@ -57,6 +57,9 @@ int main(int argc, char **argv)
 	batch = rocksdb_writebatch_create();
 	if (!strcmp(argv[2], "missing-floor")) {
 		rocksdb_writebatch_delete_cf(batch, cf[0], "tag_gen_floor", 13);
+	} else if (!strcmp(argv[2], "nonzero-floor")) {
+		put64be(value, 1);
+		rocksdb_writebatch_put_cf(batch, cf[0], "tag_gen_floor", 13, value, sizeof value);
 	} else if (!strcmp(argv[2], "missing-high")) {
 		rocksdb_writebatch_delete_cf(batch, cf[0], "tag_gen_high", 12);
 	} else if (!strcmp(argv[2], "high-low")) {

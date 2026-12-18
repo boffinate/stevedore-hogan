@@ -132,14 +132,14 @@ static void hogan_parse_args(struct hogan_sc *sc, const char *name, int ac, char
 			else
 				e = "sst_index must be binary, fixed or partitioned";
 		} else if (hogan_tuning_arg(sc, arg, &e)) {
-		} else if (!strncmp(arg, "tag_history=", 12)) {
-			errno = 0;
-			u = strtoumax(arg + 12, &p, 10);
-			if (errno != 0 || !hogan_isdigit(arg[12]) || *p != '\0' || u == 0)
-				e = "tag_history must be a count from 1";
-			else {
-				sc->cfg.tag_history_cap = u;
-				e = NULL;
+		} else if (!strncmp(arg, "tag_filter=", 11)) {
+			e = VNUM_2bytes(arg + 11, &u, 0);
+			if (e == NULL && u > 0 &&
+			    (u < HOGAN_TAG_FILTER_MIN_BYTES || u > (4ULL << 30)))
+				e = "tag_filter must be 0 or 24 bytes to 4G";
+			else if (e == NULL) {
+				sc->cfg.tag_filter_bytes = (size_t)u;
+				sc->cfg.tag_filter_set = 1;
 			}
 		} else if (!strcmp(arg, "readiness=required")) {
 			sc->cfg.tag_readiness_required = 1;
@@ -267,6 +267,22 @@ static void hogan_parse_args(struct hogan_sc *sc, const char *name, int ac, char
 				AN(sc->test_tag_gen_fail);
 				e = NULL;
 			}
+		} else if (!strncmp(arg, "test_tag_gen_read_fail=", 23)) {
+			if (arg[23] != '/')
+				e = "test_tag_gen_read_fail must be an absolute path";
+			else {
+				sc->test_tag_gen_read_fail = strdup(arg + 23);
+				AN(sc->test_tag_gen_read_fail);
+				e = NULL;
+			}
+		} else if (!strncmp(arg, "test_tag_lookup_gate=", 21)) {
+			if (arg[21] != '/')
+				e = "test_tag_lookup_gate must be an absolute path";
+			else {
+				sc->test_tag_lookup_gate = strdup(arg + 21);
+				AN(sc->test_tag_lookup_gate);
+				e = NULL;
+			}
 		} else if (!strncmp(arg, "test_tag_gen_ambiguous=", 23)) {
 			if (arg[23] != '/')
 				e = "test_tag_gen_ambiguous must be an absolute path";
@@ -314,30 +330,6 @@ static void hogan_parse_args(struct hogan_sc *sc, const char *name, int ac, char
 				AN(sc->test_load_gate);
 				e = NULL;
 			}
-		} else if (!strncmp(arg, "test_tag_history_min=", 21)) {
-			errno = 0;
-			u = strtoumax(arg + 21, &p, 10);
-			if (errno != 0 || !hogan_isdigit(arg[21]) || *p != '\0' || u < 4 ||
-			    u > 1024)
-				e = "test_tag_history_min must be 4 to 1024 (slots)";
-			else
-				sc->cfg.tag_history_min = (size_t)u;
-		} else if (!strncmp(arg, "test_tag_trim_gate=", 19)) {
-			if (arg[19] != '/')
-				e = "test_tag_trim_gate must be an absolute path";
-			else {
-				sc->test_tag_trim_gate = strdup(arg + 19);
-				AN(sc->test_tag_trim_gate);
-				e = NULL;
-			}
-		} else if (!strncmp(arg, "test_tag_trim=", 14)) {
-			errno = 0;
-			u = strtoumax(arg + 14, &p, 10);
-			if (errno != 0 || !hogan_isdigit(arg[14]) || *p != '\0' || u < 1 ||
-			    u > UINT32_MAX)
-				e = "test_tag_trim must be 1 to 4294967295 (entries)";
-			else
-				sc->test_tag_trim = (size_t)u;
 		} else if (!strncmp(arg, "test_publish_gate=", 18)) {
 			if (arg[18] != '/')
 				e = "test_publish_gate must be an absolute path";

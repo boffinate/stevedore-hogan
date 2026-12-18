@@ -78,10 +78,14 @@ def store_ids(R):
         dev = m.group(1) if m else None
     return dev, majmin
 
+# Legacy walker and RAM-history keys stay listed so analyze.py can still compare
+# new runs against archived pre-disk-generations baselines; absent keys are omitted.
 COUNTERS = ('MAIN.client_req', 'MAIN.cache_hit', 'MAIN.cache_miss', 'MAIN.backend_req', 'MAIN.n_expired', 'MAIN.n_lru_nuked',
             'MAIN.sess_herd', 'MAIN.sess_conn', 'MAIN.sess_dropped', 'MAIN.sess_queued', 'MAIN.fetch_failed',
             'HOGAN.hogan.c_reload', 'HOGAN.hogan.c_reload_bytes', 'HOGAN.hogan.c_persist', 'HOGAN.hogan.c_persist_bytes',
-            'HOGAN.hogan.c_tag_stale', 'HOGAN.hogan.c_tag_stale_read', 'HOGAN.hogan.c_tag_purge_complete', 'HOGAN.hogan.c_walk_pass',
+            'HOGAN.hogan.c_tag_stale', 'HOGAN.hogan.c_tag_stale_read', 'HOGAN.hogan.c_tag_purge_complete',
+            'HOGAN.hogan.c_tag_digests_checked', 'HOGAN.hogan.c_tag_filter_skip', 'HOGAN.hogan.c_tag_gen_lookup',
+            'HOGAN.hogan.c_tag_gen_match', 'HOGAN.hogan.c_tag_gen_read_fail', 'HOGAN.hogan.c_walk_pass',
             'HOGAN.hogan.c_walk_killed', 'HOGAN.hogan.c_walk_retired', 'HOGAN.hogan.c_walk_scanned', 'HOGAN.hogan.c_delete',
             'FELLOW.fellow.c_dsk_obj_get', 'FELLOW.fellow.c_dsk_obj_get_present', 'FELLOW.fellow.c_allocobj', 'FELLOW.fellow.c_mem_obj_free')
 
@@ -91,7 +95,7 @@ GAUGES = ('MAIN.n_object', 'MAIN.n_objectcore', 'MAIN.threads', 'XKEY.g_keys', '
           'HOGAN.hogan.g_objects', 'HOGAN.hogan.g_resident', 'HOGAN.hogan.g_ondisk', 'HOGAN.hogan.g_stub', 'HOGAN.hogan.g_bytes',
           'HOGAN.hogan.g_live_bytes', 'HOGAN.hogan.g_disk_bytes', 'HOGAN.hogan.g_queue_items', 'HOGAN.hogan.g_rocksdb_cache_bytes',
           'HOGAN.hogan.g_rocksdb_memtable_bytes', 'HOGAN.hogan.g_rocksdb_table_reader_bytes', 'HOGAN.hogan.g_tag_history_entries',
-          'HOGAN.hogan.g_tag_history_bytes', 'HOGAN.hogan.g_walk_running', 'SMA.malloc.g_bytes', 'SMA.Transient.g_bytes')
+          'HOGAN.hogan.g_tag_filter_bytes', 'HOGAN.hogan.g_tag_history_bytes', 'HOGAN.hogan.g_walk_running', 'SMA.malloc.g_bytes', 'SMA.Transient.g_bytes')
 
 def between(pre, post, ids):
     """CPU, I/O and engine deltas between two captures or samples. I/O is

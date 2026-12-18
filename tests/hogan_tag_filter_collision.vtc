@@ -1,0 +1,204 @@
+vtest "hogan: tag_filter= option validation, disabled filter, and forced collisions"
+
+# Check tag_filter= argument validation, then verify both tag_filter=0 (direct
+# exact disk checks) and tag_filter=24 (minimum 3-partition size, forcing
+# collisions across all 3 partitions) preserve exact invalidation across
+# purges and clean restarts.
+
+shell {
+	check() {
+		if out=$(timeout 20 vinyld -F -n ${tmpdir}/bad -a 127.0.0.1:0 \
+		    -b none -E ${libhogan} \
+		    -s "hogan=hogan,${tmpdir}/bad.db,16M,$1" 2>&1); then
+			echo "accepted: $1" >&2
+			exit 1
+		fi
+		if ! echo "$out" | grep -qF "$2"; then
+			echo "$1: expected \"$2\", got: $out" >&2
+			exit 1
+		fi
+	}
+	check "tag_filter=24" "tag_filter= needs tags="
+	check "tag_filter=0" "tag_filter= needs tags="
+	check "tags=X-Cache-Tags,tag_filter=16" "tag_filter must be 0 or 24 bytes to 4G"
+	check "tags=X-Cache-Tags,tag_filter=23" "tag_filter must be 0 or 24 bytes to 4G"
+	check "tags=X-Cache-Tags,tag_filter=5G" "tag_filter must be 0 or 24 bytes to 4G"
+	check "tags=X-Cache-Tags,tag_filter=bogus" "\"tag_filter=bogus\":"
+}
+
+# 1. tag_filter=0: filter disabled, every check goes straight to cf_tag_gen.
+server s1 {
+	rxreq
+	expect req.url == "/w"
+	txresp -hdr "X-Cache-Tags: witness" -body "w-v1"
+	rxreq
+	expect req.url == "/p"
+	txresp -hdr "X-Cache-Tags: victim" -body "p-v1"
+	rxreq
+	expect req.url == "/q"
+	txresp -hdr "X-Cache-Tags: victim2" -body "q-v1"
+	rxreq
+	expect req.url == "/p"
+	txresp -hdr "X-Cache-Tags: victim" -body "p-v2"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/h1.db,16M,tags=X-Cache-Tags,tag_filter=0" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+		sub vcl_recv {
+			if (req.method == "PURGE") {
+				if (hogan.invalidate("hogan", req.http.X-Purge-Tag)) { return (synth(200)); }
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	} -start
+
+client c1 {
+	txreq -url "/w"
+	rxresp
+	expect resp.body == "w-v1"
+	txreq -url "/p"
+	rxresp
+	expect resp.body == "p-v1"
+	txreq -url "/q"
+	rxresp
+	expect resp.body == "q-v1"
+
+	txreq -req PURGE -url "/" -hdr "X-Purge-Tag: victim"
+	rxresp
+	expect resp.status == 200
+	txreq -req PURGE -url "/" -hdr "X-Purge-Tag: victim2"
+	rxresp
+	expect resp.status == 200
+
+	txreq -url "/w"
+	rxresp
+	expect resp.body == "w-v1"
+	txreq -url "/p"
+	rxresp
+	expect resp.body == "p-v2"
+} -run
+
+vinyl v1 -expect HOGAN.hogan.g_tag_filter_bytes == 0
+vinyl v1 -expect HOGAN.hogan.c_tag_filter_skip == 0
+vinyl v1 -expect HOGAN.hogan.c_tag_gen_lookup > 0
+vinyl v1 -expect HOGAN.hogan.c_persist == 4
+server s1 -wait
+
+vinyl v1 -stop
+server s1 {
+	rxreq
+	expect req.url == "/q"
+	txresp -hdr "X-Cache-Tags: victim2" -body "q-v2"
+} -start
+vinyl v1 -start
+vinyl v1 -expect HOGAN.hogan.g_tag_filter_bytes == 0
+vinyl v1 -expect HOGAN.hogan.c_restored == 2
+
+client c1_after {
+	txreq -url "/w"
+	rxresp
+	expect resp.body == "w-v1"
+	txreq -url "/p"
+	rxresp
+	expect resp.body == "p-v2"
+	txreq -url "/q"
+	rxresp
+	expect resp.body == "q-v2"
+} -run
+server s1 -wait
+vinyl v1 -stop
+
+# 2. tag_filter=24 (3 partitions * 1 bucket = 24 bytes): every tag collides.
+server s1 {
+	rxreq
+	expect req.url == "/w"
+	txresp -hdr "X-Cache-Tags: witness" -body "w-v1"
+	rxreq
+	expect req.url == "/p"
+	txresp -hdr "X-Cache-Tags: victim" -body "p-v1"
+	rxreq
+	expect req.url == "/q"
+	txresp -hdr "X-Cache-Tags: victim2" -body "q-v1"
+	rxreq
+	expect req.url == "/p"
+	txresp -hdr "X-Cache-Tags: victim" -body "p-v2"
+} -start
+
+vinyl v2 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/h2.db,16M,tags=X-Cache-Tags,tag_filter=24" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+		sub vcl_recv {
+			if (req.method == "PURGE") {
+				if (hogan.invalidate("hogan", req.http.X-Purge-Tag)) { return (synth(200)); }
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	} -start
+
+client c2 -connect ${v2_sock} {
+	txreq -url "/w"
+	rxresp
+	expect resp.body == "w-v1"
+	txreq -url "/p"
+	rxresp
+	expect resp.body == "p-v1"
+	txreq -url "/q"
+	rxresp
+	expect resp.body == "q-v1"
+
+	txreq -req PURGE -url "/" -hdr "X-Purge-Tag: victim"
+	rxresp
+	expect resp.status == 200
+	txreq -req PURGE -url "/" -hdr "X-Purge-Tag: victim2"
+	rxresp
+	expect resp.status == 200
+
+	txreq -url "/w"
+	rxresp
+	expect resp.body == "w-v1"
+	txreq -url "/p"
+	rxresp
+	expect resp.body == "p-v2"
+} -run
+
+vinyl v2 -expect HOGAN.hogan.g_tag_filter_bytes == 24
+vinyl v2 -expect HOGAN.hogan.c_tag_filter_skip == 0
+vinyl v2 -expect HOGAN.hogan.c_tag_gen_lookup > 0
+vinyl v2 -expect HOGAN.hogan.c_persist == 4
+server s1 -wait
+
+vinyl v2 -stop
+server s1 {
+	rxreq
+	expect req.url == "/q"
+	txresp -hdr "X-Cache-Tags: victim2" -body "q-v2"
+} -start
+vinyl v2 -start
+vinyl v2 -expect HOGAN.hogan.g_tag_filter_bytes == 24
+vinyl v2 -expect HOGAN.hogan.c_restored == 2
+
+client c2_after -connect ${v2_sock} {
+	txreq -url "/w"
+	rxresp
+	expect resp.body == "w-v1"
+	txreq -url "/p"
+	rxresp
+	expect resp.body == "p-v2"
+	txreq -url "/q"
+	rxresp
+	expect resp.body == "q-v2"
+} -run
+server s1 -wait

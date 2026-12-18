@@ -1,7 +1,7 @@
 vtest "hogan: deterministic freshness reference model witnesses real bodies and IDs"
 
 # Deterministic trace freezes 19 events: duplicate alpha purges, two replacements,
-# unaffected keys and three unique purges that force tag_history=2's floor.
+# unaffected keys and three unrelated purges that must not cause collateral eviction.
 shell {
 	python3 -I ${testdir}/hogan_freshness_model.py serve ${tmpdir}/origin.port ${tmpdir}/origin.json </dev/null >/dev/null 2>&1 &
 	echo $! > ${tmpdir}/origin.pid
@@ -24,11 +24,11 @@ shell {
 	EOV
 }
 
-vinyl v1 -jail "-jnone" -arg "-E${libhogan}" -arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,tag_history=2" -vcl { backend none none; } -start
+vinyl v1 -jail "-jnone" -arg "-E${libhogan}" -arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags" -vcl { backend none none; } -start
 vinyl v1 -cliok "vcl.load model ${tmpdir}/model.vcl"
 vinyl v1 -cliok "vcl.use model"
 shell {python3 -I ${testdir}/hogan_freshness_model.py drive ${v1_addr} ${v1_port} $(cat ${tmpdir}/origin.port) ${tmpdir}/model.json}
-vinyl v1 -expect MAIN.backend_req == 9
+vinyl v1 -expect MAIN.backend_req == 7
 vinyl v1 -expect HOGAN.hogan.c_tag_purge_complete == 7
 vinyl v1 -expect HOGAN.hogan.c_persist_fail == 0
 shell {kill $(cat ${tmpdir}/origin.pid)}

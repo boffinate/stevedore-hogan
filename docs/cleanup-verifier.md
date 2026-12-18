@@ -44,7 +44,7 @@ Use unsigned integer IDs and generations, never floating-point values. Each atte
 
 An HTTP response carrying `hogan.object_id()` proves the ID was reserved; it does not prove the save committed. The audit must detect attempts that never reached storage.
 
-Provide the complete retained purge history and independently expected floor and high-water values, including floor raises and repeated purges. A missing older generation fails even if the highest remains. Do not infer those expectations from the database being audited. Empty history has no persisted floor/high records and uses zero in the ledger.
+Provide the complete retained purge history and independently expected floor (`0` for current builds) and high-water values, including repeated purges. A missing older generation fails even if the highest remains. Do not infer those expectations from the database being audited. Empty history has no persisted floor/high records and uses zero in the ledger.
 
 `boundary` must be `intermediate` or `covered`; the tool checks both the same way and copies the value to its report. The label does not prove coverage. A historical `index_enabled` field is accepted but ignored.
 
@@ -59,7 +59,7 @@ Keep the full JSON report and its ledger/checkpoint hashes, including failed aud
 
 The audit detects missing whole objects, unexpected or malformed records, wrong tags or body hashes, inconsistent record lengths, checkpoint mismatch and history mismatch.
 
-`invalidated_primaries` counts retained objects covered by a purge generation or floor. `valid_primaries` means valid against that history only: it does not validate TTLs, bans, HTTP headers, URL hashes or bytes actually delivered. Those require versioned HTTP checks and recovery tests.
+`invalidated_primaries` counts retained objects covered by a purge generation. `valid_primaries` means valid against that history only: it does not validate TTLs, bans, HTTP headers, URL hashes or bytes actually delivered. Those require versioned HTTP checks and recovery tests.
 
 The report also records allocated directory bytes, filesystem availability and RocksDB’s per-family SST/blob/live-data estimates. These describe one checkpoint. They do not prove that disk space has finished being reclaimed, measure write amplification or replace observations over a workload and drain interval. Separately sampled counters cannot establish a consistent checkpoint.
 

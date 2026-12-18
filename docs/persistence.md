@@ -8,7 +8,7 @@ Saves, metadata updates and deletes share an in-process queue. One writer commit
 
 `queue=` limits pending save-record bytes. A completed fetch waits when there is no room, unless writes are failing. Deletes and metadata updates do not count against that byte limit. The writer can also hold a batch while new saves queue behind it.
 
-With `linger=1000`, the writer waits up to 1 ms from the first record to collect a fuller batch. A save waiting for queue space, or shutdown, ends the wait. An object freed before its queued save starts is removed from the queue without being written (`c_cancel`). For tagged objects, expiry, a stale-hit check or background cleanup can also cancel a save while the writer copies it. Those saves count as cancellations, not persistence failures.
+With `linger=1000`, the writer waits up to 1 ms from the first record to collect a fuller batch. A save waiting for queue space, or shutdown, ends the wait. An object freed before its queued save starts is removed from the queue without being written (`c_cancel`). For tagged objects, expiry or a stale-hit check can also cancel a save while the writer copies it. Those saves count as cancellations, not persistence failures.
 
 ## What survives a stop or crash
 
@@ -64,7 +64,7 @@ Once any of these fails, `g_unclean` is 1 and the log says the next start emptie
 
 ### The write-ahead log
 
-Hogan writes nothing of ordinary runs to RocksDB's write-ahead log: saves, deletes, metadata updates, ban keys, purge history and background cleanup's removals all wait in the memtables until a memtable fills and is flushed to table and blob files. Each body then reaches the disk once, in a blob file, instead of once in the log and again at the flush. A log would buy nothing a restart can use, because a start after anything but a clean stop empties the store.
+Hogan writes nothing of ordinary runs to RocksDB's write-ahead log: saves, deletes, metadata updates, ban keys and purge history all wait in the memtables until a memtable fills and is flushed to table and blob files. Each body then reaches the disk once, in a blob file, instead of once in the log and again at the flush. A log would buy nothing a restart can use, because a start after anything but a clean stop empties the store.
 
 A clean stop stops every Hogan thread that writes, the writer last, then flushes every column family and waits for each flush. A flush writes and syncs its table and blob files, syncs the directory and records the files in the MANIFEST. Only then does the marker go. A flush that fails, at the stop or earlier, keeps the marker, so the next start empties the store. Writes after the flush, which go through no Hogan thread, still use the log with a sync each (`wopt_sync`). Nothing else of the run is in the log, so at the next start RocksDB replays only those, on top of the flushed files.
 
@@ -72,7 +72,7 @@ What a crash loses is everything since each column family's last flush, and the 
 
 When the store opens, Hogan synchronises the still-empty log once. Until some sync has covered the current log file, RocksDB synchronises the log's directory before every memtable flush, and without ordinary WAL writes nothing else ever does.
 
-The memtables hold more on average than they would with the log, since no flush is forced by the log's size: each family keeps writing until its own buffer is full. The default family, which holds ban keys and the purge history's floor, gets two buffers of an eighth of `memtable=`. See [memory](memory.md).
+The memtables hold more on average than they would with the log, since no flush is forced by the log's size: each family keeps writing until its own buffer is full. The default family, which holds ban keys and the purge history's boundary keys, gets two buffers of an eighth of `memtable=`. See [memory](memory.md).
 
 A start that finds `hogan.open` moves every file of the store, `hogan.closed` included, into a new subdirectory named `hogan-wiped.*`, opens an empty store, and deletes the moved files in a background thread. The info `LOG` files stay in place for diagnosis. Moving the files costs one rename per file, so start-up does not depend on the size of the store. `g_unclean_wipe` is 1 for the life of a child that started this way, and `g_wipe_files` counts the files still to delete. Until they are deleted they take disk space, and `disk=` counts them. A child that stops before deleting them all leaves the rest for the next start.
 
