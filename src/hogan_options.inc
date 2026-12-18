@@ -112,6 +112,16 @@ static void hogan_parse_args(struct hogan_sc *sc, const char *name, int ac, char
 		} else if (!strncmp(arg, "min_blob=", 9)) {
 			e = VNUM_2bytes(arg + 9, &u, 0);
 			sc->cfg.min_blob = u;
+		} else if (!strcmp(arg, "reaper=on")) {
+			sc->cfg.reaper = 1;
+			sc->cfg.reaper_set = 1;
+			e = NULL;
+		} else if (!strcmp(arg, "reaper=off")) {
+			sc->cfg.reaper = 0;
+			sc->cfg.reaper_set = 1;
+			e = NULL;
+		} else if (!strncmp(arg, "reaper=", 7)) {
+			e = "reaper must be on or off";
 		} else if (!strncmp(arg, "tags=", 5)) {
 			if (arg[5] == '\0' || strlen(arg + 5) > 128 ||
 			    strpbrk(arg + 5, " :\t,\r\n") != NULL)
@@ -352,6 +362,31 @@ static void hogan_parse_args(struct hogan_sc *sc, const char *name, int ac, char
 			else {
 				sc->test_stale_gate = strdup(arg + 16);
 				AN(sc->test_stale_gate);
+				e = NULL;
+			}
+		} else if (!strncmp(arg, "test_reaper_delay=", 18)) {
+			errno = 0;
+			lu = strtoul(arg + 18, &p, 10);
+			if (errno != 0 || !hogan_isdigit(arg[18]) || *p != '\0' || lu > 60000)
+				e = "test_reaper_delay must be 0 to 60000 (ms)";
+			else {
+				sc->test_reaper_delay_ms = (unsigned)lu;
+				sc->test_reaper_delay_set = 1;
+			}
+		} else if (!strncmp(arg, "test_reaper_pending_cap=", 24)) {
+			errno = 0;
+			lu = strtoul(arg + 24, &p, 10);
+			if (errno != 0 || !hogan_isdigit(arg[24]) || *p != '\0' || lu < 1 ||
+			    lu > HOGAN_REAPER_PENDING_MAX)
+				e = "test_reaper_pending_cap must be 1 to 65536";
+			else
+				sc->test_reaper_pending_cap = (size_t)lu;
+		} else if (!strncmp(arg, "test_reaper_gate=", 17)) {
+			if (arg[17] != '/')
+				e = "test_reaper_gate must be an absolute path";
+			else {
+				sc->test_reaper_gate = strdup(arg + 17);
+				AN(sc->test_reaper_gate);
 				e = NULL;
 			}
 		} else if (!strncmp(arg, "test_free_delay=", 16)) {

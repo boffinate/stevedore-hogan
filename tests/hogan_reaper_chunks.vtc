@@ -1,0 +1,142 @@
+vtest "hogan: resume scans across record and tag limits"
+
+shell {
+	echo x > ${tmpdir}/body.bin
+	python3 -I ${testdir}/hogan_backend.py ${tmpdir}/origin.port \
+	    ${tmpdir}/body.bin </dev/null >/dev/null 2>&1 &
+	echo $! > ${tmpdir}/origin.pid
+	for i in $(seq 50); do
+		test -f ${tmpdir}/origin.port && break
+		sleep 0.1
+	done
+	many=$(python3 -I -c 'print(",".join("t%03d" % i for i in range(270)))')
+	cat > ${tmpdir}/fill.vcl <<-EOV
+	vcl 4.1;
+	import hogan from "${vmodhogan}";
+	backend origin {
+		.host = "127.0.0.1";
+		.port = "$(cat ${tmpdir}/origin.port)";
+	}
+	sub vcl_recv {
+		if (req.method == "PURGE") {
+			if (hogan.invalidate("hogan", req.http.X-Purge-Tag)) {
+				return (synth(200));
+			}
+			return (synth(503));
+		}
+	}
+	sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+		set beresp.http.X-Obj = bereq.url;
+		if (bereq.url ~ "^/bulk") {
+			set beresp.http.X-Cache-Tags = "bulk";
+		} else if (bereq.url == "/many") {
+			set beresp.http.X-Cache-Tags = "$many";
+		} else if (bereq.url == "/after") {
+			set beresp.http.X-Cache-Tags = "t_after";
+		} else {
+			set beresp.http.X-Cache-Tags = "keep";
+		}
+	}
+	sub vcl_hit { if (hogan.stale()) { return (restart); } }
+	sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	EOV
+}
+
+# Mode A must find bulk objects beyond the first 1024 records.
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/bulk.db,16M,tags=X-Cache-Tags,test_reaper_delay=500" \
+	-vcl { backend none none; } -start
+vinyl v1 -cliok "vcl.load fill ${tmpdir}/fill.vcl"
+vinyl v1 -cliok "vcl.use fill"
+
+shell {
+	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} bulk 1 1090 2 miss &&
+	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} keep 1 10 2 miss
+}
+vinyl v1 -expect HOGAN.hogan.c_persist == 1100
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+client c1 {
+	txreq -req PURGE -hdr "X-Purge-Tag: bulk"
+	rxresp
+	expect resp.status == 200
+} -run
+vinyl v1 -expect HOGAN.hogan.c_reaper_pass >= 1
+vinyl v1 -expect HOGAN.hogan.c_reaper_killed == 1090
+vinyl v1 -expect HOGAN.hogan.g_objects == 10
+vinyl v1 -stop
+
+# Mode B must continue to /after even when /many fills the candidate array.
+vinyl v2 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/many.db,16M,tags=X-Cache-Tags,tag_filter=0,test_reaper_pending_cap=2,test_reaper_delay=500" \
+	-vcl { backend none none; } -start
+vinyl v2 -cliok "vcl.load fill ${tmpdir}/fill.vcl"
+vinyl v2 -cliok "vcl.use fill"
+
+client c2 -connect ${v2_sock} {
+	txreq -url "/many"
+	rxresp
+	expect resp.http.X-Obj == "/many"
+	txreq -url "/after"
+	rxresp
+	expect resp.http.X-Obj == "/after"
+	txreq -url "/keep"
+	rxresp
+	expect resp.http.X-Obj == "/keep"
+} -run
+vinyl v2 -expect HOGAN.hogan.c_persist == 3
+vinyl v2 -expect HOGAN.hogan.g_queue_items == 0
+
+client c2 -connect ${v2_sock} {
+	txreq -req PURGE -hdr "X-Purge-Tag: t265"
+	rxresp
+	expect resp.status == 200
+	txreq -req PURGE -hdr "X-Purge-Tag: t_after"
+	rxresp
+	expect resp.status == 200
+	txreq -req PURGE -hdr "X-Purge-Tag: t_extra"
+	rxresp
+	expect resp.status == 200
+} -run
+vinyl v2 -expect HOGAN.hogan.c_reaper_overflow >= 1
+vinyl v2 -expect HOGAN.hogan.c_reaper_pass >= 1
+vinyl v2 -expect HOGAN.hogan.c_reaper_killed == 2
+vinyl v2 -expect HOGAN.hogan.g_objects == 1
+
+client c2 -connect ${v2_sock} {
+	txreq -url "/keep"
+	rxresp
+	expect resp.http.X-Obj == "/keep"
+} -run
+vinyl v2 -expect MAIN.backend_req == 3
+
+# Digests sort by hash. Unlike t265, t099 sorts beyond candidate 256,
+# so the reaper must resume inside /many to find the match.
+client c2 -connect ${v2_sock} {
+	txreq -url "/many"
+	rxresp
+	expect resp.http.X-Obj == "/many"
+} -run
+vinyl v2 -expect HOGAN.hogan.c_persist == 4
+vinyl v2 -expect HOGAN.hogan.g_queue_items == 0
+client c2 -connect ${v2_sock} {
+	txreq -req PURGE -hdr "X-Purge-Tag: t099"
+	rxresp
+	expect resp.status == 200
+	txreq -req PURGE -hdr "X-Purge-Tag: t_after"
+	rxresp
+	expect resp.status == 200
+	txreq -req PURGE -hdr "X-Purge-Tag: t_extra"
+	rxresp
+	expect resp.status == 200
+} -run
+vinyl v2 -expect HOGAN.hogan.c_reaper_overflow == 2
+vinyl v2 -expect HOGAN.hogan.c_reaper_pass == 2
+vinyl v2 -expect HOGAN.hogan.c_reaper_killed == 3
+vinyl v2 -expect HOGAN.hogan.g_objects == 1
+
+shell {kill $(cat ${tmpdir}/origin.pid)}

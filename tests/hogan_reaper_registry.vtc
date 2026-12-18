@@ -1,0 +1,200 @@
+vtest "hogan: tag reaper registry tracks live and restored tagged objects"
+
+# 1. With tags= enabled (reaper=on by default), an untagged object leaves
+#    g_tag_registry_bytes at 0, a tagged object increments it, and expiry
+#    returns it to 0 once the object is freed.
+# 2. Restarting onto the same RocksDB restores the tagged object via
+#    hogan_loader and populates the tag registry (g_tag_registry_bytes > 0);
+#    purging the restored object returns g_tag_registry_bytes to 0.
+# 3. With reaper=off, g_tag_registry_bytes stays 0 across both live inserts
+#    and restart restoration of tagged objects.
+# 4. reaper=on / reaper=off without tags= and invalid reaper= values are
+#    refused at startup.
+
+server s1 {
+	rxreq
+	expect req.url == "/untagged"
+	txresp -body "plain"
+	rxreq
+	expect req.url == "/short"
+	txresp -hdr "X-Cache-Tags: ephemeral" -body "short"
+	rxreq
+	expect req.url == "/keep"
+	txresp -hdr "X-Cache-Tags: alpha,beta" -body "keep"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/h1.db,16M,tags=X-Cache-Tags" \
+	-arg "-pshortlived=0" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+
+		sub vcl_recv {
+			if (req.method == "PURGE") {
+				return (purge);
+			}
+		}
+		sub vcl_backend_fetch {
+			hogan.begin_fetch("hogan");
+		}
+		sub vcl_backend_response {
+			set beresp.grace = 0s;
+			set beresp.keep = 0s;
+			if (bereq.url == "/short") {
+				set beresp.ttl = 2s;
+			} else {
+				set beresp.ttl = 1h;
+			}
+		}
+	} -start
+
+# Untagged object in a tagged store must not register any tags.
+client c1 {
+	txreq -url "/untagged"
+	rxresp
+	expect resp.body == "plain"
+} -run
+
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_registry_bytes == 0
+
+# Tagged short-TTL object increments the registry, then returns it to 0 on expiry.
+client c1 {
+	txreq -url "/short"
+	rxresp
+	expect resp.body == "short"
+} -run
+
+vinyl v1 -expect HOGAN.hogan.c_persist == 2
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_registry_bytes > 0
+
+delay 3
+vinyl v1 -expect MAIN.n_expired == 1
+vinyl v1 -expect HOGAN.hogan.c_delete == 1
+vinyl v1 -expect HOGAN.hogan.g_tag_registry_bytes == 0
+
+# Purge the untagged object, then persist one tagged object for the restart test.
+client c1 {
+	txreq -req PURGE -url "/untagged"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/keep"
+	rxresp
+	expect resp.body == "keep"
+} -run
+
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_persist == 3
+vinyl v1 -expect HOGAN.hogan.c_delete == 2
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_registry_bytes > 0
+vinyl v1 -stop
+
+# Restart on the same db with explicit reaper=on: loader must restore and register.
+vinyl v2 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/h1.db,16M,tags=X-Cache-Tags,reaper=on" \
+	-vcl {
+		import hogan from "${vmodhogan}";
+		backend none none;
+
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+
+		sub vcl_recv {
+			if (req.method == "PURGE") {
+				return (purge);
+			}
+		}
+	} -start
+
+vinyl v2 -expect HOGAN.hogan.c_restored == 1
+vinyl v2 -expect HOGAN.hogan.g_tag_registry_bytes > 0
+
+client c2 -connect ${v2_sock} {
+	txreq -url "/keep"
+	rxresp
+	expect resp.body == "keep"
+	txreq -req PURGE -url "/keep"
+	rxresp
+	expect resp.status == 200
+} -run
+
+vinyl v2 -expect HOGAN.hogan.c_delete == 1
+vinyl v2 -expect HOGAN.hogan.g_tag_registry_bytes == 0
+vinyl v2 -vsc HOGAN.*
+vinyl v2 -stop
+
+# With reaper=off, tagged inserts and restarts keep g_tag_registry_bytes == 0.
+server s1 {
+	rxreq
+	expect req.url == "/off"
+	txresp -hdr "X-Cache-Tags: alpha,beta" -body "off-body"
+} -start
+
+vinyl v3 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/h3.db,16M,tags=X-Cache-Tags,reaper=off" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+
+		sub vcl_backend_fetch {
+			hogan.begin_fetch("hogan");
+		}
+		sub vcl_backend_response {
+			set beresp.ttl = 1h;
+		}
+	} -start
+
+client c3 -connect ${v3_sock} {
+	txreq -url "/off"
+	rxresp
+	expect resp.body == "off-body"
+} -run
+
+server s1 -wait
+vinyl v3 -expect HOGAN.hogan.c_persist == 1
+vinyl v3 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v3 -expect HOGAN.hogan.g_tag_registry_bytes == 0
+vinyl v3 -stop
+
+vinyl v4 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/h3.db,16M,tags=X-Cache-Tags,reaper=off" \
+	-vcl {
+		import hogan from "${vmodhogan}";
+		backend none none;
+
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	} -start
+
+vinyl v4 -expect HOGAN.hogan.c_restored == 1
+vinyl v4 -expect HOGAN.hogan.g_tag_registry_bytes == 0
+vinyl v4 -vsc HOGAN.*
+vinyl v4 -stop
+
+# Option validation errors.
+shell -err -expect "reaper= needs tags=" {
+	exec timeout 20 vinyld -F -n ${tmpdir}/v5 -a 127.0.0.1:0 -b none \
+	    -E ${libhogan} -s hogan=hogan,${tmpdir}/h5,16M,reaper=on
+}
+
+shell -err -expect "reaper= needs tags=" {
+	exec timeout 20 vinyld -F -n ${tmpdir}/v6 -a 127.0.0.1:0 -b none \
+	    -E ${libhogan} -s hogan=hogan,${tmpdir}/h6,16M,reaper=off
+}
+
+shell -err -expect "reaper must be on or off" {
+	exec timeout 20 vinyld -F -n ${tmpdir}/v7 -a 127.0.0.1:0 -b none \
+	    -E ${libhogan} -s hogan=hogan,${tmpdir}/h7,16M,tags=X-Cache-Tags,reaper=foo
+}

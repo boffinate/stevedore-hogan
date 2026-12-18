@@ -1,0 +1,81 @@
+vtest "hogan: pending tag overflow reaps all three invalidated tags"
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: t1" -body "a"
+	rxreq
+	expect req.url == "/b"
+	txresp -hdr "X-Cache-Tags: t2" -body "b"
+	rxreq
+	expect req.url == "/c"
+	txresp -hdr "X-Cache-Tags: t3" -body "c"
+	rxreq
+	expect req.url == "/live"
+	txresp -hdr "X-Cache-Tags: keep" -body "live"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_reaper_delay=1000,test_reaper_pending_cap=2" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.method == "PURGE") {
+				if (hogan.invalidate("hogan", req.http.X-Purge-Tag)) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	} -start
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "a"
+	txreq -url "/b"
+	rxresp
+	expect resp.body == "b"
+	txreq -url "/c"
+	rxresp
+	expect resp.body == "c"
+	txreq -url "/live"
+	rxresp
+	expect resp.body == "live"
+} -run
+
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_persist == 4
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.g_objects == 4
+
+client c1 {
+	txreq -req PURGE -url "/" -hdr "X-Purge-Tag: t1"
+	rxresp
+	expect resp.status == 200
+	txreq -req PURGE -url "/" -hdr "X-Purge-Tag: t2"
+	rxresp
+	expect resp.status == 200
+	txreq -req PURGE -url "/" -hdr "X-Purge-Tag: t3"
+	rxresp
+	expect resp.status == 200
+} -run
+
+vinyl v1 -expect HOGAN.hogan.c_reaper_overflow >= 1
+vinyl v1 -expect HOGAN.hogan.c_reaper_pass >= 1
+vinyl v1 -expect HOGAN.hogan.c_reaper_killed == 3
+vinyl v1 -expect HOGAN.hogan.g_objects == 1
+
+client c1 {
+	txreq -url "/live"
+	rxresp
+	expect resp.body == "live"
+} -run
+
+vinyl v1 -expect MAIN.backend_req == 4

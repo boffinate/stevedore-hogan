@@ -1,0 +1,139 @@
+vtest "hogan: reaper retains work through write failure and can stop while paused"
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: t1" -body "old"
+	rxreq
+	expect req.url == "/b"
+	txresp -hdr "X-Cache-Tags: t2" -body "second"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/v1store.db,16M,tags=X-Cache-Tags,test_reaper_delay=100,test_write_fail=${tmpdir}/wfail" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.method == "PURGE") {
+				if (hogan.invalidate("hogan", req.http.X-Purge-Tag)) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	} -start
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "old"
+} -run
+
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+shell {touch ${tmpdir}/wfail}
+
+client c1 {
+	txreq -url "/b"
+	rxresp
+	expect resp.body == "second"
+} -run
+
+server s1 -wait
+
+vinyl v1 -expect HOGAN.hogan.c_write_fail >= 1
+
+# Tag generations bypass the failing object writer.
+
+client c1 {
+	txreq -req PURGE -hdr "X-Purge-Tag: t1"
+	rxresp
+	expect resp.status == 200
+} -run
+
+delay 0.4
+
+vinyl v1 -expect HOGAN.hogan.c_reaper_killed == 0
+vinyl v1 -expect HOGAN.hogan.c_reaper_pass == 0
+
+shell {rm ${tmpdir}/wfail}
+
+vinyl v1 -expect HOGAN.hogan.c_reaper_killed == 1
+vinyl v1 -expect HOGAN.hogan.c_reaper_pass >= 1
+vinyl v1 -expect HOGAN.hogan.g_objects == 1
+
+vinyl v1 -stop
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: t1" -body "old"
+	rxreq
+	expect req.url == "/b"
+	txresp -hdr "X-Cache-Tags: t2" -body "second"
+} -start
+
+vinyl v2 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/v2store.db,16M,tags=X-Cache-Tags,test_reaper_delay=100,test_write_fail=${tmpdir}/wfail2" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.method == "PURGE") {
+				if (hogan.invalidate("hogan", req.http.X-Purge-Tag)) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	} -start
+
+client c2 -connect ${v2_sock} {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "old"
+} -run
+
+vinyl v2 -expect HOGAN.hogan.c_persist == 1
+vinyl v2 -expect HOGAN.hogan.g_queue_items == 0
+
+shell {touch ${tmpdir}/wfail2}
+
+client c2 -connect ${v2_sock} {
+	txreq -url "/b"
+	rxresp
+	expect resp.body == "second"
+} -run
+
+server s1 -wait
+
+vinyl v2 -expect HOGAN.hogan.c_write_fail >= 1
+
+# Tag generations bypass the failing object writer.
+
+client c2 -connect ${v2_sock} {
+	txreq -req PURGE -hdr "X-Purge-Tag: t1"
+	rxresp
+	expect resp.status == 200
+} -run
+
+delay 0.4
+
+vinyl v2 -expect HOGAN.hogan.c_reaper_killed == 0
+vinyl v2 -expect HOGAN.hogan.c_reaper_pass == 0
+
+vinyl v2 -stop
+
+shell {rm ${tmpdir}/wfail2}

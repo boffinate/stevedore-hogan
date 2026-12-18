@@ -869,6 +869,27 @@
 	:level:	info
 	:oneliner:	Exact tag generation lookups that failed or decoded corrupt
 
+.. vinyl_vsc:: g_tag_registry_bytes
+	:type:	gauge
+	:level:	info
+	:format: bytes
+	:oneliner:	RAM allocated for the sharded tag reaper object registry
+
+.. vinyl_vsc:: c_reaper_pass
+	:type:	counter
+	:level:	info
+	:oneliner:	Completed background tag reaper passes
+
+.. vinyl_vsc:: c_reaper_killed
+	:type:	counter
+	:level:	info
+	:oneliner:	Kill requests issued by the background tag reaper
+
+.. vinyl_vsc:: c_reaper_overflow
+	:type:	counter
+	:level:	info
+	:oneliner:	Background tag reaper passes that fell back to overflow disk lookup mode
+
 .. vinyl_vsc:: g_tag_filter_bytes
 	:type:	gauge
 	:level:	info

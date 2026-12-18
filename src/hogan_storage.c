@@ -459,6 +459,7 @@ struct hogan_obj {
 	/* Finished and not saved: charged is its share of g_unsaved_bytes.
 	 * Implies UNCOUNTED. */
 #define HO_F_UNSAVED	 (1U << 11)
+#define HO_F_REGISTERED	 (1U << 12)
 #define HO_F_TAGGED	 (1U << 13)
 #define HO_F_TAG_INVALID (1U << 14)
 /* vary_len is a dictionary index rather than an inline byte length. */
@@ -580,10 +581,22 @@ struct hogan_tag_batch {
 	unsigned	n;
 };
 
+#define HOGAN_REG_BUCKETS	 256
+#define HOGAN_REAPER_PENDING_MAX 65536
+
+struct hogan_reg {
+	pthread_mutex_t	 mtx;
+	struct objcore **slots;
+	size_t		 count;
+	size_t		 capacity;
+};
+
 struct hogan_sc {
 	unsigned		magic;
 	const struct stevedore *stv;
 	struct VSC_hogan       *stats;
+
+	struct hogan_reg reg[HOGAN_REG_BUCKETS];
 
 	struct lock mtx;
 	VCL_BYTES   mem_alloc;
@@ -682,6 +695,8 @@ struct hogan_sc {
 		/* tags= enables exact response-header tags for this store. Pending sets
 		 * remain visible until their atomic save batch commits. */
 		char	*tags_header;
+		int	 reaper;
+		int	 reaper_set;
 		unsigned tag_max_count;
 		size_t	 tag_max_bytes;
 		uint64_t tag_pending_limit;
@@ -901,6 +916,19 @@ struct hogan_sc {
 		pthread_t purger;
 	} tags;
 
+	struct {
+		pthread_mutex_t	 mtx;
+		pthread_cond_t	 cond;
+		pthread_t	 thread;
+		int		 started;
+		int		 dirty;
+		int		 pending_overflow;
+		vtim_mono	 first_dirty_t;
+		uint64_t	 pending_gen_high;
+		struct hg_entry *pending;
+		size_t		 pending_count;
+	} reaper;
+
 #ifdef HOGAN_DEBUG
 	uint64_t test_read_fail;
 	uint64_t test_reads; /* atomic */
@@ -934,6 +962,10 @@ struct hogan_sc {
 	char	*test_publish_gate;
 	char	*test_fetch_end_gate;
 	char	*test_stale_gate;
+	unsigned test_reaper_delay_ms;
+	int	 test_reaper_delay_set;
+	size_t	 test_reaper_pending_cap;
+	char	*test_reaper_gate;
 #endif
 };
 
@@ -2235,6 +2267,137 @@ static inline uint64_t hogan_mix(uint64_t h)
 	h *= 0xc4ceb9fe1a85ec53ULL;
 	h ^= h >> 33;
 	return h;
+}
+
+static size_t hogan_reg_slot(uint64_t id, size_t capacity)
+{
+	return (hogan_mix(id) >> 8) & (capacity - 1);
+}
+
+/* Slots contain only objcore pointers. Immutable ids live in stubs.
+ * Each shard grows independently, limiting expiry pauses and resize peaks. */
+static int hogan_reg_resize(struct hogan_sc *sc, struct hogan_reg *r, size_t capacity)
+{
+	struct objcore **slots;
+	size_t		 i, pos;
+
+	slots = calloc(capacity, sizeof *slots);
+	if (slots == NULL)
+		return 0;
+	for (i = 0; i < r->capacity; i++) {
+		if (r->slots[i] == NULL)
+			continue;
+		pos = hogan_reg_slot(hogan_ho(r->slots[i])->id, capacity);
+		while (slots[pos] != NULL)
+			pos = (pos + 1) & (capacity - 1);
+		slots[pos] = r->slots[i];
+	}
+	free(r->slots);
+	r->slots = slots;
+	(void)__atomic_add_fetch(&sc->stats->g_tag_registry_bytes,
+	    (capacity - r->capacity) * sizeof *slots, __ATOMIC_RELAXED);
+	r->capacity = capacity;
+	return 1;
+}
+
+static int hogan_reg_insert(struct hogan_sc *sc, struct objcore *oc, struct hogan_obj *ho)
+{
+	struct hogan_reg *r;
+	size_t		  pos;
+	int		  ok = 1;
+
+	r = &sc->reg[hogan_mix(ho->id) & (HOGAN_REG_BUCKETS - 1)];
+	PTOK(pthread_mutex_lock(&r->mtx));
+	if (hogan_flags(ho) & HO_F_REGISTERED)
+		goto done;
+	if (r->capacity == 0 || r->count + 1 > r->capacity * 3 / 4) {
+		if (!hogan_reg_resize(sc, r, r->capacity == 0 ? 16 : r->capacity * 2)) {
+			ok = 0;
+			goto done;
+		}
+	}
+	pos = hogan_reg_slot(ho->id, r->capacity);
+	while (r->slots[pos] != NULL) {
+		assert(hogan_ho(r->slots[pos])->id != ho->id);
+		pos = (pos + 1) & (r->capacity - 1);
+	}
+	r->slots[pos] = oc;
+	r->count++;
+	hogan_flag_set(ho, HO_F_REGISTERED);
+done:
+	PTOK(pthread_mutex_unlock(&r->mtx));
+	return ok;
+}
+
+/* Expiry removes the pointer before dropping its reference. Backward shift
+ * deletion avoids tombstones and never allocates on the removal path. */
+static void hogan_reg_remove(struct hogan_sc *sc, struct objcore *oc, struct hogan_obj *ho)
+{
+	struct hogan_reg *r;
+	size_t		  hole, next, home, mask;
+
+	if (!(hogan_flags(ho) & HO_F_REGISTERED))
+		return;
+	r = &sc->reg[hogan_mix(ho->id) & (HOGAN_REG_BUCKETS - 1)];
+	PTOK(pthread_mutex_lock(&r->mtx));
+	if (!(hogan_flags(ho) & HO_F_REGISTERED))
+		goto done;
+	assert(r->capacity > 0);
+	mask = r->capacity - 1;
+	hole = hogan_reg_slot(ho->id, r->capacity);
+	while (r->slots[hole] != oc) {
+		AN(r->slots[hole]);
+		hole = (hole + 1) & mask;
+	}
+	for (next = (hole + 1) & mask; r->slots[next] != NULL; next = (next + 1) & mask) {
+		home = hogan_reg_slot(hogan_ho(r->slots[next])->id, r->capacity);
+		if (((hole - home) & mask) < ((next - home) & mask)) {
+			r->slots[hole] = r->slots[next];
+			hole = next;
+		}
+	}
+	r->slots[hole] = NULL;
+	r->count--;
+	hogan_flag_clear(ho, HO_F_REGISTERED);
+	/* Reclaim the full array when a shard empties. Other removals cannot
+	 * fail or incur an allocation on Vinyl's single expiry thread. */
+	if (r->count == 0) {
+		(void)__atomic_sub_fetch(&sc->stats->g_tag_registry_bytes,
+		    r->capacity * sizeof *r->slots, __ATOMIC_RELAXED);
+		free(r->slots);
+		r->slots = NULL;
+		r->capacity = 0;
+	}
+done:
+	PTOK(pthread_mutex_unlock(&r->mtx));
+}
+
+/* Look up an object by id and take a hash reference while holding r->mtx.
+ * OEV_EXPIRE calls hogan_reg_remove() and waits on r->mtx before expiry drops
+ * its reference, so any oc still present here has oc->refcnt > 0 for HSH_Ref().
+ * Lock order: r->mtx -> oh->mtx (HSH_Ref() acquires oc->objhead->mtx). */
+static struct objcore *hogan_reg_ref(struct hogan_sc *sc, uint64_t id)
+{
+	struct hogan_reg *r;
+	struct objcore	 *oc = NULL;
+	size_t		  pos;
+
+	r = &sc->reg[hogan_mix(id) & (HOGAN_REG_BUCKETS - 1)];
+	PTOK(pthread_mutex_lock(&r->mtx));
+	if (r->count == 0)
+		goto done;
+	pos = hogan_reg_slot(id, r->capacity);
+	while (r->slots[pos] != NULL) {
+		if (hogan_ho(r->slots[pos])->id == id) {
+			oc = r->slots[pos];
+			HSH_Ref(oc);
+			break;
+		}
+		pos = (pos + 1) & (r->capacity - 1);
+	}
+done:
+	PTOK(pthread_mutex_unlock(&r->mtx));
+	return oc;
 }
 
 static uint64_t hogan_saved_hash(
@@ -5101,6 +5264,7 @@ static void v_matchproto_(objfree_f) hogan_objfree(struct worker *wrk, struct ob
 	}
 	sc = hogan_sc_of(oc);
 	ho = hogan_ho(oc);
+	hogan_reg_remove(sc, oc, ho);
 #ifdef HOGAN_DEBUG
 	if (sc->test_free_delay > 0)
 		(void)usleep(sc->test_free_delay);
@@ -5387,6 +5551,7 @@ static void v_matchproto_(obj_event_f)
 	if (oc->stobj->stevedore != sc->stv || oc->stobj->priv2 == 0)
 		return;
 	ho = hogan_ho(oc);
+	hogan_reg_remove(sc, oc, ho);
 	if (sc->cfg.tags_header != NULL) {
 		PTOK(pthread_mutex_lock(&sc->meta_stripes[ho->id % HOGAN_STRIPES].mtx));
 		hogan_flag_set(ho, HO_F_TAG_INVALID);
@@ -5825,6 +5990,9 @@ static void v_matchproto_(obj_event_f)
 	CHECK_OBJ_NOTNULL(oc, OBJCORE_MAGIC);
 	if (sc->cfg.tags_header == NULL)
 		return;
+	if (sc->cfg.reaper && !hogan_closing(sc) && oc->stobj->stevedore == sc->stv &&
+	    oc->stobj->priv2 != 0 && (hogan_flags(hogan_ho(oc)) & HO_F_TAGGED))
+		(void)hogan_reg_insert(sc, oc, hogan_ho(oc));
 	bo = THR_GetBusyobj();
 	if (!hogan_oc_stubbed(oc) && bo != NULL && bo->fetch_objcore == oc) {
 #ifdef HOGAN_DEBUG
@@ -7724,7 +7892,10 @@ static void v_matchproto_(storage_init_f)
 		ARGV_ERR("(-s%s) size \"%s\": too small\n", parent->name, av[1]);
 	sc->cfg.mem_max = u;
 
+	sc->cfg.reaper = 1;
 	hogan_parse_args(sc, parent->name, ac, av, &memtable_set, &gc_cutoff_set);
+	if (sc->cfg.reaper_set && sc->cfg.tags_header == NULL)
+		ARGV_ERR("(-s%s) reaper= needs tags=\n", parent->name);
 	if (sc->cfg.q_cap == 0) {
 		sc->cfg.q_cap = sc->cfg.mem_max / 8;
 		if (sc->cfg.q_cap > 64 << 20)
@@ -7836,6 +8007,7 @@ static void v_matchproto_(storage_init_f)
 	}
 }
 
+#include "hogan_reaper.inc"
 #include "hogan_purge.inc"
 #include "hogan_stale.inc"
 
@@ -7857,6 +8029,8 @@ static void v_matchproto_(storage_open_f) hogan_open(struct stevedore *st)
 		lck_hogan = Lck_CreateClass(NULL, "hogan");
 	Lck_New(&sc->mtx, lck_hogan);
 	PTOK(pthread_mutex_init(&sc->res_mtx, NULL));
+	for (i = 0; i < HOGAN_REG_BUCKETS; i++)
+		PTOK(pthread_mutex_init(&sc->reg[i].mtx, NULL));
 	for (i = 0; i < HOGAN_STRIPES; i++) {
 		PTOK(pthread_mutex_init(&sc->stripes[i], NULL));
 		PTOK(pthread_mutex_init(&sc->meta_stripes[i].mtx, NULL));
@@ -7874,12 +8048,14 @@ static void v_matchproto_(storage_open_f) hogan_open(struct stevedore *st)
 	PTOK(pthread_mutex_init(&sc->q.mtx, NULL));
 	PTOK(pthread_mutex_init(&sc->ring_mtx, NULL));
 	PTOK(pthread_mutex_init(&sc->q.bans_mtx, NULL));
-	/* The linger and gauge deadlines are monotonic: a wall-clock step
-	 * must not stall the writer or the gauges. */
+	PTOK(pthread_mutex_init(&sc->reaper.mtx, NULL));
+	/* The linger, gauge and reaper deadlines are monotonic: a wall-clock
+	 * step must not stall the writer, the gauges or the reaper. */
 	PTOK(pthread_condattr_init(&ca));
 	PTOK(pthread_condattr_setclock(&ca, CLOCK_MONOTONIC));
 	PTOK(pthread_cond_init(&sc->q.work, &ca));
 	PTOK(pthread_cond_init(&sc->disk.g_cond, &ca));
+	PTOK(pthread_cond_init(&sc->reaper.cond, &ca));
 	PTOK(pthread_condattr_destroy(&ca));
 	PTOK(pthread_mutex_init(&sc->disk.g_mtx, NULL));
 	PTOK(pthread_cond_init(&sc->q.done, NULL));
@@ -7947,6 +8123,10 @@ static void v_matchproto_(storage_open_f) hogan_open(struct stevedore *st)
 	(void)ObjSubscribeEvents(hogan_oc_expire, sc, OEV_EXPIRE);
 	WRK_BgThread(&sc->load.loader, "hogan-load", hogan_loader, sc);
 	PTOK(pthread_join(sc->load.loader, NULL));
+	if (sc->cfg.tags_header != NULL && sc->cfg.reaper) {
+		WRK_BgThread(&sc->reaper.thread, "hogan-reaper", hogan_reaper, sc);
+		sc->reaper.started = 1;
+	}
 	/* mgt_launch_child() kills a child that has not answered within the
 	 * larger of the two, and the next start then empties the store. */
 	took = VTIM_mono() - t0;
@@ -8035,6 +8215,7 @@ static void v_matchproto_(storage_close_f) hogan_close(const struct stevedore *s
 		/* No new saves. Deletes and metadata updates still queue:
 		 * the expiry thread runs until EXP_Shutdown(). */
 		hogan_set_closing(sc);
+		hogan_reaper_join(sc);
 		if (sc->load.wiper_started) {
 			__atomic_store_n(&sc->load.wiper_stop, 1, __ATOMIC_RELEASE);
 			PTOK(pthread_join(sc->load.wiper, NULL));
@@ -8050,6 +8231,8 @@ static void v_matchproto_(storage_close_f) hogan_close(const struct stevedore *s
 		PTOK(pthread_cond_broadcast(&sc->tags.purge_cond));
 		PTOK(pthread_mutex_unlock(&sc->tags.purge_mtx));
 		PTOK(pthread_join(sc->tags.purger, NULL));
+		free(sc->reaper.pending);
+		sc->reaper.pending = NULL;
 	}
 	/* Stopped like the writer, so that no hogan thread is inside
 	 * RocksDB while the child exits. */

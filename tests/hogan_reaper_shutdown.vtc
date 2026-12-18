@@ -1,0 +1,107 @@
+vtest "hogan: stop interrupts a gated pass and restore honours the purge"
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: t1" -body "old"
+	rxreq
+	expect req.url == "/keep"
+	txresp -hdr "X-Cache-Tags: keep" -body "retained"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_reaper_delay=100,test_reaper_gate=${tmpdir}/gate" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.method == "PURGE") {
+				if (hogan.invalidate("hogan", req.http.X-Purge-Tag)) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	} -start
+
+client c1 {
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "old"
+	txreq -url "/keep"
+	rxresp
+	expect resp.body == "retained"
+} -run
+
+server s1 -wait
+
+vinyl v1 -expect HOGAN.hogan.c_persist == 2
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+shell {touch ${tmpdir}/gate}
+
+client c1 {
+	txreq -req PURGE -hdr "X-Purge-Tag: t1"
+	rxresp
+	expect resp.status == 200
+} -run
+
+shell {
+	timeout 10 sh -c 'until test -f ${tmpdir}/gate.held; do sleep 0.01; done'
+}
+
+# Keep both the active and pending digest tables allocated at shutdown.
+client c1 {
+	txreq -req PURGE -hdr "X-Purge-Tag: unrelated"
+	rxresp
+	expect resp.status == 200
+} -run
+
+vinyl v1 -stop
+
+shell {rm ${tmpdir}/gate}
+
+server s1 {
+	rxreq
+	expect req.url == "/a"
+	txresp -hdr "X-Cache-Tags: t1" -body "fresh"
+} -start
+
+vinyl v2 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_reaper_delay=100" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.method == "PURGE") {
+				if (hogan.invalidate("hogan", req.http.X-Purge-Tag)) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	} -start
+
+vinyl v2 -expect HOGAN.hogan.c_restored == 1
+
+client c2 -connect ${v2_sock} {
+	txreq -url "/keep"
+	rxresp
+	expect resp.body == "retained"
+	txreq -url "/a"
+	rxresp
+	expect resp.body == "fresh"
+} -run
+
+server s1 -wait
+vinyl v2 -expect MAIN.backend_req == 1

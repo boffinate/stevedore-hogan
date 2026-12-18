@@ -171,6 +171,7 @@ static int hogan_tag_generation_write(
 	sc->tags.in_flight.n = 0;
 	sc->tags.epoch++;
 	PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));
+	hogan_reaper_note_purges(sc, updates, nupdates);
 	result = 0;
 done:
 	if (order_locked)

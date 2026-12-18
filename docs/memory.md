@@ -27,6 +27,8 @@ The writer’s batch can hold up to `queue=` bytes of copied save records in add
 
 Purge generations live on disk in RocksDB's `tag_gen` column family rather than in a full RAM hash table. In front of `tag_gen`, a tagged store allocates one fixed-size 3-partition 64-bit tag filter of `tag_filter=` bytes (`32M`, or 33,554,432 bytes, by default; `0` disables it; maximum `4G`). That allocation never resizes or triggers rebuild pauses during purges, and is reported by `g_tag_filter_bytes`.
 
+Alongside the filter, budget about 17 bytes per live tagged object for the reaper registry, including objects reduced to stubs. This estimate depends on the workload. Each shard doubles at 75% occupancy and releases its allocation only when empty, so peak allocations can persist after broad purges. Watch `g_tag_registry_bytes` for actual registry memory outside the RAM size. Budget up to 6 MiB more per active store for the pending and work digest tables, which Hogan allocates on demand and excludes from this gauge. Setting `reaper=off` removes both costs.
+
 `tag_gen` also keeps Bloom filters on its bottommost level (`read_filter=`, 10 bits/key by default), which share the `blockcache=` budget (`16M` default). When `tag_gen` retains millions of distinct purged tags, consider raising `blockcache=` as well as `tag_filter=`; see [purge history and the tag filter](disk-tags.md#purge-history-and-the-tag-filter).
 
 ## Memory per object
@@ -39,6 +41,7 @@ Hogan keeps a small *stub* for an object whose body and headers have left RAM. V
 | `hogan_st` allocation wrapper | 80 bytes per allocation | One for headers and one per resident body chunk | No |
 | `hogan_obj` stub | 48 bytes; 80 bytes with an inline 27-byte Vary value | Until the object is freed | No |
 | `hogan_res` resident state | 64 bytes | While the object is resident | No |
+| Reaper registry (`reaper=on`) | About 17 bytes per tagged object | Until the shard empties | No |
 | Resident tag-digest slice (`tags=` only) | 16 bytes per distinct tag | While saved or post-purge checked and resident | Yes |
 | `hogan_rec` save record | 72 bytes requested, 80 bytes allocated | While a save is queued | No |
 | Vinyl objcore, objhead and related structures | About 408 bytes in the measured workload | Until the object is freed | No |

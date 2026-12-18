@@ -145,7 +145,9 @@ On open, Hogan validates `tag_gen`, rejects stores with a nonzero legacy `tag_ge
 
 Format 5 stores generations in the `tag_gen` column family and each object’s sorted, distinct 128-bit tag digests in a versioned suffix of its `fixed` record. Untagged objects have an explicit untagged encoding. The `meta`, `fixed` and `body` records commit together. See [storage format](storage-format.md).
 
-The current implementation has no tag-to-object disk index and no background tag-purge reaper. Invalidated objects wait for a stale lookup, expiry, capacity eviction or a clean restart (whose loader skips and deletes them during restore). Under large cold purges whose objects are not requested again, dead objects remain charged against `objects=` and `disk=` (and can displace older live objects once a capacity limit is reached) until evicted, expired or restarted. Objects keep their memory and capacity charge until outstanding readers release them, and physical bytes are reclaimed later by compaction and blob garbage collection. Purge completion and disk-space recovery remain separate events.
+With `tags=`, Hogan defaults to `reaper=on`. The reaper scans saved records after tag purges and uses a registry that costs about 17 bytes per live tagged object. By default, the reaper groups purges for 5 s, scans fixed records up to the newest purge generation and waits at least 60 s after each pass before starting another. Set `reaper=off` to skip background cleanup and the registry. Hogan rejects either setting without `tags=`.
+
+Cleanup is best effort. A scan can miss unsaved objects and saves still in progress. The `hogan.stale()` checks at hit and delivery remain authoritative in both modes. Outstanding readers delay deletion, and compaction and blob garbage collection reclaim disk space later.
 
 Memory outside the configured RAM size includes the fixed `tag_filter=` allocation (`32M` by default when `tags=` is set), `tag_gen` RocksDB buffers and pending decoded tags.
 

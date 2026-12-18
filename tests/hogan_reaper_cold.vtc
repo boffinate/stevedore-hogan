@@ -1,0 +1,98 @@
+vtest "hogan: the reaper frees a cold stub and a resident without a lookup"
+
+server s1 {
+	rxreq
+	expect req.url == "/stub"
+	txresp -hdr "X-Cache-Tags: cold" -bodylen 700000
+	rxreq
+	expect req.url == "/fill"
+	txresp -bodylen 700000
+	rxreq
+	expect req.url == "/resident"
+	txresp -hdr "X-Cache-Tags: cold" -bodylen 10000
+	rxreq
+	expect req.url == "/live"
+	txresp -hdr "X-Cache-Tags: keep" -body "live"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M,tags=X-Cache-Tags,test_reaper_delay=100" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.method == "PURGE") {
+				if (hogan.invalidate("hogan", req.http.X-Purge-Tag)) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	} -start
+
+client c1 {
+	txreq -url "/stub"
+	rxresp
+	expect resp.bodylen == 700000
+} -run
+
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.g_objects == 1
+
+client c1 {
+	txreq -url "/fill"
+	rxresp
+	expect resp.bodylen == 700000
+} -run
+
+vinyl v1 -expect HOGAN.hogan.c_persist == 2
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.g_objects == 2
+
+vinyl v1 -expect HOGAN.hogan.g_stub > 0
+
+client c1 {
+	txreq -url "/resident"
+	rxresp
+	expect resp.bodylen == 10000
+	txreq -url "/live"
+	rxresp
+	expect resp.body == "live"
+} -run
+
+server s1 -wait
+vinyl v1 -expect HOGAN.hogan.c_persist == 4
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.g_objects == 4
+
+vinyl v1 -expect HOGAN.hogan.g_stub == 1
+vinyl v1 -expect HOGAN.hogan.g_live_bytes > 1400000
+vinyl v1 -expect MAIN.n_object == 4
+
+client c1 {
+	txreq -req PURGE -url "/" -hdr "X-Purge-Tag: cold"
+	rxresp
+	expect resp.status == 200
+} -run
+
+vinyl v1 -expect HOGAN.hogan.c_reaper_pass >= 1
+vinyl v1 -expect HOGAN.hogan.c_reaper_killed == 2
+vinyl v1 -expect HOGAN.hogan.g_objects == 2
+vinyl v1 -expect HOGAN.hogan.g_live_bytes < 800000
+vinyl v1 -expect HOGAN.hogan.c_delete == 2
+vinyl v1 -expect HOGAN.hogan.g_stub == 0
+vinyl v1 -expect MAIN.n_object == 2
+
+client c1 {
+	txreq -url "/live"
+	rxresp
+	expect resp.body == "live"
+} -run
+
+vinyl v1 -expect MAIN.backend_req == 4

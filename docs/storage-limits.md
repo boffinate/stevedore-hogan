@@ -115,7 +115,7 @@ At `memtable=16M,queue=16M`, the settings-only reserve is 272 MiB before compact
 
 ### Freeing space after deletes
 
-Invalidated objects are removed lazily when a request hits them, or when they expire or are evicted for capacity. Outstanding readers can delay their final free and disk-record deletion.
+With `reaper=on`, Hogan removes invalidated objects in the background. With `reaper=off`, it removes them lazily on lookup, expiry or eviction. Outstanding readers can delay their final free and disk-record deletion.
 
 Deletion removes logical records first. SST entries disappear at compaction; obsolete bodies disappear when blob garbage collection rewrites their files. A successful purge is not a disk-space acknowledgement.
 
