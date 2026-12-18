@@ -1,0 +1,136 @@
+vtest "hogan: an ambiguous tag-history write replaces the child and empties the store"
+
+# A returned error after the history batch reached RocksDB leaves the caller
+# unable to know whether a purge took effect. The child must not continue
+# serving that store. With Vinyl's manager restart enabled, its replacement
+# finds the unclean marker, starts empty, and refills from the origin.
+
+server s1 {
+	rxreq
+	expect req.url == "/tagged"
+	txresp -hdr "X-Cache-Tags: foo" -body "old"
+	rxreq
+	expect req.url == "/other"
+	txresp -body "other-old"
+	expect_close
+	accept
+	rxreq
+	expect req.url == "/tagged"
+	txresp -hdr "X-Cache-Tags: foo" -body "fresh"
+	rxreq
+	expect req.url == "/other"
+	txresp -body "other-fresh"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-p feature=+no_coredump" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_tag_gen_ambiguous=${tmpdir}/ambiguous" \
+	-arg "-sother=hogan,${tmpdir}/other.db,16M" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.method == "PURGE") {
+				if (hogan.invalidate("hogan", req.http.X-Purge-Tag)) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch {
+			if (bereq.url == "/tagged") {
+				hogan.begin_fetch("hogan");
+			}
+		}
+		sub vcl_backend_response {
+			set beresp.ttl = 1h;
+			if (bereq.url == "/other") {
+				set beresp.storage = storage.other;
+			} else {
+				set beresp.storage = storage.hogan;
+			}
+		}
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	} -start
+
+# VTest disables this manager behaviour, so opt in before the fault.
+vinyl v1 -cliok "param.set auto_restart on"
+
+client cfill {
+	txreq -url "/tagged"
+	rxresp
+	expect resp.body == "old"
+	txreq -url "/other"
+	rxresp
+	expect resp.body == "other-old"
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vinyl v1 -expect HOGAN.other.c_persist == 1
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect MGT.child_start == 1
+
+shell {
+	old=$(pgrep -P ${v1_pid})
+	test -n "$old"
+	printf '%s\n' "$old" > ${tmpdir}/old-child
+}
+
+# The hook reports an error only after RocksDB accepted the history batch.
+# The initiating request must lose its connection, never acknowledge success.
+shell {touch ${tmpdir}/ambiguous}
+client cpurge {
+	timeout 10
+	txreq -req PURGE -url "/tagged" -hdr "X-Purge-Tag: foo"
+	expect_close
+} -run
+
+# Wait for exactly one different manager child, with a bounded deadline.
+shell {
+	old=$(cat ${tmpdir}/old-child)
+	for i in $(seq 1 100); do
+		set -- $(pgrep -P ${v1_pid} 2>/dev/null || true)
+		if test "$#" = 1 && test "$1" != "$old"; then
+			printf '%s\n' "$1" > ${tmpdir}/new-child
+			exit 0
+		fi
+		sleep 0.1
+	done
+	echo "manager did not replace child $old" >&2
+	exit 1
+}
+shell {
+	test "$(cat ${tmpdir}/new-child)" != "$(cat ${tmpdir}/old-child)"
+}
+vinyl v1 -expect MGT.child_start == 2
+vinyl v1 -cliexpect "running" "status"
+vinyl v1 -expect HOGAN.hogan.g_loaded == 1
+vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 1
+vinyl v1 -expect HOGAN.hogan.c_restored == 0
+vinyl v1 -expect HOGAN.hogan.g_objects == 0
+vinyl v1 -expect HOGAN.other.g_unclean_wipe == 1
+vinyl v1 -expect HOGAN.other.c_restored == 0
+vinyl v1 -expect HOGAN.other.g_objects == 0
+
+# The replacement fetches fresh data once; its next request is a cache hit.
+client cafter {
+	txreq -url "/tagged"
+	rxresp
+	expect resp.body == "fresh"
+	txreq -url "/tagged"
+	rxresp
+	expect resp.body == "fresh"
+	txreq -url "/other"
+	rxresp
+	expect resp.body == "other-fresh"
+	txreq -url "/other"
+	rxresp
+	expect resp.body == "other-fresh"
+} -run
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 2
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vinyl v1 -expect HOGAN.other.c_persist == 1
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expectexit 0x20

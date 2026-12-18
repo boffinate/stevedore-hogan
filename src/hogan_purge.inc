@@ -16,7 +16,8 @@
  *     unrelated hits proceed during the write.
  *  3. Run rocksdb_write() unlocked. If it fails or its outcome is ambiguous,
  *     never roll back the early view: fence cached service with
- *     tags.uncertain = 1 and advance tags.epoch before reporting failure.
+ *     tags.uncertain = 1, advance tags.epoch, and in production exit the
+ *     child for manager replacement after logging the failure.
  *  4. On success, under tags.view_mtx, archive tags.in_flight into
  *     tags.commit_ring[commit_seq % HOGAN_TAG_COMMIT_RING], increment
  *     tags.commit_seq, clear tags.in_flight, and advance tags.epoch.
@@ -119,7 +120,7 @@ static int hogan_tag_generation_write(
 #endif
 #ifdef HOGAN_DEBUG
 	/* A write error gives the caller no commit evidence. Exercise both
-	 * durable outcomes through the same failure path. */
+	 * possible apply outcomes through the same failure path. */
 	if (sc->test_tag_gen_ambiguous != NULL) {
 		char before[PATH_MAX];
 		int  length;
@@ -132,16 +133,16 @@ static int hogan_tag_generation_write(
 #endif
 		rocksdb_write(sc->db, wopt, wb, &err);
 #ifdef HOGAN_DEBUG
-	/* Test the client-visible failure after a durable write. The published
-	 * conservative view remains in force until reopen fences the uncertainty. */
+	/* A failed acknowledgement gives the caller no evidence that RocksDB
+	 * accepted the batch, so it needs the same recovery as a lost write. */
 	ambiguous =
 	    sc->test_tag_gen_ambiguous != NULL && access(sc->test_tag_gen_ambiguous, F_OK) == 0;
 #endif
 	if (err != NULL || ambiguous) {
-		/* RocksDB may have committed despite reporting failure. Until open
-		 * reloads durable history, issuing another purge could overwrite an
-		 * unknown generation. The early view is never rolled back: fence cache
-		 * service before reporting failure. */
+		/* A failed call can have applied the batch. Preserve the conservative
+		 * view rather than guessing which outcome occurred. Production exits
+		 * instead of waiting on unsafe storage or running exit handlers; that
+		 * also leaves the unclean marker for the replacement child. */
 		*uncertain = 1;
 		hogan_order_lock(sc);
 		order_locked = 1;
@@ -154,16 +155,17 @@ static int hogan_tag_generation_write(
 		order_locked = 0;
 		hogan_unclean(sc, "a purge's history write failed");
 		if (err != NULL) {
-			fprintf(stderr,
-			    "hogan: tag history write failed; store fenced "
-			    "until reopen: %s\n",
-			    err);
+			fprintf(stderr, "hogan: tag history write failed; store fenced: %s\n", err);
 			rocksdb_free(err);
 		} else
-			fprintf(stderr,
-			    "hogan: tag history write outcome ambiguous; "
-			    "store fenced until reopen\n");
-		goto done;
+			fprintf(
+			    stderr, "hogan: tag history write outcome ambiguous; store fenced\n");
+#ifdef HOGAN_DEBUG
+		if (sc->test_tag_no_restart)
+			goto done;
+#endif
+		fprintf(stderr, "hogan: child exiting for manager replacement if configured\n");
+		_exit(1);
 	}
 	PTOK(pthread_mutex_lock(&sc->tags.view_mtx));
 	sc->tags.commit_ring[sc->tags.commit_seq % HOGAN_TAG_COMMIT_RING] = sc->tags.in_flight;

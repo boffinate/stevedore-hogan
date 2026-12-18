@@ -57,18 +57,20 @@ A start restores the whole store before the child answers the manager, and Vinyl
 
 ## Recovering from an uncertain write
 
-A purge write error may mean the batch committed despite the reported failure. Hogan sets `g_tag_uncertain` and blocks cached service, including held delivery decisions and new reusable publication. `reconcile()` cannot clear this state in the running child.
+A purge write error may mean the batch committed despite the reported failure. Hogan sets `g_tag_uncertain`, blocks cached service, and marks the stop unclean. It then exits the cache child with a nonzero status. Vinyl's existing manager automatically starts a replacement when `auto_restart` is on, its default. This needs no additional systemd service. The exit skips orderly shutdown, so every Hogan store in that child starts empty; other in-memory caches in the child are also lost. Requests and connections in flight can be interrupted, including the purge that caused the exit.
 
-1. Remove the affected child from cached service and preserve all pending invalidation intent. Protect in-flight and directly addressed requests through the serving VCL checks as well as routing changes.
-2. Use authoritative bypass or explicit failure while the cache is unavailable.
-3. Restart against healthy storage behind `readiness=required`, then complete full authoritative replay or an empty rebuild and the incarnation-specific handoff above. A failed purge write makes the stop unclean, so the restarted child starts empty; check `g_unclean_wipe=1`.
-4. Record the child identity, replay or rebuild evidence and readiness result before returning it to service.
+The replacement uses the same readiness setting. With the default `readiness=legacy`, it can refill from the current authoritative origin and serve new cache hits automatically. With `readiness=required`, it remains quarantined until the controller completes the incarnation-specific handoff above. Hogan does not silently reconcile a required-readiness store, even after an empty rebuild.
 
-Reopening alone does not reconcile the caller’s intent. Recovery needs a bounded, tested completion path; leaving the store blocked indefinitely preserves freshness but does not establish availability.
+1. Retain and retry every purge without a successful acknowledgement, including connection failures during replacement. Starting empty prevents old cached objects from surviving missed purges; it does not replace the caller's invalidation delivery or the requirement for a current authoritative origin.
+2. Check the child-exit log and the manager's `MGT.child_stop` and `MGT.child_start` counters. The old child's uncertainty gauge and purge counters may disappear before monitoring samples them. Verify `g_unclean_wipe=1` in the replacement.
+3. For `readiness=required`, coordinate pending invalidations and origin mutations, complete the empty-store handoff, and verify readiness for that same replacement incarnation before returning it to cached service.
+4. Verify a fresh origin fetch followed by cache hits. If storage remains unusable or the replacement cannot start, keep the node out of service and repair the fault. Use a healthy peer or authoritative bypass if the deployment provides one; otherwise expect a recovery outage.
+
+If `auto_restart` is disabled, the child exits and stays stopped. An explicit manager stop also suppresses replacement. The manager does not back off repeated child exits, and a failed replacement startup can leave the child stopped; this mechanism cannot repair persistent storage faults. It handles a write call that returns an error, not one that remains blocked inside RocksDB. No additional I/O watchdog is installed.
 
 ## What to monitor and do
 
-- `g_tag_uncertain > 0`, or `ready()` false on a serving target: remove cached service, retain invalidations and use bypass or explicit failure.
+- A purge-history error in the child log, an unexpected child exit, or `g_tag_uncertain > 0`: retain invalidations and check replacement and readiness as above. A false `ready()` on a serving target still requires withdrawal or authoritative bypass.
 - An increase in `c_tag_purge_fail` or `c_tag_purge_refused`: that target has not acknowledged the purge. Retain and replay it; distinguish known refusal from an ambiguous write.
 - An increase in `c_persist_fail`, `c_write_fail`, or sustained `g_write_failing`: investigate storage and persistence. Record the fault; a lost write is not a normal capacity refusal.
 - `g_unclean=1`: the next start empties the store. Plan for the origin refill. `g_unclean_wipe=1` after a start means it has happened.

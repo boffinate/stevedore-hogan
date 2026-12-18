@@ -269,6 +269,13 @@ static void hogan_parse_args(struct hogan_sc *sc, const char *name, int ac, char
 				AN(sc->test_tag_gen_gate);
 				e = NULL;
 			}
+		} else if (!strncmp(arg, "test_tag_no_restart=", 20)) {
+			if (strcmp(arg + 20, "1"))
+				e = "test_tag_no_restart must be 1";
+			else {
+				sc->test_tag_no_restart = 1;
+				e = NULL;
+			}
 		} else if (!strncmp(arg, "test_tag_gen_fail=", 18)) {
 			if (arg[18] != '/')
 				e = "test_tag_gen_fail must be an absolute path";

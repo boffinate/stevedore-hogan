@@ -3,6 +3,7 @@ vtest "hogan: an ambiguous tag-history write fences a held memoized delivery"
 # The test hook reports failure only after RocksDB has accepted the history
 # batch. A cached hit that has already memoized its vcl_deliver verdict must
 # therefore become unservable before invalidate() returns false.
+# Keep the child alive to test the fence independently of manager replacement.
 
 barrier b_ready sock 3
 barrier b_release sock 3
@@ -18,7 +19,7 @@ server s1 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_tag_gen_ambiguous=${tmpdir}/ambiguous" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_tag_gen_ambiguous=${tmpdir}/ambiguous,test_tag_no_restart=1" \
 	-vcl+backend {
 		import hogan from "${vmodhogan}";
 		import vtc;

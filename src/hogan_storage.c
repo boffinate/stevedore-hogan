@@ -130,6 +130,10 @@
  *   test_tag_pending_buckets=1
  *			HOGAN_DEBUG builds only: force pending memberships
  *			into one collision chain to exercise unlinking
+ *   test_tag_no_restart=1
+ *			HOGAN_DEBUG builds only: keep the child running after a
+ *			tag history write error so uncertainty-fence tests can
+ *			observe the terminal state
  *   test_tag_pending_probe=<path>
  *			HOGAN_DEBUG builds only: while the file exists, record
  *			pending lookup comparisons and completed drop misses
@@ -951,6 +955,7 @@ struct hogan_sc {
 	char	*test_tag_gen_fail;
 	char	*test_tag_gen_ambiguous;
 	char	*test_tag_gen_gate;
+	unsigned test_tag_no_restart;
 	char	*test_tag_pending_probe;
 	unsigned test_tag_pending_one_bucket;
 	uint64_t test_tag_read_fail;

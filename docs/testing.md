@@ -15,7 +15,8 @@ Use these only in disposable test stores. Paths must be absolute paths inside th
 | `test_tag_gen_fail=<path>` | off | fail a generation batch before the RocksDB write, without publishing history. |
 | `test_tag_gen_read_fail=<path>` | off | while the file exists, fail exact `cf_tag_gen` point lookups as if RocksDB returned an error (fails closed with `c_tag_gen_read_fail`). |
 | `test_tag_lookup_gate=<path>` | off | hold unlocked tag-generation checks after the filter/RocksDB loop and before the closing commit-ring validation; `<path>.held` signals the wait. |
-| `test_tag_gen_ambiguous=<path>` | off | while `<path>` exists, report an ambiguous outcome after RocksDB accepts the batch; while `<path>.before` exists, report the same error without committing. Both fence cached service. |
+| `test_tag_gen_ambiguous=<path>` | off | while `<path>` exists, report an ambiguous outcome after RocksDB accepts the batch; while `<path>.before` exists, report the same error without committing. Both fence cached service and exit the child for manager replacement. |
+| `test_tag_no_restart=1` | off | keep the child alive after the ambiguous-write fence so tests can inspect held deliveries and publication. This suppresses the normal child exit and is rejected by production builds. |
 | `test_tag_save_fail=<path>` | off | while the file exists, fail tagged saves after their primary records and ID reservation enter the batch, exercising rollback. |
 | `test_tag_read_fail=<n>` | off | fail the *n*th fixed tag-record read made by `hogan.stale()`. |
 | `test_tag_record_corrupt=<path>` | off | while the file exists, make `hogan.stale()` reject its fixed tag record as malformed. |

@@ -98,6 +98,8 @@ A new save that finds a full queue while writes are failing is refused instead o
 
 Some RocksDB errors remain latched until the database reopens, including a failed WAL creation. Hogan does not reopen the database while the child runs. At shutdown, each remaining batch gets one final attempt before Hogan abandons it and logs the number of lost records. The stop is then not clean, and the next start empties the store.
 
+A tag purge's history write uses a separate writer and does not retry. If that write returns an error, Hogan fences cached service, marks the stop unclean and exits the child. Vinyl's manager replaces it with `auto_restart=on` (the default), and all Hogan stores in that child start empty. Connections can be interrupted, and `readiness=required` still needs reconciliation. See [automatic replacement and its limits](production-readiness.md#recovering-from-an-uncertain-write).
+
 A failed flush or compaction can also stop writes. `c_rocksdb_bg_errors` samples RocksDB’s cumulative background-error count about once a second. Each rise produces a stderr and VSL error naming the database’s `LOG` file. The count resets when the child restarts. A rise alone does not prove writes have stopped: check `c_write_fail` and `g_write_failing` too. Foreground batch-write failures count in `c_write_fail`, not `c_rocksdb_bg_errors`.
 
 An outage is not a sustainable RAM-only mode. Pending saves cannot be evicted, and unsaved responses have short lifetimes and limited memory. Continued pressure can produce misses and fetch failures. For tagged caches, an ambiguous purge write also blocks cached service; follow [deployment and recovery](production-readiness.md).
