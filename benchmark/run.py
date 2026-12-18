@@ -3,17 +3,30 @@
 # --cgroupns=host) while vinyld runs alone in the cache container. Starts the
 # origin and a one-second sampler, then the run type's steps. Writes
 # everything under /out; analyze.py turns that into summary.json. Run types:
-# smoke, sizing, reads, purge, calibration, ramcheck, restart.
+# smoke, sizing, reads, purge, calibration, ramcheck, restart, cold-purge, old-objects.
 import argparse, concurrent.futures, json, os, pathlib, re, signal, socket, statistics, subprocess, sys, threading, time, traceback, urllib.request
 
 CONFIGS = ('malloc-xkey', 'fellow-xkey', 'hogan', 'malloc')
 p = argparse.ArgumentParser()
 p.add_argument('--config', required=True, choices=CONFIGS)
 p.add_argument('--second-restart-objects', type=int, help='restart run: after the read-back, stop cleanly and start once more with objects= set to this (run.sh passes it to the cache), and record that restore')
-p.add_argument('--type', required=True, choices=['smoke', 'sizing', 'reads', 'purge', 'calibration', 'ramcheck', 'restart'])
+p.add_argument('--hogan-objects', type=int, help='per-run HOGAN_OBJECTS override (extracted by run.sh and recorded here)')
+p.add_argument('--hogan-extra-options', default='', help='per-run comma-separated options appended to HOGAN_OPTIONS (extracted by run.sh and recorded here)')
+p.add_argument('--type', required=True, choices=['smoke', 'sizing', 'reads', 'purge', 'calibration', 'ramcheck', 'restart', 'cold-purge', 'old-objects'])
 p.add_argument('--body-size', type=int, default=15000, help='body bytes of every object (driver -body-size)')
+p.add_argument('--extra-tags', type=int, default=0, help='append this many deterministic multi-scale unpurged tags per object')
 p.add_argument('--manager-pid', type=int, required=True, help="host PID of the cache container's first process, cache-entry.sh, which runs the vinyld manager as its child")
 p.add_argument('--restart-kill', action='store_true', help='restart run, negative control only: kill the child with SIGKILL instead of stopping it, so the next start must empty the store and the run must fail')
+p.add_argument('--restart-synthetic-purges', type=int, default=0, help='restart run: distinct synthetic unrelated purges issued before stop to populate cf_tag_gen')
+p.add_argument('--restart-purge-tag', default='', help='restart run: optional coverage tag (e.g. c05) purged without refill before stop')
+p.add_argument('--new-objects', type=int, default=400000, help='cold-purge: new keys inserted after the cold purge')
+p.add_argument('--cold-wait', type=float, default=65, help='cold-purge: seconds of hot reads after the purge before waiting for walker/drain (covers main\'s 30 s HOGAN_WALK_WAIT plus a full pass)')
+p.add_argument('--cold-hot-rate', type=float, default=5000, help='cold-purge: foreground paced hot read rate during purge+walk and insert (0 disables)')
+p.add_argument('--old-purges', type=int, default=1100000, help='old-objects: distinct synthetic unrelated purges issued before read phases')
+p.add_argument('--old-refill-class', default='c25', help='old-objects: coverage class whose distinct group tags are purged and refilled before synthetic purges')
+p.add_argument('--old-refill-groups', type=int, default=2000, help='old-objects: number of groups from --old-refill-class in the Phase C refilled cohort')
+p.add_argument('--old-uniform-rates', default='10000,20000,30000', help='old-objects: paced rates for Phase A (>RAM uniform)')
+p.add_argument('--old-hot-rates', default='20000,30000', help='old-objects: paced rates for Phases B (hot) and C (refilled)')
 p.add_argument('--probe-interval', type=float, default=0.01, help='restart run: seconds between probe requests')
 p.add_argument('--probe-timeout', type=float, default=10, help='restart run: connect and response timeout of a probe request')
 p.add_argument('--probe-tail', type=float, default=10, help='restart run: seconds the probe goes on after the restore has ended')
@@ -62,6 +75,8 @@ if a.type == 'restart' and a.config != 'hogan':
     p.error('restart runs measure Hogan\'s restore; use --config hogan')
 if a.second_restart_objects and a.type != 'restart':
     p.error('--second-restart-objects belongs to restart runs')
+if a.restart_purge_tag and a.restart_purge_tag not in ('c00', 'c05', 'c10', 'c25', 'c50'):
+    p.error('--restart-purge-tag must be one of c00, c05, c10, c25, c50')
 
 R = pathlib.Path('/out')
 RAW = R/'raw'
@@ -82,7 +97,8 @@ MALLOC = a.config in ('malloc-xkey', 'malloc')
 TAGS = a.config != 'malloc'
 if a.initial_slope_ram is None: a.initial_slope_ram = 17000 if MALLOC else 4096
 if a.initial_slope_disk is None: a.initial_slope_disk = 0 if MALLOC else 32768
-POP = max(int(x) for x in a.checkpoints.split(',')) if a.type == 'sizing' else a.objects
+POP = max(int(x) for x in a.checkpoints.split(',')) if a.type == 'sizing' else (a.objects + a.new_objects if a.type == 'cold-purge' else a.objects)
+HOT_LIMIT = a.objects if a.type == 'cold-purge' else 0
 phase = 'startup'
 stop = threading.Event()
 sampler_errors = []
@@ -295,6 +311,8 @@ def drv_cmd(label, action, opts):
     cmd = [DRV, '-action', action, '-cache', opts.pop('cache', CACHE), '-control', CONTROL[7:], '-population', str(POP),
            '-seed', str(a.seed), '-hot', str(a.hot), '-label', label, '-purge-timeout', a.purge_timeout, '-body-size', str(a.body_size),
            '-out', str(RAW/f'{label}.bin')]
+    if HOT_LIMIT > 0: cmd += ['-hot-limit', str(HOT_LIMIT)]
+    if a.extra_tags > 0: cmd += ['-extra-tags', str(a.extra_tags)]
     if XKEY: cmd.append('-expect-purged')
     for k, v in opts.items():
         if v is True: cmd.append('-'+k.replace('_', '-'))
@@ -352,6 +370,24 @@ def read_hits(label, spec, workers=64, bitmap=False):
         fail(label, 'not-retained', refused=s['origin_fetches_refused'], covered=s.get('covered'), ids=s.get('ids'))
     return s
 
+def probe_retention(label, spec, workers=64):
+    """Reads keys with origin fetches forbidden, counting 200 hits vs 503
+    misses without failing on 503. Asserts every 503 miss came from an actual
+    origin-forbidden fetch so internal errors cannot masquerade as misses."""
+    f0 = fetchstats()['forbidden']
+    forbid(True)
+    try:
+        s = drv(label, 'probe-retention', set=spec, workers=workers)
+    finally:
+        forbid(False)
+    refused = fetchstats()['forbidden']-f0
+    s['origin_fetches_refused'] = refused
+    wjson(f'{label}.summary.json', s)
+    hits, misses, ids = s.get('hits', 0), s.get('misses', 0), s.get('ids', 0)
+    if misses != refused or hits + misses != ids:
+        fail(label, 'retention-503-mismatch', hits=hits, misses=misses, refused=refused, ids=ids)
+    return s
+
 # ---------------------------------------------------------------- engine state
 
 def engine_busy(v):
@@ -394,6 +430,32 @@ def drain(label, seconds=None, fixed=False):
     if not res['drained']:
         drain_timeouts.append(dict(step=label, seconds=round(res['seconds'], 1), busy=res['busy']))
         log('drain timeout', label, res['busy'])
+    return res
+
+def wait_rocksdb_idle(label, seconds=180):
+    """Waits until RocksDB background flushes and compactions (and engine_busy)
+    stay zero for three consecutive seconds, so residual L0 SSTs do not skew
+    subsequent reads or restarts."""
+    global phase
+    phase = label
+    t0 = time.time(); quiet = 0; v = {}
+    while True:
+        v = vstat(False)
+        busy = engine_busy(v)
+        if HOGAN:
+            for k in ('g_rocksdb_flushes', 'g_rocksdb_compactions'):
+                if v.get(f'HOGAN.hogan.{k}'): busy.append(k)
+        quiet = quiet + 1 if not busy else 0
+        if quiet >= 3: break
+        if time.time() - t0 >= seconds: break
+        time.sleep(1)
+    res = dict(seconds=round(time.time()-t0, 2), limit=seconds, idle=quiet >= 3,
+               flushes=v.get('HOGAN.hogan.g_rocksdb_flushes'), compactions=v.get('HOGAN.hogan.g_rocksdb_compactions'),
+               pending_bytes=v.get('HOGAN.hogan.g_rocksdb_pending_bytes'))
+    wjson(f'{label}.rocksdb.json', res)
+    if not res['idle']:
+        notes.append(dict(step=label, note='rocksdb background work did not go idle within limit', **res))
+        log('rocksdb wait timeout', label, res)
     return res
 
 def ten(label):
@@ -464,7 +526,9 @@ def inventory(label, n, v):
     if XKEY:
         groups = len({i // 10 for i in range(n)})
         classes = len({c for c in classes_present(n)})
-        checks['xkey_keys'] = (v.get('XKEY.g_keys'), n + groups + classes + 1)
+        scales = (1, 1, 10, 10, 100, 100, 1000, 1000)
+        extra = sum(len({i // (scales[e] if e < len(scales) else 1000) for i in range(n)}) for e in range(a.extra_tags))
+        checks['xkey_keys'] = (v.get('XKEY.g_keys'), n + groups + classes + 1 + extra)
     bad = {k: x for k, x in checks.items() if x[0] != x[1]}
     # Each worker thread keeps one objcore and one objhead allocated ahead of
     # its next lookup, and MAIN.n_objectcore counts them, so after hits the
@@ -530,6 +594,24 @@ def checkpoint(label, n, prev, fill_label):
 
 def warm_hot(label):
     return read_hits(label, 'hot', workers=64)
+
+def warm_cohort(label, spec):
+    """Two passes: pass 1 reloads cold HO_F_STUB objects into RAM (where the
+    request-local memo skips attaching res->digests in vcl_deliver); pass 2
+    reads cf_fixed once per resident object and attaches res->digests."""
+    s1 = read_hits(label+'-1', spec, workers=64)
+    s2 = read_hits(label+'-2', spec, workers=64)
+    return s1, s2
+
+def expect_no_stale_reads(label):
+    if not HOGAN: return
+    pre = rjson(label+'-pre.json') or {}
+    post = rjson(label+'-post.json') or {}
+    v0, v1 = (pre.get('vsc') or {}), (post.get('vsc') or {})
+    if 'HOGAN.hogan.c_tag_stale_read' in v0 and 'HOGAN.hogan.c_tag_stale_read' in v1:
+        d = v1['HOGAN.hogan.c_tag_stale_read'] - v0['HOGAN.hogan.c_tag_stale_read']
+        if d != 0:
+            fail(label, 'unexpected-cf-fixed-reads', delta=d)
 
 def paced(label, rate, set_, measure, settle=None, purge_after=None, **extra):
     """Paced reads: `settle` unmeasured seconds, then `measure` seconds. With
@@ -882,17 +964,24 @@ def probe_one(id_, sched):
              body_ok=(status == 200 and len(body) == a.body_size and body.startswith(b'id=%08d ' % id_)))
     return r
 
-def probe_ids(n):
+def probe_ids(n, skip_class_idx=None):
     """Every probe asks for a different stored key, so a refetch of one key
     cannot hide a later miss: k*stride mod n, with stride a prime that
     divides no population used here."""
+    gcov = None
+    if skip_class_idx is not None:
+        gcov = (R/'group-cov.txt').read_bytes()
+        skip_b = ord('0') + skip_class_idx
     k = 0
     while True:
-        yield (k*1000003+12345) % n
+        id_ = (k*1000003+12345) % n
         k += 1
+        if gcov is not None and gcov[id_ // 10] == skip_b:
+            continue
+        yield id_
 
-def run_probe(n, stop_ev, out):
-    gen = probe_ids(n)
+def run_probe(n, stop_ev, out, skip_class_idx=None):
+    gen = probe_ids(n, skip_class_idx)
     futs = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=512) as ex:
         t0 = time.time(); k = 0
@@ -935,14 +1024,26 @@ def summarise_probe(recs, t0, t_loaded):
                 send_lag_max_ms=(round(1000*lag[-1], 3) if lag else None))
 
 def t_restart():
-    """Fill and verify; drain; stop cleanly and time the stop; start a new
-    vinyld on the same store while a probe asks for a different stored key
-    every probe-interval from before the start; time the first accepted
-    connection, the first 200, the first hit and the end of the restore;
-    then read every key back with origin fetches refused."""
+    """Fill and verify; optionally purge a coverage tag and/or synthetic
+    unrelated tags to populate cf_tag_gen; drain; stop cleanly and time the
+    stop; start a new vinyld on the same store while a probe asks for a
+    different surviving key every probe-interval from before the start; time
+    the first accepted connection, the first 200, the first hit and the end
+    of the restore; then read every surviving key back with origin fetches
+    refused."""
     global MGR, phase
     n = a.objects
     if not fill_and_verify(n): return
+    expected_skipped, skip_class_idx = 0, None
+    if a.restart_purge_tag:
+        expected_skipped = LAYOUT['class_keys'][a.restart_purge_tag]
+        skip_class_idx = ('c00', 'c05', 'c10', 'c25', 'c50').index(a.restart_purge_tag)
+        drv('restart-purge-tag', 'purge', tags=a.restart_purge_tag, no_refill=True, workers=1)
+        if failures: return
+    if a.restart_synthetic_purges > 0:
+        drv('restart-synthetic-purges', 'purge-synthetic', synthetic_count=a.restart_synthetic_purges, workers=64)
+        if failures: return
+        wait_rocksdb_idle('pre-stop-rocksdb')
     dr = drain('pre-stop-drain', seconds=a.stop_drain_seconds)
     v = vstat(False)
     capture('pre-stop')
@@ -950,7 +1051,9 @@ def t_restart():
         fail('pre-stop-drain', 'not-drained', drain=dr, queue_items=v.get('HOGAN.hogan.g_queue_items'),
              unsaved_bytes=v.get('HOGAN.hogan.g_unsaved_bytes'))
         return
-    res = dict(objects=n, kill=a.restart_kill, before_stop={k: v.get(k) for k in v if k.startswith('HOGAN.hogan.') or k in ('MAIN.n_objectcore', 'MAIN.n_object')})
+    res = dict(objects=n, kill=a.restart_kill, restart_synthetic_purges=a.restart_synthetic_purges,
+               restart_purge_tag=a.restart_purge_tag or None, expected_skipped=expected_skipped,
+               before_stop={k: v.get(k) for k in v if k.startswith('HOGAN.hogan.') or k in ('MAIN.n_objectcore', 'MAIN.n_object')})
     phase = 'restart-stop'
     old = MGR
     restarting.set()
@@ -980,7 +1083,7 @@ def t_restart():
     phase = 'restart-start'
     ctl('/mark', post=True)
     recs, stop_probe = [], threading.Event()
-    pt = threading.Thread(target=run_probe, args=(n, stop_probe, recs), daemon=True)
+    pt = threading.Thread(target=run_probe, args=(n, stop_probe, recs, skip_class_idx), daemon=True)
     pt.start()
     time.sleep(.5)
     pathlib.Path('/vsm/restart-go').touch()
@@ -1051,17 +1154,36 @@ def t_restart():
               'c_tag_purge_fail', 'c_tag_stale_read_fail', 'c_tag_stale_bad_record', 'g_write_failing'):
         checks[k] = (h(k), 0)
     # The loader accounts for every saved record; the read-back below shows
-    # that each object really came back.
+    # that each surviving object really came back.
     checks['restored_plus_skipped'] = ((h('c_restored') or 0)+(h('c_restore_skip') or 0), n)
+    if a.restart_purge_tag:
+        checks['restore_skipped'] = (h('c_restore_skip'), expected_skipped)
+        checks['restore_kept'] = (h('c_restored'), n - expected_skipped)
+    if h('c_tag_gen_read_fail') is not None:
+        checks['c_tag_gen_read_fail'] = (h('c_tag_gen_read_fail'), 0)
     bad = {k: x for k, x in checks.items() if x[0] != x[1]}
     res['after'] = dict(checks=checks, bad=bad, restored=h('c_restored'), skipped=h('c_restore_skip'), newest=h('c_restore_newest'),
                         capped=h('c_restore_capped'), objects=h('g_objects'), objectcore=v.get('MAIN.n_objectcore'),
-                        reject_held=h('g_tag_reject_held'), restore_scan=h('g_restore_scan'), ten=tn)
+                        reject_held=h('g_tag_reject_held'), restore_scan=h('g_restore_scan'),
+                        tag_history_entries=h('g_tag_history_entries'), tag_filter_bytes=h('g_tag_filter_bytes'),
+                        tag_digests_checked=h('c_tag_digests_checked'), tag_filter_skip=h('c_tag_filter_skip'),
+                        tag_gen_lookup=h('c_tag_gen_lookup'), tag_gen_match=h('c_tag_gen_match'),
+                        tag_gen_read_fail=h('c_tag_gen_read_fail'), ten=tn)
     wjson('restart.json', res)
     if bad:
         fail('restart-after', 'restore-checks', bad=bad)
-    # Every key from the store: origin fetches refused.
-    read_hits('restart-readback', 'all-shuffled', workers=64, bitmap=True)
+    # Every surviving key from the store: origin fetches refused.
+    if a.restart_purge_tag:
+        read_hits('restart-readback', f'notclass:{a.restart_purge_tag}', workers=64, bitmap=True)
+        dead_n = min(10000, max(1, expected_skipped))
+        r_dead = probe_retention('restart-purged-dead', f'class:{a.restart_purge_tag}:{dead_n}', workers=64)
+        res['purged_dead_probe'] = dict(ids=r_dead.get('ids'), hits=r_dead.get('hits'), misses=r_dead.get('misses'),
+                                        refused=r_dead.get('origin_fetches_refused'), stale=r_dead.get('stale'))
+        wjson('restart.json', res)
+        if r_dead.get('hits'):
+            fail('restart-purged-dead', 'purged-key-resurrected', hits=r_dead.get('hits'))
+    else:
+        read_hits('restart-readback', 'all-shuffled', workers=64, bitmap=True)
     # The lowered limit is for measuring the scan with its per-record
     # checks, which is only worth a restart when this one skipped it.
     if a.second_restart_objects:
@@ -1127,12 +1249,235 @@ def second_restart(n):
     h = lambda k: v.get(f'HOGAN.hogan.{k}')
     res['after'] = dict(restored=h('c_restored'), skipped=h('c_restore_skip'), capped=h('c_restore_capped'), newest=h('c_restore_newest'),
                         objects=h('g_objects'), restore_scan=h('g_restore_scan'), unclean_wipe=h('g_unclean_wipe'),
-                        cap_nuke_objects=h('c_cap_nuke_objects'), objectcore=v.get('MAIN.n_objectcore'), ten=tn['rss'])
+                        cap_nuke_objects=h('c_cap_nuke_objects'), objectcore=v.get('MAIN.n_objectcore'),
+                        tag_history_entries=h('g_tag_history_entries'), tag_filter_bytes=h('g_tag_filter_bytes'),
+                        tag_digests_checked=h('c_tag_digests_checked'), tag_filter_skip=h('c_tag_filter_skip'),
+                        tag_gen_lookup=h('c_tag_gen_lookup'), tag_gen_match=h('c_tag_gen_match'),
+                        tag_gen_read_fail=h('c_tag_gen_read_fail'), ten=tn['rss'])
     wjson('second-restart.json', res)
     if h('g_unclean_wipe'):
         fail('second-after', 'unclean-wipe')
 
-TYPES = dict(sizing=t_sizing, reads=t_reads, purge=t_purge, calibration=t_calibration, smoke=t_smoke, ramcheck=t_ramcheck, restart=t_restart)
+def t_cold_purge():
+    """Fill N objects; warm hot (when coverage != site); purge coverage without
+    refill while measuring foreground hot reads across the purge/walk window;
+    drain (waiting for main's walker pass when present) and capture dead-object
+    RAM/disk; insert M new keys under cap while measuring concurrent hot reads;
+    then probe exact retention of unaffected originals, new keys, and purged
+    keys."""
+    global phase
+    n, m = a.objects, a.new_objects
+    h = headroom(0, n + m, a.initial_slope_ram, a.initial_slope_disk)
+    wjson('headroom-fill.json', h)
+    if not h['ok']:
+        fail('fill-initial', 'headroom', **h); return
+    s = fill('fill-initial', n, 0)
+    if s.get('guard_stopped') or failures:
+        if s.get('guard_stopped'):
+            fail('fill-initial', 'guard-stopped', reason=s.get('guard_reason'), filled_to=s.get('filled_to'))
+        return
+    drain('fill-initial-drain')
+    tn_pre, last_pre = ten('pre-purge')
+    inv = inventory('fill-initial', n, last_pre['vsc'])
+    if not inv['ok']:
+        fail('fill-initial', 'inventory', bad=inv['bad']); return
+    read_hits('fill-probe', f'sample:0:{n}:{min(2*a.probe_keys, n)}')
+    if failures: return
+
+    use_hot = a.coverage != 'site' and a.cold_hot_rate > 0
+    if a.coverage != 'site':
+        warm_cohort('hot-warm', 'hot')
+        capture('pre-purge-warm')
+        if failures: return
+
+    v_pre = vstat(False)
+    pre_walk_pass = v_pre.get('HOGAN.hogan.c_walk_pass', 0)
+    has_walker = 'HOGAN.hogan.g_walk_running' in v_pre
+    out = dict(objects=n, new_objects=m, coverage=a.coverage, cold_wait=a.cold_wait,
+               cold_hot_rate=a.cold_hot_rate if use_hot else 0, has_walker=has_walker,
+               pre_walk_pass=pre_walk_pass)
+
+    # Window 1: cold purge (+ active walker on main) with concurrent hot reads.
+    if use_hot:
+        s_w1 = paced('cold-walk-hot', a.cold_hot_rate, 'hot', 5 + a.cold_wait, settle=2,
+                     purge_after=5, cov_purge=a.coverage, no_refill=True, carriers_limit=n)
+        o1 = s_w1.get('origin_since_mark') or {}
+        if o1.get('requests'):
+            fail('cold-walk-hot', 'origin-fetches', origin=o1)
+    else:
+        drv('cold-purge-only', 'purge', tags=a.coverage, no_refill=True, carriers_limit=n, workers=1)
+    if failures:
+        wjson('cold-purge.json', out); return
+
+    # On main (walk=on), wait for at least one full walker pass to finish BEFORE
+    # draining Vinyl's expiry mailbox and Hogan's delete writer queue.
+    if has_walker:
+        phase = 'walker-wait'
+        wt0 = time.time(); wv = vstat(False)
+        while time.time() - wt0 < 120:
+            wv = vstat(False)
+            if (wv.get('HOGAN.hogan.c_walk_pass', 0) > pre_walk_pass and
+                    wv.get('HOGAN.hogan.g_walk_running', 0) == 0):
+                break
+            time.sleep(0.5)
+        out['walk_wait'] = dict(seconds=round(time.time() - wt0, 2),
+                                walk_pass=wv.get('HOGAN.hogan.c_walk_pass'),
+                                walk_running=wv.get('HOGAN.hogan.g_walk_running'),
+                                walk_killed=wv.get('HOGAN.hogan.c_walk_killed'))
+    drain('post-purge-drain', seconds=max(a.drain_seconds, 120))
+    wait_rocksdb_idle('post-purge-rocksdb')
+    tn_mid, last_mid = ten('post-purge')
+
+    # Window 2: insert M new keys under object cap, with concurrent hot reads.
+    pre_ins = capture('insert-pre')
+    if use_hot:
+        st = time.time() + 2; mf = st + 2
+        en = mf + max(300, int(m / 1000) + 60)
+        stop_p = R/'cold-insert-hot.stop'
+        if stop_p.exists(): stop_p.unlink()
+        ctl('/mark', post=True)
+        pr = drv_async('cold-insert-hot', 'paced', rate=a.cold_hot_rate, set='hot',
+                       start=f'{st:.6f}', measure_from=f'{mf:.6f}', end=f'{en:.6f}',
+                       workers=a.read_workers, side_workers=a.side_workers, refill_workers=a.refill_workers,
+                       stop_file=str(stop_p))
+        time.sleep(max(0, (mf + 3) - time.time()))
+        fill_t0 = time.time()
+        s_new = fill('fill-new', n + m, n)
+        fill_t1 = time.time()
+        time.sleep(3)
+        stop_p.touch()
+        s_ih = drv_wait('cold-insert-hot', pr)
+        post_ins = capture('insert-post')
+        s_ih['window'] = dict(start=st, measure_from=mf, end=s_ih.get('actual_end') or time.time(),
+                              pre=pre_ins['time'], post=post_ins['time'])
+        s_ih['origin_since_mark'] = fetchstats()['since_mark']
+        wjson('cold-insert-hot.summary.json', s_ih)
+        o2 = s_ih['origin_since_mark']
+        if o2.get('hot') or o2.get('multi') or o2.get('requests') != m:
+            fail('cold-insert-hot', 'origin-fetches', expected_new=m, origin=o2)
+    else:
+        ctl('/mark', post=True)
+        fill_t0 = time.time()
+        s_new = fill('fill-new', n + m, n)
+        fill_t1 = time.time()
+        post_ins = capture('insert-post')
+        o2 = fetchstats()['since_mark']
+        if o2.get('multi') or o2.get('requests') != m:
+            fail('fill-new', 'origin-fetches', expected_new=m, origin=o2)
+    out['fill_new_window'] = dict(start=fill_t0, end=fill_t1, seconds=round(fill_t1 - fill_t0, 3),
+                                  rate_per_s=s_new.get('rate_per_s'))
+    if s_new.get('guard_stopped'):
+        fail('fill-new', 'guard-stopped', reason=s_new.get('guard_reason'), filled_to=s_new.get('filled_to'))
+    drain('post-insert-drain', seconds=max(a.drain_seconds, 120))
+    wait_rocksdb_idle('post-insert-rocksdb')
+    tn_post, last_post = ten('post-insert')
+
+    # Exact retention and freshness checks.
+    dead_n = min(10000, max(1, n // 4))
+    refetch_n = min(1000, max(1, n // 4))
+    ret = {}
+    if a.coverage != 'site':
+        r_orig = probe_retention('retain-originals', f'notclass-range:{a.coverage}:0:{n}')
+        ret['originals'] = {k: r_orig.get(k) for k in ('ids', 'hits', 'misses', 'hit_pct', 'origin_fetches_refused', 'stale')}
+        r_new = probe_retention('retain-new', f'range:{n}:{n+m}')
+        ret['new'] = {k: r_new.get(k) for k in ('ids', 'hits', 'misses', 'hit_pct', 'origin_fetches_refused', 'stale')}
+        r_dead = probe_retention('verify-purged-dead', f'class-range:{a.coverage}:0:{n//2}:{dead_n}')
+        ret['purged_dead'] = {k: r_dead.get(k) for k in ('ids', 'hits', 'misses', 'hit_pct', 'origin_fetches_refused', 'stale')}
+        if r_dead.get('hits'):
+            fail('verify-purged-dead', 'purged-key-served', hits=r_dead.get('hits'))
+        ctl('/mark', post=True)
+        r_ref = drv('verify-purged-refetch', 'read', set=f'class-range:{a.coverage}:{n//2}:{n}:{refetch_n}', workers=32)
+        oref = fetchstats()['since_mark']
+        ret['purged_refetch'] = dict(ids=r_ref.get('ids'), ok=r_ref.get('ok'), stale=r_ref.get('stale'), origin=oref)
+        if oref.get('requests') != r_ref.get('ids') or oref.get('multi') or r_ref.get('stale'):
+            fail('verify-purged-refetch', 'refetch-mismatch', expected=r_ref.get('ids'), origin=oref, stale=r_ref.get('stale'))
+    else:
+        r_new = probe_retention('retain-new', f'range:{n}:{n+m}')
+        ret['new'] = {k: r_new.get(k) for k in ('ids', 'hits', 'misses', 'hit_pct', 'origin_fetches_refused', 'stale')}
+        r_dead = probe_retention('verify-purged-dead', f'sample:0:{n//2}:{dead_n}')
+        ret['purged_dead'] = {k: r_dead.get(k) for k in ('ids', 'hits', 'misses', 'hit_pct', 'origin_fetches_refused', 'stale')}
+        if r_dead.get('hits'):
+            fail('verify-purged-dead', 'purged-key-served', hits=r_dead.get('hits'))
+        ctl('/mark', post=True)
+        r_ref = drv('verify-purged-refetch', 'read', set=f'sample:{n//2}:{n}:{refetch_n}', workers=32)
+        oref = fetchstats()['since_mark']
+        ret['purged_refetch'] = dict(ids=r_ref.get('ids'), ok=r_ref.get('ok'), stale=r_ref.get('stale'), origin=oref)
+        if oref.get('requests') != r_ref.get('ids') or oref.get('multi') or r_ref.get('stale'):
+            fail('verify-purged-refetch', 'refetch-mismatch', expected=r_ref.get('ids'), origin=oref, stale=r_ref.get('stale'))
+    out['retention'] = ret
+    wjson('cold-purge.json', out)
+
+def t_old_objects():
+    """Fill N objects (>RAM), purge and refill every distinct group tag in
+    --old-refill-class so thousands of distinct previously-purged tags exist in
+    cf_tag_gen, fire --old-purges distinct synthetic unrelated purges, wait for
+    RocksDB flushes/compactions to settle, then run 30s paced and closed-loop
+    reads across (A) >RAM uniform stubs, (B) RAM-resident never-purged hot, and
+    (C) RAM-resident refilled cohort carrying distinct previously-purged group
+    tags."""
+    if not fill_and_verify(a.objects): return
+    ctl('/mark', post=True)
+    s_ref = drv('refill-class-groups', 'purge-class-groups', purge_class_groups=a.old_refill_class, workers=64)
+    o = fetchstats()['since_mark']
+    unaffected = sum(v for k, v in o['by_class'].items() if k != a.old_refill_class)
+    if unaffected or o['by_class'].get(a.old_refill_class) != s_ref.get('affected') or o['multi']:
+        fail('refill-class-groups', 'origin-fetches', expected=s_ref.get('affected'), origin=o); return
+    drain('refill-drain')
+    if a.old_purges > 0:
+        drv('synthetic-purges', 'purge-synthetic', synthetic_count=a.old_purges, workers=64)
+        if failures: return
+    drain('post-purges-drain')
+    wait_rocksdb_idle('post-purges-rocksdb')
+    ten('post-purges')
+
+    # Phase A: >RAM uniform reads (stub-heavy).
+    for r in [float(x) for x in a.old_uniform_rates.split(',') if x.strip()]:
+        label = f'uniform-{int(r)}'
+        s = paced(label, r, 'uniform', a.sweep_seconds)
+        expect_no_fetches(label, s)
+        drain(label+'-drain')
+        if failures: return
+    s = closed('closed-uniform', 'uniform')
+    expect_no_fetches('closed-uniform', s)
+    drain('closed-uniform-drain')
+    if failures: return
+
+    # Phase B: RAM-resident hot reads (never-purged tags).
+    warm_cohort('hot-warm', 'hot')
+    capture('hot-residency')
+    if failures: return
+    for r in [float(x) for x in a.old_hot_rates.split(',') if x.strip()]:
+        label = f'hot-{int(r)}'
+        s = paced(label, r, 'hot', a.sweep_seconds)
+        expect_no_fetches(label, s)
+        expect_no_stale_reads(label)
+        drain(label+'-drain')
+        if failures: return
+    s = closed('closed-hot', 'hot')
+    expect_no_fetches('closed-hot', s)
+    expect_no_stale_reads('closed-hot')
+    drain('closed-hot-drain')
+    if failures: return
+
+    # Phase C: RAM-resident refilled cohort (distinct previously-purged group tags).
+    cohort_spec = f'cohort-groups:{a.old_refill_class}:{a.old_refill_groups}'
+    warm_cohort('refilled-warm', cohort_spec)
+    capture('refilled-residency')
+    if failures: return
+    for r in [float(x) for x in a.old_hot_rates.split(',') if x.strip()]:
+        label = f'refilled-{int(r)}'
+        s = paced(label, r, cohort_spec, a.sweep_seconds)
+        expect_no_fetches(label, s)
+        expect_no_stale_reads(label)
+        drain(label+'-drain')
+        if failures: return
+    s = closed('closed-refilled', cohort_spec)
+    expect_no_fetches('closed-refilled', s)
+    expect_no_stale_reads('closed-refilled')
+    drain('final-drain')
+
+TYPES = dict(sizing=t_sizing, reads=t_reads, purge=t_purge, calibration=t_calibration, smoke=t_smoke,
+             ramcheck=t_ramcheck, restart=t_restart, **{'cold-purge': t_cold_purge, 'old-objects': t_old_objects})
 
 def wait_ready(timeout=600):
     t0 = time.time()
@@ -1168,12 +1513,20 @@ def main():
         if a.store_dev is None:
             notes.append(dict(step='startup', note='/store is not on a block device: no device or cgroup I/O figures'))
     wjson('settings.json', dict(args=vars(a), population=POP, started=time.time()))
-    lay = subprocess.run([DRV, '-action', 'layout', '-population', str(POP), '-seed', str(a.seed), '-hot', str(a.hot), '-body-size', str(a.body_size),
-                          '-ids-out', str(R/'hot-ids.txt')], capture_output=True, text=True, check=True)
+    lay_cmd = [DRV, '-action', 'layout', '-population', str(POP), '-seed', str(a.seed), '-hot', str(a.hot), '-body-size', str(a.body_size),
+               '-ids-out', str(R/'hot-ids.txt'), '-group-cov-out', str(R/'group-cov.txt')]
+    srv_cmd = [DRV, '-action', 'serve', '-listen', ORIGIN, '-control', CONTROL[7:], '-population', str(POP),
+               '-seed', str(a.seed), '-hot', str(a.hot), '-body-size', str(a.body_size)]
+    if HOT_LIMIT > 0:
+        lay_cmd += ['-hot-limit', str(HOT_LIMIT)]
+        srv_cmd += ['-hot-limit', str(HOT_LIMIT)]
+    if a.extra_tags > 0:
+        lay_cmd += ['-extra-tags', str(a.extra_tags)]
+        srv_cmd += ['-extra-tags', str(a.extra_tags)]
+    lay = subprocess.run(lay_cmd, capture_output=True, text=True, check=True)
     LAYOUT = json.loads(lay.stdout)
     wjson('layout.json', LAYOUT)
-    origin = subprocess.Popen([DRV, '-action', 'serve', '-listen', ORIGIN, '-control', CONTROL[7:], '-population', str(POP),
-                               '-seed', str(a.seed), '-hot', str(a.hot), '-body-size', str(a.body_size)], stdout=(R/'origin.log').open('w'), stderr=subprocess.STDOUT)
+    origin = subprocess.Popen(srv_cmd, stdout=(R/'origin.log').open('w'), stderr=subprocess.STDOUT)
     for _ in range(100):
         try: fetchstats(); break
         except Exception: time.sleep(.1)

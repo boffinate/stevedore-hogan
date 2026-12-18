@@ -83,19 +83,26 @@ def store_ids(R):
 COUNTERS = ('MAIN.client_req', 'MAIN.cache_hit', 'MAIN.cache_miss', 'MAIN.backend_req', 'MAIN.n_expired', 'MAIN.n_lru_nuked',
             'MAIN.sess_herd', 'MAIN.sess_conn', 'MAIN.sess_dropped', 'MAIN.sess_queued', 'MAIN.fetch_failed',
             'HOGAN.hogan.c_reload', 'HOGAN.hogan.c_reload_bytes', 'HOGAN.hogan.c_persist', 'HOGAN.hogan.c_persist_bytes',
-            'HOGAN.hogan.c_tag_stale', 'HOGAN.hogan.c_tag_stale_read', 'HOGAN.hogan.c_tag_purge_complete',
+            'HOGAN.hogan.c_tag_stale', 'HOGAN.hogan.c_tag_stale_resident', 'HOGAN.hogan.c_tag_stale_read',
+            'HOGAN.hogan.c_tag_stale_read_stub', 'HOGAN.hogan.c_tag_stale_read_resident',
+            'HOGAN.hogan.c_tag_stale_block_read', 'HOGAN.hogan.c_tag_stale_read_io', 'HOGAN.hogan.c_stub_slim',
+            'HOGAN.hogan.c_tag_purge_complete',
             'HOGAN.hogan.c_tag_digests_checked', 'HOGAN.hogan.c_tag_filter_skip', 'HOGAN.hogan.c_tag_gen_lookup',
-            'HOGAN.hogan.c_tag_gen_match', 'HOGAN.hogan.c_tag_gen_read_fail', 'HOGAN.hogan.c_walk_pass',
-            'HOGAN.hogan.c_walk_killed', 'HOGAN.hogan.c_walk_retired', 'HOGAN.hogan.c_walk_scanned', 'HOGAN.hogan.c_delete',
+            'HOGAN.hogan.c_tag_gen_match', 'HOGAN.hogan.c_tag_gen_read_fail',
+            'HOGAN.hogan.c_cap_nuke_objects', 'HOGAN.hogan.c_cap_nuke_disk', 'HOGAN.hogan.c_cap_over',
+            'HOGAN.hogan.c_restored', 'HOGAN.hogan.c_restore_skip',
+            'HOGAN.hogan.c_walk_pass', 'HOGAN.hogan.c_walk_killed', 'HOGAN.hogan.c_walk_retired', 'HOGAN.hogan.c_walk_scanned', 'HOGAN.hogan.c_delete',
             'FELLOW.fellow.c_dsk_obj_get', 'FELLOW.fellow.c_dsk_obj_get_present', 'FELLOW.fellow.c_allocobj', 'FELLOW.fellow.c_mem_obj_free')
 
 GAUGES = ('MAIN.n_object', 'MAIN.n_objectcore', 'MAIN.threads', 'XKEY.g_keys', 'XKEY.g_bytes',
           'FELLOW.fellow.g_dsk_bytes', 'FELLOW.fellow.g_dsk_space', 'FELLOW.fellow.g_mem_bytes', 'FELLOW.fellow.g_mem_space', 'FELLOW.fellow.g_mem_obj',
           'FELLOW.fellow.g_dsk_objsize', 'FELLOW.fellow.g_dsk_objsize_hint',
           'HOGAN.hogan.g_objects', 'HOGAN.hogan.g_resident', 'HOGAN.hogan.g_ondisk', 'HOGAN.hogan.g_stub', 'HOGAN.hogan.g_bytes',
-          'HOGAN.hogan.g_live_bytes', 'HOGAN.hogan.g_disk_bytes', 'HOGAN.hogan.g_queue_items', 'HOGAN.hogan.g_rocksdb_cache_bytes',
-          'HOGAN.hogan.g_rocksdb_memtable_bytes', 'HOGAN.hogan.g_rocksdb_table_reader_bytes', 'HOGAN.hogan.g_tag_history_entries',
-          'HOGAN.hogan.g_tag_filter_bytes', 'HOGAN.hogan.g_tag_history_bytes', 'HOGAN.hogan.g_walk_running', 'SMA.malloc.g_bytes', 'SMA.Transient.g_bytes')
+          'HOGAN.hogan.g_live_bytes', 'HOGAN.hogan.g_disk_bytes', 'HOGAN.hogan.g_queue_items', 'HOGAN.hogan.g_nuked_pending',
+          'HOGAN.hogan.g_rocksdb_cache_bytes', 'HOGAN.hogan.g_rocksdb_memtable_bytes', 'HOGAN.hogan.g_rocksdb_table_reader_bytes',
+          'HOGAN.hogan.g_rocksdb_flushes', 'HOGAN.hogan.g_rocksdb_compactions', 'HOGAN.hogan.g_rocksdb_pending_bytes',
+          'HOGAN.hogan.g_tag_history_entries', 'HOGAN.hogan.g_tag_filter_bytes', 'HOGAN.hogan.g_tag_history_bytes',
+          'HOGAN.hogan.g_tag_registry_bytes', 'HOGAN.hogan.g_walk_running', 'SMA.malloc.g_bytes', 'SMA.Transient.g_bytes')
 
 def between(pre, post, ids):
     """CPU, I/O and engine deltas between two captures or samples. I/O is
@@ -273,15 +280,16 @@ def timeline(recs, t0, t1, miss, origin_ns=None):
                  fresh_pct=round(100*e[3]/e[0], 3) if e[0] else None) for k, e in sorted(b.items())]
 
 def sweeps(phases, origin_port):
-    """Per sweep (uniform or hot, through the cache): each rate's validity
-    and p99, and the highest rate at which this and every lower rate was
-    valid."""
+    """Per sweep (uniform, hot, or refilled, through the cache): each rate's
+    validity and p99, and the highest rate at which this and every lower rate
+    was valid."""
     out = {}
     for label, p in phases.items():
-        if p.get('kind') != 'paced' or not re.match(r'(uniform|hot)-\d+$', label) or p.get('rate') is None: continue
+        m = re.match(r'(uniform|hot|refilled)-\d+$', label)
+        if p.get('kind') != 'paced' or not m or p.get('rate') is None: continue
         if (p.get('target') or '').endswith(f':{origin_port}'): continue
-        out.setdefault(p['set'], []).append(dict(rate=p['rate'], valid=p['valid'], p99_ms=p['from_schedule'].get('p99_ms'),
-                                                 invalid_reasons=p['invalid_reasons']))
+        out.setdefault(m.group(1), []).append(dict(rate=p['rate'], valid=p['valid'], p99_ms=p['from_schedule'].get('p99_ms'),
+                                                   invalid_reasons=p['invalid_reasons']))
     res = {}
     for k, rows in out.items():
         rows.sort(key=lambda x: x['rate'])
@@ -534,30 +542,213 @@ def purge(R, ids, S):
 
 RESTORE_LINE = re.compile(r'hogan: restored (\d+) objects \((\d+) moved to the newest ban\), skipped (\d+), in ([\d.]+) s: ([\d.]+) s cap scan, (?:([\d.]+) s waiting for the newest ban, )?([\d.]+) s loading')
 
+def parse_stamped_start(stamped_lines, t_lo, t_hi=None):
+    """Extract hogan_open() timing milestones for one start from
+    cache-stamped.log. Vinyl's manager buffers child stderr until 'Child
+    launched OK', so child_launch_s = t('Child launched OK') - t('Debug: Child
+    (...) Started') measures full child startup + hogan_open(), and
+    pre_loader_open_s = child_launch_s - restore_line['total_s'] isolates
+    RocksDB open + cf_tag_gen scan & filter seed."""
+    t_child_start, t_launched, rline = None, None, None
+    for ts, text in stamped_lines:
+        if t_lo is not None and ts < t_lo - 0.5: continue
+        if t_hi is not None and ts >= t_hi - 0.5: break
+        if t_child_start is None and 'Debug: Child (' in text and ') Started' in text:
+            t_child_start = ts
+        elif t_child_start is not None and t_launched is None and 'Child launched OK' in text:
+            t_launched = ts
+        m = RESTORE_LINE.search(text)
+        if m:
+            rline = dict(restored=int(m.group(1)), moved=int(m.group(2)), skipped=int(m.group(3)), total_s=float(m.group(4)),
+                         cap_scan_s=float(m.group(5)), waiting_for_newest_ban_s=(float(m.group(6)) if m.group(6) else None),
+                         loading_s=float(m.group(7)), stamped_at=ts)
+    launch_s = round(t_launched - t_child_start, 4) if t_child_start is not None and t_launched is not None else None
+    pre_loader_s = round(launch_s - rline['total_s'], 4) if launch_s is not None and rline is not None else None
+    return dict(child_started_at=t_child_start, child_launched_at=t_launched,
+                child_launch_s=launch_s, pre_loader_open_s=pre_loader_s, restore_line=rline)
+
 def restart(R, ids, S):
     r = load(R/'restart.json') or {}
+    r2 = load(R/'second-restart.json')
     log = (R/'cache.log').read_text(errors='replace') if (R/'cache.log').exists() else ''
     lines = []
     for m in RESTORE_LINE.finditer(log):
         lines.append(dict(restored=int(m.group(1)), moved=int(m.group(2)), skipped=int(m.group(3)), total_s=float(m.group(4)),
                           cap_scan_s=float(m.group(5)), waiting_for_newest_ban_s=(float(m.group(6)) if m.group(6) else None),
                           loading_s=float(m.group(7))))
+    stamped = []
+    sp = R/'cache-stamped.log'
+    if sp.exists():
+        for raw in sp.read_text(errors='replace').splitlines():
+            parts = raw.split(' ', 1)
+            if len(parts) == 2:
+                try: stamped.append((float(parts[0]), parts[1]))
+                except ValueError: pass
+    t1 = r.get('start_time')
+    t2 = (r2 or {}).get('start_time')
+    st1 = parse_stamped_start(stamped, t1, t2) if stamped and t1 else {}
+    st2 = parse_stamped_start(stamped, t2, None) if stamped and t2 else {}
     rb = load(R/'restart-readback.summary.json') or {}
     fill = load(R/'fill.summary.json') or {}
+    synth = load(R/'restart-synthetic-purges.summary.json') or {}
     n = r.get('objects')
-    last = lines[-1] if lines else None
-    out = dict(objects=n, kill=r.get('kill'), stop_command=r.get('stop_command'), child_stop_s=r.get('child_stop_seconds'),
-               manager_stop_s=r.get('manager_stop_seconds'), child_started_s=r.get('child_started_s'),
-               counters_visible_s=r.get('counters_visible_s'), restore_ended_s=r.get('restore_ended_s'),
-               restore_log_lines=lines, restore_line=last,
-               restore_us_per_object=(round(1e6*last['total_s']/last['restored'], 3) if last and last['restored'] else None),
+    first_rl = st1.get('restore_line') or (lines[0] if lines else None)
+    checked = (first_rl['restored'] + first_rl['skipped']) if first_rl else None
+    after = {k: v for k, v in (r.get('after') or {}).items() if k != 'ten'}
+    if after.get('tag_digests_checked'):
+        after['filter_skip_pct'] = round(100*(after.get('tag_filter_skip') or 0)/after['tag_digests_checked'], 3)
+    sec = None
+    if r2:
+        rl2 = st2.get('restore_line') or (lines[1] if len(lines) > 1 else None)
+        a2 = dict(r2.get('after') or {})
+        if a2.get('tag_digests_checked'):
+            a2['filter_skip_pct'] = round(100*(a2.get('tag_filter_skip') or 0)/a2['tag_digests_checked'], 3)
+        sec = dict(objects_limit=r2.get('objects_limit'), child_stop_s=r2.get('child_stop_seconds'),
+                   manager_stop_s=r2.get('manager_stop_seconds'), restore_ended_s=r2.get('restore_ended_s'),
+                   child_launch_s=st2.get('child_launch_s'), pre_loader_open_s=st2.get('pre_loader_open_s'),
+                   restore_line=rl2, after=a2)
+    out = dict(objects=n, kill=r.get('kill'), restart_synthetic_purges=r.get('restart_synthetic_purges'),
+               restart_purge_tag=r.get('restart_purge_tag'), stop_command=r.get('stop_command'),
+               child_stop_s=r.get('child_stop_seconds'), manager_stop_s=r.get('manager_stop_seconds'),
+               child_started_s=r.get('child_started_s'), counters_visible_s=r.get('counters_visible_s'),
+               restore_ended_s=r.get('restore_ended_s'),
+               child_launch_s=st1.get('child_launch_s'), pre_loader_open_s=st1.get('pre_loader_open_s'),
+               restore_log_lines=lines, restore_line=first_rl,
+               restore_us_per_object=(round(1e6*first_rl['total_s']/first_rl['restored'], 3) if first_rl and first_rl['restored'] else None),
+               restore_us_per_checked_object=(round(1e6*first_rl['total_s']/checked, 3) if first_rl and checked else None),
                restore_ended_us_per_object=(round(1e6*r['restore_ended_s']/n, 3) if n and r.get('restore_ended_s') else None),
-               probe=r.get('probe'), probe_origin=r.get('probe_origin'), after=(r.get('after') or {}),
+               probe=r.get('probe'), probe_origin=r.get('probe_origin'), after=after,
+               purged_dead_probe=r.get('purged_dead_probe'),
+               synthetic_purges=({k: synth.get(k) for k in ('synthetic_count', 'purges_per_s', 'elapsed_seconds', 'purge_retries', 'purge_failures', 'latency')} if synth else None),
+               second_restart=sec,
                readback=dict(ids=rb.get('ids'), covered=rb.get('covered'), refused=rb.get('origin_fetches_refused'), exit=rb.get('exit'),
                              seconds=rb.get('elapsed_seconds')),
                fill=dict(rate_per_s=fill.get('rate_per_s'), seconds=fill.get('elapsed_seconds'), **fill_cpu(R, ids, S)),
                startup_warning=[l for l in log.splitlines() if 'more than half of the' in l])
-    out['after'] = {k: v for k, v in out['after'].items() if k != 'ten'}
+    return out
+
+def stage_snap(R, name):
+    tn = load(R/f'{name}.ten.json')
+    if not tn: return None
+    sm, last = tn['summary'], tn['captures'][-1]
+    v = last.get('vsc') or {}
+    return dict(memory_current_mib=round(sm['memory_current']['median']/2**20, 2),
+                without_file_mib=round(sm['without_file']['median']/2**20, 2),
+                rss_mib=round(sm['rss']['median']/2**20, 2),
+                pss_mib=round(sm['pss']['median']/2**20, 2),
+                dir_allocated_mib=round(sm['dir_allocated']['median']/2**20, 2),
+                memory_current=sm['memory_current']['median'],
+                without_file=sm['without_file']['median'],
+                rss=sm['rss']['median'], pss=sm['pss']['median'],
+                dir_allocated=sm['dir_allocated']['median'],
+                store_kinds=last['dir']['kinds'],
+                gauges={k: v.get(k) for k in GAUGES if k in v},
+                counters={k: v.get(k) for k in ('HOGAN.hogan.c_cap_nuke_objects', 'HOGAN.hogan.c_cap_nuke_disk',
+                                                'HOGAN.hogan.c_cap_over', 'HOGAN.hogan.c_walk_pass', 'HOGAN.hogan.c_walk_killed',
+                                                'HOGAN.hogan.c_delete', 'MAIN.n_lru_nuked', 'MAIN.n_expired') if k in v})
+
+def slice_paced(recs, t0, t1, miss):
+    rs = [r for r in recs if r[5] == 0 and t0*1e9 <= r[0] < t1*1e9]
+    ok = [r for r in rs if r[6] & OK]
+    lat = [x for x in (sched_lat(r, miss) for r in rs) if x is not None]
+    return dict(offered=len(rs), ok=len(ok), missed=sum(1 for r in rs if r[6] & MISSED),
+                failed=sum(1 for r in rs if not r[6] & (OK | MISSED)),
+                stale=sum(1 for r in rs if r[6] & STALE),
+                from_schedule=pct(lat), from_send=pct([r[2]-r[1] for r in ok]))
+
+def cold_purge(R, ids, S):
+    cp = load(R/'cold-purge.json') or {}
+    pre = stage_snap(R, 'pre-purge')
+    mid = stage_snap(R, 'post-purge')
+    post = stage_snap(R, 'post-insert')
+    f0 = load(R/'fill-initial.summary.json') or {}
+    f1 = load(R/'fill-new.summary.json') or {}
+    out = dict(objects=cp.get('objects'), new_objects=cp.get('new_objects'), coverage=cp.get('coverage'),
+               has_walker=cp.get('has_walker'), walk_wait=cp.get('walk_wait'),
+               fill_initial=dict(rate_per_s=f0.get('rate_per_s'), seconds=f0.get('elapsed_seconds')),
+               fill_new=dict(rate_per_s=f1.get('rate_per_s'), seconds=f1.get('elapsed_seconds'), latency=f1.get('latency'),
+                             window=cp.get('fill_new_window')),
+               stages=dict(pre_purge=pre, post_purge=mid, post_insert=post),
+               retention=cp.get('retention'))
+    if pre and mid:
+        out['post_purge_delta'] = dict(
+            memory_current_mib=round((mid['memory_current'] - pre['memory_current'])/2**20, 2),
+            rss_mib=round((mid['rss'] - pre['rss'])/2**20, 2),
+            pss_mib=round((mid['pss'] - pre['pss'])/2**20, 2),
+            dir_allocated_mib=round((mid['dir_allocated'] - pre['dir_allocated'])/2**20, 2),
+            objects_delta=(mid['gauges'].get('HOGAN.hogan.g_objects') or 0) - (pre['gauges'].get('HOGAN.hogan.g_objects') or 0),
+            live_bytes_mib=round(((mid['gauges'].get('HOGAN.hogan.g_live_bytes') or 0) - (pre['gauges'].get('HOGAN.hogan.g_live_bytes') or 0))/2**20, 2))
+    if mid and post:
+        c0, c1 = mid['counters'], post['counters']
+        out['insert_cap_deltas'] = {k: c1[k] - c0[k] for k in c1 if k in c0}
+    if (R/'cold-walk-hot.summary.json').exists():
+        w1 = paced_phase(R, 'cold-walk-hot', ids, S)
+        s1 = load(R/'cold-walk-hot.summary.json') or {}
+        covp = s1.get('cov_purge') or {}
+        recs1 = records(R, 'cold-walk-hot')
+        miss1 = miss_ns(R, 'cold-walk-hot')
+        win1 = s1.get('window') or {}
+        if covp.get('sent_ns') and win1.get('measure_from') and win1.get('end'):
+            t_p = covp['sent_ns']/1e9
+            w1['pre_purge_slice'] = slice_paced(recs1, win1['measure_from'], t_p, miss1)
+            w1['post_purge_slice'] = slice_paced(recs1, t_p, win1['end'], miss1)
+            w1['post_purge_deltas'] = window_deltas(S, t_p, win1['end'], ids, recs1)
+            tl = timeline(recs1, win1['measure_from'], win1['end'], miss1, origin_ns=covp['sent_ns'])
+            after_p99s = [x['p99_ms'] for x in tl if x['second'] >= 0 and x['p99_ms'] is not None]
+            w1['post_purge_max_1s_p99_ms'] = round(max(after_p99s), 4) if after_p99s else None
+            # Detect active walker interval on main (where g_walk_running == 1 or c_walk_killed advances).
+            wsamps = [d for d in S if t_p <= d['time'] <= win1['end'] and d.get('vsc')]
+            walk_ts = []
+            prev_k = None
+            for d in wsamps:
+                vv = d['vsc']
+                wk = vv.get('HOGAN.hogan.c_walk_killed')
+                if vv.get('HOGAN.hogan.g_walk_running') or (prev_k is not None and wk is not None and wk > prev_k):
+                    walk_ts.append(d['time'])
+                prev_k = wk
+            if walk_ts:
+                wt0, wt1 = max(t_p, walk_ts[0] - 1.0), min(win1['end'], walk_ts[-1] + 1.0)
+                w1['during_walk_window'] = dict(start_s=round(wt0 - t_p, 2), end_s=round(wt1 - t_p, 2), duration_s=round(wt1 - wt0, 2))
+                w1['during_walk_slice'] = slice_paced(recs1, wt0, wt1, miss1)
+                w1['during_walk_deltas'] = window_deltas(S, wt0, wt1, ids, recs1)
+        out['window1_walk_hot'] = w1
+    if (R/'cold-insert-hot.summary.json').exists():
+        w2 = paced_phase(R, 'cold-insert-hot', ids, S)
+        s2 = load(R/'cold-insert-hot.summary.json') or {}
+        recs2 = records(R, 'cold-insert-hot')
+        miss2 = miss_ns(R, 'cold-insert-hot')
+        win2 = s2.get('window') or {}
+        fw = cp.get('fill_new_window') or {}
+        if fw.get('start') and fw.get('end') and win2.get('measure_from'):
+            ft0, ft1 = fw['start'], fw['end']
+            w2['pre_insert_slice'] = slice_paced(recs2, win2['measure_from'], ft0, miss2)
+            w2['during_fill_new_slice'] = slice_paced(recs2, ft0, ft1, miss2)
+            base_nuke = (mid or {}).get('counters', {}).get('HOGAN.hogan.c_cap_nuke_objects') or 0
+            first_nuke_t = next((d['time'] for d in S if ft0 <= d['time'] <= ft1 and
+                                 ((d.get('vsc') or {}).get('HOGAN.hogan.c_cap_nuke_objects') or 0) > base_nuke), None)
+            cap_t0 = first_nuke_t if first_nuke_t is not None else (ft0 + (ft1 - ft0)/2)
+            w2['cap_evict_start_s'] = round(cap_t0 - ft0, 2)
+            w2['cap_evict_detected'] = first_nuke_t is not None
+            w2['during_cap_evict_slice'] = slice_paced(recs2, cap_t0, ft1, miss2)
+        out['window2_insert_hot'] = w2
+    return out
+
+def old_objects(R, ids, S):
+    out = reads(R, ids, S)
+    ref = load(R/'refill-class-groups.summary.json') or {}
+    syn = load(R/'synthetic-purges.summary.json') or {}
+    out['refill_class_groups'] = {k: ref.get(k) for k in ('class', 'groups', 'affected', 'purges_per_s', 'refill_rate_per_s', 'purge_seconds', 'refill_seconds')}
+    out['synthetic_purges'] = {k: syn.get(k) for k in ('synthetic_count', 'purges_per_s', 'elapsed_seconds', 'purge_retries', 'purge_failures', 'latency')}
+    out['post_purges'] = stage_snap(R, 'post-purges')
+    for label, p in (out.get('phases') or {}).items():
+        cd = (p.get('window_deltas') or {}).get('counter_deltas') or {}
+        chk = cd.get('HOGAN.hogan.c_tag_digests_checked')
+        if chk:
+            sk = cd.get('HOGAN.hogan.c_tag_filter_skip') or 0
+            lk = cd.get('HOGAN.hogan.c_tag_gen_lookup') or 0
+            p['tag_filter'] = dict(digests_checked=chk, filter_skip=sk, skip_pct=round(100*sk/chk, 3),
+                                   gen_lookup=lk, gen_match=cd.get('HOGAN.hogan.c_tag_gen_match') or 0,
+                                   stale_read=cd.get('HOGAN.hogan.c_tag_stale_read') or 0)
     return out
 
 def simple(R, ids, S):
@@ -600,8 +791,9 @@ def analyze(R):
                                                             r'child_death_lines=[^0]|final_exit=[^0]', run),
                run_txt=run, sampler=sampler_completeness(R, S), layout=load(R/'layout.json'), store_device=ids[0], store_disk_majmin=ids[1])
     kind = args.get('type')
-    out['detail'] = (dict(sizing=sizing, reads=reads, calibration=reads, purge=purge, restart=restart).get(kind, simple))(R, ids, S)
-    if kind in ('smoke', 'ramcheck', 'purge', 'reads', 'calibration', 'restart'):
+    out['detail'] = (dict(sizing=sizing, reads=reads, calibration=reads, purge=purge, restart=restart,
+                          **{'cold-purge': cold_purge, 'old-objects': old_objects}).get(kind, simple))(R, ids, S)
+    if kind in ('smoke', 'ramcheck', 'purge', 'reads', 'calibration', 'restart', 'cold-purge', 'old-objects'):
         out['steps'] = simple(R, ids, S)
     (R/'summary.json').write_text(json.dumps(out, indent=1, default=str))
     t = table(out)
@@ -638,8 +830,14 @@ def table(S):
         L.append(f"end: {D['end']}")
         L.append(f"audit: {json.dumps({k: v for k, v in D['audit'].items() if k != 'window'}, default=str)}")
         if 'malloc_fit' in D: L.append(f"malloc fit: {json.dumps(D['malloc_fit'], default=str)}")
-    elif S['type'] in ('reads', 'calibration'):
+    elif S['type'] in ('reads', 'calibration', 'old-objects'):
         L.append(f"fill: {D['fill']}")
+        if S['type'] == 'old-objects':
+            L.append(f"refill_class_groups: {D.get('refill_class_groups')}")
+            L.append(f"synthetic_purges: {D.get('synthetic_purges')}")
+            if D.get('post_purges'):
+                pp = D['post_purges']
+                L.append(f"post_purges: mem={pp['memory_current_mib']} MiB rss={pp['rss_mib']} MiB dir={pp['dir_allocated_mib']} MiB entries={pp['gauges'].get('HOGAN.hogan.g_tag_history_entries')}")
         L.append('phase | valid | offered/s | delivered/s | ok | missed | late | by added workers | failed | sched p50/p99/p99.9 ms | send p99 ms | cache-main CPU s/1000 | cgroup CPU s/1000 | herd/req | dev writes/s | origin req')
         for k, p in D['phases'].items():
             wd = p.get('window_deltas') or {}
@@ -653,9 +851,26 @@ def table(S):
                 ms = p.get('measured') or {}
                 L.append(f"{k} closed ({p['clients']} clients): valid {p['valid']} throughput/s {fmt(ms.get('throughput_rps'))} latency {ms.get('latency')} "
                          f"cache-main CPU s/1000 {wd.get('cache_cpu_s_per_1000_requests')} cgroup CPU s/1000 {wd.get('cache_cgroup_cpu_s_per_1000_requests')} driver CPU {fmt(p.get('driver_cpu_seconds'))}")
+            if p.get('tag_filter'):
+                L.append(f"   tag_filter: {json.dumps(p['tag_filter'])}")
             if p.get('invalid_reasons'): L.append(f"   invalid: {'; '.join(p['invalid_reasons'])}")
         for k, v in D['sweeps'].items():
             L.append(f"sweep {k}: highest clean rate {fmt(v['highest_clean_rate'])}")
+    elif S['type'] == 'cold-purge':
+        for k in ('objects', 'new_objects', 'coverage', 'has_walker', 'walk_wait', 'fill_initial', 'fill_new',
+                  'post_purge_delta', 'insert_cap_deltas', 'retention'):
+            L.append(f"{k}: {json.dumps(D.get(k), default=str)}")
+        for st_name in ('pre_purge', 'post_purge', 'post_insert'):
+            st = (D.get('stages') or {}).get(st_name)
+            if st:
+                L.append(f"stage {st_name}: mem={st['memory_current_mib']} MiB rss={st['rss_mib']} MiB pss={st['pss_mib']} MiB dir={st['dir_allocated_mib']} MiB objects={st['gauges'].get('HOGAN.hogan.g_objects')} objcore={st['gauges'].get('MAIN.n_objectcore')} live_mib={round((st['gauges'].get('HOGAN.hogan.g_live_bytes') or 0)/2**20, 2)} reg_mib={round((st['gauges'].get('HOGAN.hogan.g_tag_registry_bytes') or 0)/2**20, 2)}")
+        if D.get('window1_walk_hot'):
+            w1 = D['window1_walk_hot']
+            dw = ((w1.get('during_walk_slice') or {}).get('from_schedule') or {}).get('p99_ms')
+            L.append(f"window1_walk_hot: valid={w1['valid']} pre_p99={((w1.get('pre_purge_slice') or {}).get('from_schedule') or {}).get('p99_ms')} post_p99={((w1.get('post_purge_slice') or {}).get('from_schedule') or {}).get('p99_ms')} during_walk_p99={dw} max_1s_p99={w1.get('post_purge_max_1s_p99_ms')} post_cpu_s={((w1.get('post_purge_deltas') or {}).get('cache_cgroup_cpu_seconds'))}")
+        if D.get('window2_insert_hot'):
+            w2 = D['window2_insert_hot']
+            L.append(f"window2_insert_hot: valid={w2['valid']} pre_p99={((w2.get('pre_insert_slice') or {}).get('from_schedule') or {}).get('p99_ms')} fill_p99={((w2.get('during_fill_new_slice') or {}).get('from_schedule') or {}).get('p99_ms')} cap_evict_p99={((w2.get('during_cap_evict_slice') or {}).get('from_schedule') or {}).get('p99_ms')}")
     elif S['type'] == 'purge':
         for k in ('valid', 'invalid_reasons', 'cov_purge', 'ack_seconds', 't50_s', 't95_s', 't100_s', 'refill_rate_per_s', 'refreshed_keys',
                   'refill_failures', 'baseline', 'until_95_refreshed', 'recovery', 'cache_cpu_ms_per_refreshed_object', 'cache_cgroup_cpu_ms_per_refreshed_object',
@@ -727,17 +942,78 @@ def pairs_metrics(S):
         if S['type'] == 'restart':
             pr = D.get('probe') or {}
             ln = D.get('restore_line') or {}
+            af = D.get('after') or {}
+            r2 = D.get('second_restart') or {}
+            ln2 = r2.get('restore_line') or {}
             for k, v in (('child stop s', D.get('child_stop_s')), ('manager stop s', D.get('manager_stop_s')),
                          ('child started s', D.get('child_started_s')), ('first connection accepted s', pr.get('first_connect_s')),
                          ('first 200 s', pr.get('first_200_s')), ('first 200 from the store s', pr.get('first_hit_200_s')),
+                         ('child launch s (stamped)', D.get('child_launch_s')),
+                         ('pre-loader hogan_open s (stamped)', D.get('pre_loader_open_s')),
                          ('restore ended (g_loaded=1) s', D.get('restore_ended_s')), ('restore log total s', ln.get('total_s')),
                          ('restore log cap scan s', ln.get('cap_scan_s')), ('restore log loading s', ln.get('loading_s')),
                          ('restore us per object (log)', D.get('restore_us_per_object')),
+                         ('restore us per checked object (log)', D.get('restore_us_per_checked_object')),
+                         ('tag_history_entries', af.get('tag_history_entries')),
+                         ('restore tag_digests_checked', af.get('tag_digests_checked')),
+                         ('restore tag_filter_skip_pct', af.get('filter_skip_pct')),
+                         ('restore tag_gen_lookup', af.get('tag_gen_lookup')),
+                         ('second restart child launch s', r2.get('child_launch_s')),
+                         ('second restart pre-loader open s', r2.get('pre_loader_open_s')),
+                         ('second restart restore ended s', r2.get('restore_ended_s')),
+                         ('second restart log total s', ln2.get('total_s')),
+                         ('second restart cap scan s', ln2.get('cap_scan_s')),
+                         ('second restart loading s', ln2.get('loading_s')),
                          ('probe refused after start', (pr.get('results_after_start') or {}).get('refused', 0)),
                          ('probe misses until restored', pr.get('misses_until_restored')),
                          ('origin fetches during probe', (D.get('probe_origin') or {}).get('requests')),
                          ('readback covered', (D.get('readback') or {}).get('covered'))):
-                out[k] = (v, None)
+                if v is not None:
+                    out[k] = (v, None)
+        if S['type'] == 'cold-purge':
+            st = D.get('stages') or {}
+            ret = D.get('retention') or {}
+            cap = D.get('insert_cap_deltas') or {}
+            w1 = D.get('window1_walk_hot') or {}
+            w2 = D.get('window2_insert_hot') or {}
+            for k, v in (('fill_new rate/s', (D.get('fill_new') or {}).get('rate_per_s')),
+                         ('fill_new p99 ms', ((D.get('fill_new') or {}).get('latency') or {}).get('p99_ms')),
+                         ('pre_purge memory_current MiB', (st.get('pre_purge') or {}).get('memory_current_mib')),
+                         ('post_purge memory_current MiB', (st.get('post_purge') or {}).get('memory_current_mib')),
+                         ('post_purge rss MiB', (st.get('post_purge') or {}).get('rss_mib')),
+                         ('post_purge pss MiB', (st.get('post_purge') or {}).get('pss_mib')),
+                         ('post_purge dir_allocated MiB', (st.get('post_purge') or {}).get('dir_allocated_mib')),
+                         ('post_purge g_objects', ((st.get('post_purge') or {}).get('gauges') or {}).get('HOGAN.hogan.g_objects')),
+                         ('post_insert memory_current MiB', (st.get('post_insert') or {}).get('memory_current_mib')),
+                         ('post_insert rss MiB', (st.get('post_insert') or {}).get('rss_mib')),
+                         ('post_insert pss MiB', (st.get('post_insert') or {}).get('pss_mib')),
+                         ('post_insert dir_allocated MiB', (st.get('post_insert') or {}).get('dir_allocated_mib')),
+                         ('insert c_cap_nuke_objects', cap.get('HOGAN.hogan.c_cap_nuke_objects')),
+                         ('insert MAIN.n_lru_nuked', cap.get('MAIN.n_lru_nuked')),
+                         ('retain originals hits', (ret.get('originals') or {}).get('hits')),
+                         ('retain originals hit_pct', (ret.get('originals') or {}).get('hit_pct')),
+                         ('retain new hits', (ret.get('new') or {}).get('hits')),
+                         ('retain new hit_pct', (ret.get('new') or {}).get('hit_pct')),
+                         ('window1 walk hot post_purge p99 ms', ((w1.get('post_purge_slice') or {}).get('from_schedule') or {}).get('p99_ms')),
+                         ('window1 walk hot during_walk p99 ms', ((w1.get('during_walk_slice') or {}).get('from_schedule') or {}).get('p99_ms')),
+                         ('window1 walk hot max 1s p99 ms', w1.get('post_purge_max_1s_p99_ms')),
+                         ('window1 walk cache cgroup CPU s', (w1.get('post_purge_deltas') or {}).get('cache_cgroup_cpu_seconds')),
+                         ('window2 insert hot during_fill p99 ms', ((w2.get('during_fill_new_slice') or {}).get('from_schedule') or {}).get('p99_ms')),
+                         ('window2 insert hot cap_evict p99 ms', ((w2.get('during_cap_evict_slice') or {}).get('from_schedule') or {}).get('p99_ms'))):
+                if v is not None:
+                    out[k] = (v, None)
+        if S['type'] == 'old-objects':
+            syn = D.get('synthetic_purges') or {}
+            pp = D.get('post_purges') or {}
+            if syn.get('purges_per_s') is not None:
+                out['synthetic purges/s'] = (syn['purges_per_s'], None)
+            if pp.get('dir_allocated_mib') is not None:
+                out['post_purges dir_allocated MiB'] = (pp['dir_allocated_mib'], None)
+            for k, p in (D.get('phases') or {}).items():
+                tf = p.get('tag_filter') or {}
+                if tf.get('skip_pct') is not None:
+                    out[f'{k} tag_filter skip_pct'] = (tf['skip_pct'], None)
+                    out[f'{k} tag_gen_lookup'] = (tf['gen_lookup'], None)
         return out
 
 def builds(runs_a, runs_b):
