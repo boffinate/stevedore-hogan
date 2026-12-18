@@ -92,6 +92,7 @@ COUNTERS = ('MAIN.client_req', 'MAIN.cache_hit', 'MAIN.cache_miss', 'MAIN.backen
             'HOGAN.hogan.c_cap_nuke_objects', 'HOGAN.hogan.c_cap_nuke_disk', 'HOGAN.hogan.c_cap_over',
             'HOGAN.hogan.c_restored', 'HOGAN.hogan.c_restore_skip',
             'HOGAN.hogan.c_walk_pass', 'HOGAN.hogan.c_walk_killed', 'HOGAN.hogan.c_walk_retired', 'HOGAN.hogan.c_walk_scanned', 'HOGAN.hogan.c_delete',
+            'HOGAN.hogan.c_reaper_pass', 'HOGAN.hogan.c_reaper_killed', 'HOGAN.hogan.c_reaper_overflow',
             'FELLOW.fellow.c_dsk_obj_get', 'FELLOW.fellow.c_dsk_obj_get_present', 'FELLOW.fellow.c_allocobj', 'FELLOW.fellow.c_mem_obj_free')
 
 GAUGES = ('MAIN.n_object', 'MAIN.n_objectcore', 'MAIN.threads', 'XKEY.g_keys', 'XKEY.g_bytes',
@@ -523,7 +524,9 @@ def purge(R, ids, S):
         v = d.get('vsc') or {}
         eng.append(dict(t=round(d['time']-t0/1e9, 1), memory_current=d['cgroup']['memory_current'], dir_allocated=d['dir']['total']['allocated'],
                         **{k.split('.')[-1]: v.get(k) for k in ('HOGAN.hogan.g_queue_items', 'HOGAN.hogan.g_walk_running', 'HOGAN.hogan.c_walk_pass',
-                                                                  'HOGAN.hogan.c_walk_killed', 'HOGAN.hogan.c_walk_retired', 'HOGAN.hogan.g_tag_history_entries',
+                                                                  'HOGAN.hogan.c_walk_killed', 'HOGAN.hogan.c_walk_retired',
+                                                                  'HOGAN.hogan.c_reaper_pass', 'HOGAN.hogan.c_reaper_killed', 'HOGAN.hogan.c_reaper_overflow',
+                                                                  'HOGAN.hogan.g_tag_history_entries',
                                                                   'HOGAN.hogan.g_objects', 'FELLOW.fellow.g_dsk_bytes', 'MAIN.n_objectcore', 'MAIN.n_expired') if k in v}))
     out['engine_timeline'] = eng
     q = [e for e in eng if e['t'] >= 0 and (e.get('g_queue_items') or 0) > 0]
@@ -535,6 +538,16 @@ def purge(R, ids, S):
             if b_['c_walk_killed'] != a_['c_walk_killed']: last_change = b_['t']
         out['walker'] = dict(killed=k[-1]['c_walk_killed']-k[0]['c_walk_killed'], passes=(k[-1].get('c_walk_pass') or 0)-(k[0].get('c_walk_pass') or 0),
                              last_kill_change_s=last_change, running_at_end=k[-1].get('g_walk_running'))
+    else:
+        rk = [e for e in eng if e.get('c_reaper_killed') is not None]
+        if rk:
+            last_change = None
+            for a_, b_ in zip(rk, rk[1:]):
+                if b_['c_reaper_killed'] != a_['c_reaper_killed']: last_change = b_['t']
+            out['reaper'] = dict(killed=rk[-1]['c_reaper_killed']-rk[0]['c_reaper_killed'],
+                                 passes=(rk[-1].get('c_reaper_pass') or 0)-(rk[0].get('c_reaper_pass') or 0),
+                                 overflows=(rk[-1].get('c_reaper_overflow') or 0)-(rk[0].get('c_reaper_overflow') or 0),
+                                 last_kill_change_s=last_change)
     for name in ('purge-reuse', 'purge-collateral'):
         x = load(R/f'{name}.summary.json') or {}
         out[name] = dict(ids=x.get('ids'), covered=x.get('covered'), refused=x.get('origin_fetches_refused'))
@@ -645,6 +658,7 @@ def stage_snap(R, name):
                 gauges={k: v.get(k) for k in GAUGES if k in v},
                 counters={k: v.get(k) for k in ('HOGAN.hogan.c_cap_nuke_objects', 'HOGAN.hogan.c_cap_nuke_disk',
                                                 'HOGAN.hogan.c_cap_over', 'HOGAN.hogan.c_walk_pass', 'HOGAN.hogan.c_walk_killed',
+                                                'HOGAN.hogan.c_reaper_pass', 'HOGAN.hogan.c_reaper_killed', 'HOGAN.hogan.c_reaper_overflow',
                                                 'HOGAN.hogan.c_delete', 'MAIN.n_lru_nuked', 'MAIN.n_expired') if k in v})
 
 def slice_paced(recs, t0, t1, miss):
@@ -665,6 +679,7 @@ def cold_purge(R, ids, S):
     f1 = load(R/'fill-new.summary.json') or {}
     out = dict(objects=cp.get('objects'), new_objects=cp.get('new_objects'), coverage=cp.get('coverage'),
                has_walker=cp.get('has_walker'), walk_wait=cp.get('walk_wait'),
+               has_reaper=cp.get('has_reaper'), reaper_wait=cp.get('reaper_wait'),
                fill_initial=dict(rate_per_s=f0.get('rate_per_s'), seconds=f0.get('elapsed_seconds')),
                fill_new=dict(rate_per_s=f1.get('rate_per_s'), seconds=f1.get('elapsed_seconds'), latency=f1.get('latency'),
                              window=cp.get('fill_new_window')),
@@ -696,16 +711,26 @@ def cold_purge(R, ids, S):
             tl = timeline(recs1, win1['measure_from'], win1['end'], miss1, origin_ns=covp['sent_ns'])
             after_p99s = [x['p99_ms'] for x in tl if x['second'] >= 0 and x['p99_ms'] is not None]
             w1['post_purge_max_1s_p99_ms'] = round(max(after_p99s), 4) if after_p99s else None
-            # Detect active walker interval on main (where g_walk_running == 1 or c_walk_killed advances).
+            # Detect active walker/reaper interval (legacy g_walk_running / c_walk_killed
+            # or Stage 5A c_reaper_killed / c_reaper_pass advancing).
             wsamps = [d for d in S if t_p <= d['time'] <= win1['end'] and d.get('vsc')]
+            pre_s = sample_before(S, t_p)
+            pre_v = (pre_s.get('vsc') or {}) if pre_s else {}
             walk_ts = []
-            prev_k = None
+            prev_k = pre_v.get('HOGAN.hogan.c_walk_killed')
+            prev_rk = pre_v.get('HOGAN.hogan.c_reaper_killed')
+            prev_rp = pre_v.get('HOGAN.hogan.c_reaper_pass')
             for d in wsamps:
                 vv = d['vsc']
                 wk = vv.get('HOGAN.hogan.c_walk_killed')
-                if vv.get('HOGAN.hogan.g_walk_running') or (prev_k is not None and wk is not None and wk > prev_k):
+                rk = vv.get('HOGAN.hogan.c_reaper_killed')
+                rp = vv.get('HOGAN.hogan.c_reaper_pass')
+                legacy_active = bool(vv.get('HOGAN.hogan.g_walk_running')) or (prev_k is not None and wk is not None and wk > prev_k)
+                reaper_active = ((prev_rk is not None and rk is not None and rk > prev_rk) or
+                                 (prev_rp is not None and rp is not None and rp > prev_rp))
+                if legacy_active or reaper_active:
                     walk_ts.append(d['time'])
-                prev_k = wk
+                prev_k, prev_rk, prev_rp = wk, rk, rp
             if walk_ts:
                 wt0, wt1 = max(t_p, walk_ts[0] - 1.0), min(win1['end'], walk_ts[-1] + 1.0)
                 w1['during_walk_window'] = dict(start_s=round(wt0 - t_p, 2), end_s=round(wt1 - t_p, 2), duration_s=round(wt1 - wt0, 2))
@@ -751,6 +776,74 @@ def old_objects(R, ids, S):
                                    stale_read=cd.get('HOGAN.hogan.c_tag_stale_read') or 0)
     return out
 
+def reaper_load(R, ids, S):
+    rl = load(R/'reaper-load.json') or {}
+    fill = load(R/'fill.summary.json') or {}
+    phase_meta = rl.get('phase_meta') or {}
+    phases = {}
+    for name in ('load-baseline', 'load-broad', 'load-trickle', 'load-overflow'):
+        if not (R/f'{name}.summary.json').exists():
+            continue
+        p = paced_phase(R, name, ids, S)
+        s = load(R/f'{name}.summary.json') or {}
+        w = s.get('window') or {}
+        recs = records(R, name)
+        miss = miss_ns(R, name)
+        all_p99s = [x['p99_ms'] for x in (p.get('timeline') or []) if x['p99_ms'] is not None]
+        p['max_1s_p99_ms'] = round(max(all_p99s), 4) if all_p99s else None
+        if name == 'load-broad':
+            covp = s.get('cov_purge') or {}
+            if covp.get('sent_ns') and w.get('measure_from') and w.get('end'):
+                t_p = covp['sent_ns']/1e9
+                if w['measure_from'] < t_p < w['end']:
+                    p['pre_purge_slice'] = slice_paced(recs, w['measure_from'], t_p, miss)
+                    p['post_purge_slice'] = slice_paced(recs, t_p, w['end'], miss)
+                    p['post_purge_deltas'] = window_deltas(S, t_p, w['end'], ids, recs)
+                    tl = timeline(recs, w['measure_from'], w['end'], miss, origin_ns=covp['sent_ns'])
+                    after_p99s = [x['p99_ms'] for x in tl if x['second'] >= 0 and x['p99_ms'] is not None]
+                    p['post_purge_max_1s_p99_ms'] = round(max(after_p99s), 4) if after_p99s else None
+                    rsamps = [d for d in S if t_p <= d['time'] <= w['end'] and d.get('vsc')]
+                    pre_s = sample_before(S, t_p)
+                    pre_v = (pre_s.get('vsc') or {}) if pre_s else {}
+                    prev_rk = pre_v.get('HOGAN.hogan.c_reaper_killed')
+                    prev_rp = pre_v.get('HOGAN.hogan.c_reaper_pass')
+                    reap_ts = []
+                    for d in rsamps:
+                        vv = d['vsc']
+                        rk = vv.get('HOGAN.hogan.c_reaper_killed')
+                        rp = vv.get('HOGAN.hogan.c_reaper_pass')
+                        if ((prev_rk is not None and rk is not None and rk > prev_rk) or
+                                (prev_rp is not None and rp is not None and rp > prev_rp)):
+                            reap_ts.append(d['time'])
+                        prev_rk, prev_rp = rk, rp
+                    if reap_ts:
+                        rt0, rt1 = max(t_p, reap_ts[0] - 1.0), min(w['end'], reap_ts[-1] + 1.0)
+                        p['during_reaper_window'] = dict(start_s=round(rt0 - t_p, 2), end_s=round(rt1 - t_p, 2),
+                                                         duration_s=round(rt1 - rt0, 2))
+                        p['during_reaper_slice'] = slice_paced(recs, rt0, rt1, miss)
+                        p['during_reaper_deltas'] = window_deltas(S, rt0, rt1, ids, recs)
+        elif name == 'load-overflow':
+            ovf = s.get('overflow_purge') or {}
+            p['overflow_purge'] = ovf
+            if ovf.get('started') and w.get('measure_from') and w.get('end'):
+                t_p = ovf['started']
+                if w['measure_from'] < t_p < w['end']:
+                    p['pre_purge_slice'] = slice_paced(recs, w['measure_from'], t_p, miss)
+                    p['post_purge_slice'] = slice_paced(recs, t_p, w['end'], miss)
+                    p['post_purge_deltas'] = window_deltas(S, t_p, w['end'], ids, recs)
+                    tl = timeline(recs, w['measure_from'], w['end'], miss, origin_ns=int(t_p*1e9))
+                    after_p99s = [x['p99_ms'] for x in tl if x['second'] >= 0 and x['p99_ms'] is not None]
+                    p['post_purge_max_1s_p99_ms'] = round(max(after_p99s), 4) if after_p99s else None
+        if name in phase_meta:
+            p['phase_meta'] = phase_meta[name]
+        phases[name] = p
+    return dict(objects=rl.get('objects'), load_set=rl.get('load_set'), load_rate=rl.get('load_rate'),
+                phases_requested=rl.get('phases'), has_reaper=rl.get('has_reaper'),
+                fill=dict(rate_per_s=fill.get('rate_per_s'), seconds=fill.get('elapsed_seconds'),
+                          peak=fill.get('peak'), **fill_cpu(R, ids, S)),
+                fill_memory=(load(R/'fill-ten.ten.json') or {}).get('summary'),
+                phase_meta=phase_meta, phases=phases)
+
 def simple(R, ids, S):
     out = {}
     for p in sorted(R.glob('*.summary.json')):
@@ -792,8 +885,8 @@ def analyze(R):
                run_txt=run, sampler=sampler_completeness(R, S), layout=load(R/'layout.json'), store_device=ids[0], store_disk_majmin=ids[1])
     kind = args.get('type')
     out['detail'] = (dict(sizing=sizing, reads=reads, calibration=reads, purge=purge, restart=restart,
-                          **{'cold-purge': cold_purge, 'old-objects': old_objects}).get(kind, simple))(R, ids, S)
-    if kind in ('smoke', 'ramcheck', 'purge', 'reads', 'calibration', 'restart', 'cold-purge', 'old-objects'):
+                          **{'cold-purge': cold_purge, 'old-objects': old_objects, 'reaper-load': reaper_load}).get(kind, simple))(R, ids, S)
+    if kind in ('smoke', 'ramcheck', 'purge', 'reads', 'calibration', 'restart', 'cold-purge', 'old-objects', 'reaper-load'):
         out['steps'] = simple(R, ids, S)
     (R/'summary.json').write_text(json.dumps(out, indent=1, default=str))
     t = table(out)
@@ -857,7 +950,7 @@ def table(S):
         for k, v in D['sweeps'].items():
             L.append(f"sweep {k}: highest clean rate {fmt(v['highest_clean_rate'])}")
     elif S['type'] == 'cold-purge':
-        for k in ('objects', 'new_objects', 'coverage', 'has_walker', 'walk_wait', 'fill_initial', 'fill_new',
+        for k in ('objects', 'new_objects', 'coverage', 'has_walker', 'walk_wait', 'has_reaper', 'reaper_wait', 'fill_initial', 'fill_new',
                   'post_purge_delta', 'insert_cap_deltas', 'retention'):
             L.append(f"{k}: {json.dumps(D.get(k), default=str)}")
         for st_name in ('pre_purge', 'post_purge', 'post_insert'):
@@ -871,11 +964,36 @@ def table(S):
         if D.get('window2_insert_hot'):
             w2 = D['window2_insert_hot']
             L.append(f"window2_insert_hot: valid={w2['valid']} pre_p99={((w2.get('pre_insert_slice') or {}).get('from_schedule') or {}).get('p99_ms')} fill_p99={((w2.get('during_fill_new_slice') or {}).get('from_schedule') or {}).get('p99_ms')} cap_evict_p99={((w2.get('during_cap_evict_slice') or {}).get('from_schedule') or {}).get('p99_ms')}")
+    elif S['type'] == 'reaper-load':
+        L.append(f"objects={D.get('objects')} load_set={D.get('load_set')} load_rate={D.get('load_rate')} has_reaper={D.get('has_reaper')} phases={D.get('phases_requested')}")
+        L.append(f"fill: {D.get('fill')}")
+        L.append('phase | valid | offered/s | delivered/s | ok | missed | late | failed | sched p50/p99/p99.9 ms | max 1s p99 ms | send p99 ms | cgroup CPU s | cgroup CPU s/1000 | cgroup read/write MiB | reaper pass/kill/ovf')
+        for k, p in (D.get('phases') or {}).items():
+            wd = p.get('window_deltas') or {}
+            cd = wd.get('counter_deltas') or {}
+            fs, ms = p['from_schedule'], p['measured']
+            max1s = p.get('post_purge_max_1s_p99_ms') if p.get('post_purge_max_1s_p99_ms') is not None else p.get('max_1s_p99_ms')
+            rb, wb = wd.get('cgroup_read_bytes'), wd.get('cgroup_written_bytes')
+            rw = f"{rb/2**20:,.1f}/{wb/2**20:,.1f}" if rb is not None and wb is not None else '-'
+            rp = f"{cd.get('HOGAN.hogan.c_reaper_pass', '-')}/{cd.get('HOGAN.hogan.c_reaper_killed', '-')}/{cd.get('HOGAN.hogan.c_reaper_overflow', '-')}"
+            L.append(' | '.join(fmt(x) for x in (
+                k, p['valid'], p.get('offered_per_s'), p.get('delivered_per_s'), ms['ok'], ms['missed'], ms['late'], ms['failed'],
+                f"{fs.get('p50_ms')}/{fs.get('p99_ms')}/{fs.get('p999_ms')}", max1s, p['from_send'].get('p99_ms'),
+                wd.get('cache_cgroup_cpu_seconds'), wd.get('cache_cgroup_cpu_s_per_1000_requests'), rw, rp)))
+            if p.get('pre_purge_slice') or p.get('post_purge_slice') or p.get('during_reaper_slice'):
+                pre_p99 = ((p.get('pre_purge_slice') or {}).get('from_schedule') or {}).get('p99_ms')
+                post_p99 = ((p.get('post_purge_slice') or {}).get('from_schedule') or {}).get('p99_ms')
+                dr_p99 = ((p.get('during_reaper_slice') or {}).get('from_schedule') or {}).get('p99_ms')
+                L.append(f"   slices: pre_p99={pre_p99} post_p99={post_p99} post_max_1s_p99={p.get('post_purge_max_1s_p99_ms')} during_reaper_p99={dr_p99} during_reaper_window={json.dumps(p.get('during_reaper_window'))}")
+            if p.get('phase_meta'):
+                L.append(f"   phase_meta: {json.dumps(p['phase_meta'], default=str)}")
+            if p.get('invalid_reasons'):
+                L.append(f"   invalid: {'; '.join(p['invalid_reasons'])}")
     elif S['type'] == 'purge':
         for k in ('valid', 'invalid_reasons', 'cov_purge', 'ack_seconds', 't50_s', 't95_s', 't100_s', 'refill_rate_per_s', 'refreshed_keys',
                   'refill_failures', 'baseline', 'until_95_refreshed', 'recovery', 'cache_cpu_ms_per_refreshed_object', 'cache_cgroup_cpu_ms_per_refreshed_object',
                   'device_bytes_written_per_refreshed_object',
-                  'extra_peak_memory_current', 'writer_busy_last_seen_s', 'walker', 'purge-reuse', 'purge-collateral', 'origin', 'measured', 'driver'):
+                  'extra_peak_memory_current', 'writer_busy_last_seen_s', 'walker', 'reaper', 'purge-reuse', 'purge-collateral', 'origin', 'measured', 'driver'):
             L.append(f"{k}: {json.dumps(D.get(k), default=str)}")
     else:
         for k, v in D.items():
@@ -999,9 +1117,56 @@ def pairs_metrics(S):
                          ('window1 walk hot max 1s p99 ms', w1.get('post_purge_max_1s_p99_ms')),
                          ('window1 walk cache cgroup CPU s', (w1.get('post_purge_deltas') or {}).get('cache_cgroup_cpu_seconds')),
                          ('window2 insert hot during_fill p99 ms', ((w2.get('during_fill_new_slice') or {}).get('from_schedule') or {}).get('p99_ms')),
-                         ('window2 insert hot cap_evict p99 ms', ((w2.get('during_cap_evict_slice') or {}).get('from_schedule') or {}).get('p99_ms'))):
+                         ('window2 insert hot cap_evict p99 ms', ((w2.get('during_cap_evict_slice') or {}).get('from_schedule') or {}).get('p99_ms')),
+                         ('reaper_wait seconds', (D.get('reaper_wait') or {}).get('seconds')),
+                         ('reaper_wait killed_delta', (D.get('reaper_wait') or {}).get('reaper_killed_delta'))):
                 if v is not None:
                     out[k] = (v, None)
+        if S['type'] == 'reaper-load':
+            for k, p in (D.get('phases') or {}).items():
+                why = None if p.get('valid') else 'phase invalid: ' + '; '.join(p.get('invalid_reasons') or [])
+                wd = p.get('window_deltas') or {}
+                cd = wd.get('counter_deltas') or {}
+                pm = p.get('phase_meta') or {}
+                if p.get('max_1s_p99_ms') is not None:
+                    out[f'{k} max 1s p99 ms'] = (p['max_1s_p99_ms'], why)
+                if wd.get('cache_cgroup_cpu_seconds') is not None:
+                    out[f'{k} cache cgroup CPU s'] = (wd['cache_cgroup_cpu_seconds'], why)
+                if wd.get('cgroup_read_bytes') is not None:
+                    out[f'{k} cgroup read bytes'] = (wd['cgroup_read_bytes'], why)
+                if wd.get('cgroup_written_bytes') is not None:
+                    out[f'{k} cgroup written bytes'] = (wd['cgroup_written_bytes'], why)
+                if p.get('pre_purge_slice'):
+                    out[f'{k} pre_purge p99 ms'] = ((p['pre_purge_slice'].get('from_schedule') or {}).get('p99_ms'), why)
+                if p.get('post_purge_slice'):
+                    pfs = p['post_purge_slice'].get('from_schedule') or {}
+                    out[f'{k} post_purge p50 ms'] = (pfs.get('p50_ms'), why)
+                    out[f'{k} post_purge p99 ms'] = (pfs.get('p99_ms'), why)
+                    out[f'{k} post_purge p99.9 ms'] = (pfs.get('p999_ms'), why)
+                if p.get('post_purge_max_1s_p99_ms') is not None:
+                    out[f'{k} post_purge max 1s p99 ms'] = (p['post_purge_max_1s_p99_ms'], why)
+                if p.get('during_reaper_slice'):
+                    dfs = p['during_reaper_slice'].get('from_schedule') or {}
+                    out[f'{k} during_reaper p99 ms'] = (dfs.get('p99_ms'), why)
+                    out[f'{k} during_reaper p99.9 ms'] = (dfs.get('p999_ms'), why)
+                if p.get('post_purge_deltas'):
+                    ppd = p['post_purge_deltas']
+                    if ppd.get('cache_cgroup_cpu_seconds') is not None:
+                        out[f'{k} post_purge cache cgroup CPU s'] = (ppd['cache_cgroup_cpu_seconds'], why)
+                    if ppd.get('cgroup_read_bytes') is not None:
+                        out[f'{k} post_purge cgroup read bytes'] = (ppd['cgroup_read_bytes'], why)
+                    if ppd.get('cgroup_written_bytes') is not None:
+                        out[f'{k} post_purge cgroup written bytes'] = (ppd['cgroup_written_bytes'], why)
+                for ck, label_suffix in (('HOGAN.hogan.c_reaper_pass', 'reaper_pass delta'),
+                                         ('HOGAN.hogan.c_reaper_killed', 'reaper_killed delta'),
+                                         ('HOGAN.hogan.c_reaper_overflow', 'reaper_overflow delta')):
+                    if ck in cd:
+                        out[f'{k} window {label_suffix}'] = (cd[ck], why)
+                for mk in ('reaper_pass_delta', 'reaper_killed_delta', 'reaper_overflow_delta',
+                           'in_window_reaper_pass_delta', 'in_window_reaper_killed_delta', 'in_window_reaper_overflow_delta',
+                           'total_reaper_pass_delta', 'total_reaper_killed_delta', 'total_reaper_overflow_delta'):
+                    if pm.get(mk) is not None:
+                        out[f'{k} {mk}'] = (pm[mk], None)
         if S['type'] == 'old-objects':
             syn = D.get('synthetic_purges') or {}
             pp = D.get('post_purges') or {}

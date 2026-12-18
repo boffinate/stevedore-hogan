@@ -3,7 +3,7 @@
 # --cgroupns=host) while vinyld runs alone in the cache container. Starts the
 # origin and a one-second sampler, then the run type's steps. Writes
 # everything under /out; analyze.py turns that into summary.json. Run types:
-# smoke, sizing, reads, purge, calibration, ramcheck, restart, cold-purge, old-objects.
+# smoke, sizing, reads, purge, calibration, ramcheck, restart, cold-purge, old-objects, reaper-load.
 import argparse, concurrent.futures, json, os, pathlib, re, signal, socket, statistics, subprocess, sys, threading, time, traceback, urllib.request
 
 CONFIGS = ('malloc-xkey', 'fellow-xkey', 'hogan', 'malloc')
@@ -12,7 +12,7 @@ p.add_argument('--config', required=True, choices=CONFIGS)
 p.add_argument('--second-restart-objects', type=int, help='restart run: after the read-back, stop cleanly and start once more with objects= set to this (run.sh passes it to the cache), and record that restore')
 p.add_argument('--hogan-objects', type=int, help='per-run HOGAN_OBJECTS override (extracted by run.sh and recorded here)')
 p.add_argument('--hogan-extra-options', default='', help='per-run comma-separated options appended to HOGAN_OPTIONS (extracted by run.sh and recorded here)')
-p.add_argument('--type', required=True, choices=['smoke', 'sizing', 'reads', 'purge', 'calibration', 'ramcheck', 'restart', 'cold-purge', 'old-objects'])
+p.add_argument('--type', required=True, choices=['smoke', 'sizing', 'reads', 'purge', 'calibration', 'ramcheck', 'restart', 'cold-purge', 'old-objects', 'reaper-load'])
 p.add_argument('--body-size', type=int, default=15000, help='body bytes of every object (driver -body-size)')
 p.add_argument('--extra-tags', type=int, default=0, help='append this many deterministic multi-scale unpurged tags per object')
 p.add_argument('--manager-pid', type=int, required=True, help="host PID of the cache container's first process, cache-entry.sh, which runs the vinyld manager as its child")
@@ -27,6 +27,15 @@ p.add_argument('--old-refill-class', default='c25', help='old-objects: coverage 
 p.add_argument('--old-refill-groups', type=int, default=2000, help='old-objects: number of groups from --old-refill-class in the Phase C refilled cohort')
 p.add_argument('--old-uniform-rates', default='10000,20000,30000', help='old-objects: paced rates for Phase A (>RAM uniform)')
 p.add_argument('--old-hot-rates', default='20000,30000', help='old-objects: paced rates for Phases B (hot) and C (refilled)')
+p.add_argument('--reaper-load-phases', default='baseline,broad,trickle', help='reaper-load: comma-separated subset of baseline,broad,trickle,overflow')
+p.add_argument('--reaper-load-set', default='cohort-groups:c00:10000', help='reaper-load: key set for foreground paced reads (default: 100k >RAM c00 keys untouched by c50, mix, and synthetic purges)')
+p.add_argument('--reaper-load-rate', type=float, default=20000, help='reaper-load: foreground paced read rate')
+p.add_argument('--reaper-baseline-seconds', type=float, default=30, help='reaper-load: measured duration of the baseline phase')
+p.add_argument('--reaper-broad-seconds', type=float, default=35, help='reaper-load: measured duration after the c50 purge in the broad phase')
+p.add_argument('--reaper-trickle-seconds', type=float, default=90, help='reaper-load: measured duration of the trickle phase')
+p.add_argument('--reaper-overflow-purges', type=int, default=70000, help='reaper-load: distinct synthetic purges issued during the overflow phase')
+p.add_argument('--reaper-overflow-seconds', type=float, default=60, help='reaper-load: measured duration after synthetic purges start in the overflow phase')
+p.add_argument('--reaper-cooldown-wait', type=float, default=65, help='reaper-load: seconds to wait between active reaper phases so cooldown expires cleanly before the next phase')
 p.add_argument('--probe-interval', type=float, default=0.01, help='restart run: seconds between probe requests')
 p.add_argument('--probe-timeout', type=float, default=10, help='restart run: connect and response timeout of a probe request')
 p.add_argument('--probe-tail', type=float, default=10, help='restart run: seconds the probe goes on after the restore has ended')
@@ -77,6 +86,10 @@ if a.second_restart_objects and a.type != 'restart':
     p.error('--second-restart-objects belongs to restart runs')
 if a.restart_purge_tag and a.restart_purge_tag not in ('c00', 'c05', 'c10', 'c25', 'c50'):
     p.error('--restart-purge-tag must be one of c00, c05, c10, c25, c50')
+if a.type == 'reaper-load':
+    bad_phases = [x.strip() for x in a.reaper_load_phases.split(',') if x.strip() and x.strip() not in ('baseline', 'broad', 'trickle', 'overflow')]
+    if bad_phases:
+        p.error(f'--reaper-load-phases contains unknown phase(s): {", ".join(bad_phases)}')
 
 R = pathlib.Path('/out')
 RAW = R/'raw'
@@ -1291,13 +1304,19 @@ def second_restart(n):
     if h('g_unclean_wipe'):
         fail('second-after', 'unclean-wipe')
 
+def detect_reaper(v_pre):
+    extra_opts = {x.strip() for x in a.hogan_extra_options.split(',') if x.strip()}
+    return (('HOGAN.hogan.c_reaper_pass' in v_pre) and
+            ('reaper=off' not in extra_opts) and
+            ((v_pre.get('HOGAN.hogan.g_tag_registry_bytes') or 0) > 0))
+
 def t_cold_purge():
     """Fill N objects; warm hot (when coverage != site); purge coverage without
     refill while measuring foreground hot reads across the purge/walk window;
-    drain (waiting for main's walker pass when present) and capture dead-object
-    RAM/disk; insert M new keys under cap while measuring concurrent hot reads;
-    then probe exact retention of unaffected originals, new keys, and purged
-    keys."""
+    drain (waiting for main's walker pass or Stage 5A reaper pass when present)
+    and capture dead-object RAM/disk; insert M new keys under cap while
+    measuring concurrent hot reads; then probe exact retention of unaffected
+    originals, new keys, and purged keys."""
     global phase
     n, m = a.objects, a.new_objects
     h = headroom(0, n + m, a.initial_slope_ram, a.initial_slope_disk)
@@ -1305,6 +1324,7 @@ def t_cold_purge():
     if not h['ok']:
         fail('fill-initial', 'headroom', **h); return
     s = fill('fill-initial', n, 0)
+    fill_initial_end = time.time()
     if s.get('guard_stopped') or failures:
         if s.get('guard_stopped'):
             fail('fill-initial', 'guard-stopped', reason=s.get('guard_reason'), filled_to=s.get('filled_to'))
@@ -1326,9 +1346,15 @@ def t_cold_purge():
     v_pre = vstat(False)
     pre_walk_pass = v_pre.get('HOGAN.hogan.c_walk_pass', 0)
     has_walker = 'HOGAN.hogan.g_walk_running' in v_pre
+    has_reaper = detect_reaper(v_pre)
+    pre_reaper_pass = v_pre.get('HOGAN.hogan.c_reaper_pass', 0)
+    pre_reaper_killed = v_pre.get('HOGAN.hogan.c_reaper_killed', 0)
+    pre_reaper_overflow = v_pre.get('HOGAN.hogan.c_reaper_overflow', 0)
     out = dict(objects=n, new_objects=m, coverage=a.coverage, cold_wait=a.cold_wait,
                cold_hot_rate=a.cold_hot_rate if use_hot else 0, has_walker=has_walker,
-               pre_walk_pass=pre_walk_pass)
+               pre_walk_pass=pre_walk_pass, has_reaper=has_reaper,
+               pre_reaper_pass=pre_reaper_pass, pre_reaper_killed=pre_reaper_killed,
+               pre_reaper_overflow=pre_reaper_overflow)
 
     # Window 1: cold purge (+ active walker on main) with concurrent hot reads.
     if use_hot:
@@ -1343,7 +1369,8 @@ def t_cold_purge():
         wjson('cold-purge.json', out); return
 
     # On main (walk=on), wait for at least one full walker pass to finish BEFORE
-    # draining Vinyl's expiry mailbox and Hogan's delete writer queue.
+    # draining Vinyl's expiry mailbox and Hogan's delete writer queue. On Stage
+    # 5A (reaper=on), wait for at least one reaper pass to finish.
     if has_walker:
         phase = 'walker-wait'
         wt0 = time.time(); wv = vstat(False)
@@ -1357,7 +1384,26 @@ def t_cold_purge():
                                 walk_pass=wv.get('HOGAN.hogan.c_walk_pass'),
                                 walk_running=wv.get('HOGAN.hogan.g_walk_running'),
                                 walk_killed=wv.get('HOGAN.hogan.c_walk_killed'))
+    elif has_reaper:
+        phase = 'reaper-wait'
+        wt0 = time.time(); wv = vstat(False)
+        while time.time() - wt0 < 120:
+            wv = vstat(False)
+            if wv.get('HOGAN.hogan.c_reaper_pass', 0) > pre_reaper_pass:
+                break
+            time.sleep(0.5)
+        out['reaper_wait'] = dict(seconds=round(time.time() - wt0, 2),
+                                  reaper_pass=wv.get('HOGAN.hogan.c_reaper_pass'),
+                                  reaper_pass_delta=wv.get('HOGAN.hogan.c_reaper_pass', 0) - pre_reaper_pass,
+                                  reaper_killed=wv.get('HOGAN.hogan.c_reaper_killed'),
+                                  reaper_killed_delta=wv.get('HOGAN.hogan.c_reaper_killed', 0) - pre_reaper_killed,
+                                  reaper_overflow=wv.get('HOGAN.hogan.c_reaper_overflow'))
     drain('post-purge-drain', seconds=max(a.drain_seconds, 120))
+    if a.coverage == 'site' and (n >= 100000 or a.cold_wait >= 30):
+        rem = 38.0 - (time.time() - fill_initial_end)
+        if rem > 0:
+            phase = 'idle-compaction-wait'
+            time.sleep(rem)
     wait_rocksdb_idle('post-purge-rocksdb')
     tn_mid, last_mid = ten('post-purge')
 
@@ -1509,8 +1555,136 @@ def t_old_objects():
     expect_no_stale_reads('closed-refilled', s)
     drain('final-drain')
 
+def t_reaper_load():
+    """Fill N objects; run selected foreground paced-read phases (baseline,
+    broad c50 purge without refill, 1/s trickle mix, synthetic purge overflow)
+    against a >RAM working set untouched by the purges, waiting for cooldown
+    between active reaper phases."""
+    global phase
+    n = a.objects
+    if not fill_and_verify(n): return
+    load_set = a.reaper_load_set
+    if load_set.startswith('cohort-groups:c00:'):
+        req_g = int(load_set.split(':', 2)[2])
+        avail_g = LAYOUT['class_keys']['c00'] // 10
+        if avail_g > 0:
+            load_set = f'cohort-groups:c00:{min(req_g, avail_g)}'
+    v0 = vstat(False)
+    has_reaper = detect_reaper(v0)
+    phases = [x.strip() for x in a.reaper_load_phases.split(',') if x.strip()]
+    out = dict(objects=n, load_set=load_set, load_rate=a.reaper_load_rate,
+               phases=phases, has_reaper=has_reaper, phase_meta={})
+
+    def wait_cooldown(prev_pass_done_t):
+        global phase
+        if prev_pass_done_t is not None and a.reaper_cooldown_wait > 0:
+            rem = a.reaper_cooldown_wait - (time.time() - prev_pass_done_t)
+            if rem > 0:
+                phase = 'cooldown-wait'
+                time.sleep(rem)
+
+    last_purge_pass_done_t = None
+    for p in phases:
+        if p == 'baseline':
+            s = paced('load-baseline', a.reaper_load_rate, load_set, a.reaper_baseline_seconds)
+            expect_no_fetches('load-baseline', s)
+            drain('load-baseline-drain')
+        elif p == 'broad':
+            wait_cooldown(last_purge_pass_done_t)
+            vp0 = vstat(False)
+            s = paced('load-broad', a.reaper_load_rate, load_set, 5 + a.reaper_broad_seconds,
+                      settle=a.settle, purge_after=5, cov_purge='c50', no_refill=True, carriers_limit=n)
+            expect_no_fetches('load-broad', s)
+            # If reaper=on and pass did not finish during window, wait up to 120s for pass completion
+            if has_reaper:
+                phase = 'load-broad-reaper-wait'
+                wt0 = time.time()
+                while time.time() - wt0 < 120:
+                    if vstat(False).get('HOGAN.hogan.c_reaper_pass', 0) > vp0.get('HOGAN.hogan.c_reaper_pass', 0):
+                        break
+                    time.sleep(0.5)
+            drain('load-broad-drain', seconds=max(a.drain_seconds, 120))
+            wait_rocksdb_idle('load-broad-rocksdb')
+            vp1 = vstat(False)
+            out['phase_meta']['load-broad'] = dict(
+                reaper_pass_delta=vp1.get('HOGAN.hogan.c_reaper_pass', 0) - vp0.get('HOGAN.hogan.c_reaper_pass', 0),
+                reaper_killed_delta=vp1.get('HOGAN.hogan.c_reaper_killed', 0) - vp0.get('HOGAN.hogan.c_reaper_killed', 0),
+                reaper_overflow_delta=vp1.get('HOGAN.hogan.c_reaper_overflow', 0) - vp0.get('HOGAN.hogan.c_reaper_overflow', 0))
+            last_purge_pass_done_t = time.time()
+        elif p == 'trickle':
+            wait_cooldown(last_purge_pass_done_t)
+            vp0 = vstat(False)
+            s = paced('load-trickle', a.reaper_load_rate, load_set, a.reaper_trickle_seconds,
+                      settle=a.settle, mix_rate=1, mix_offset=0)
+            groups = s.get('mix_groups', 0)
+            o = s['origin_since_mark']
+            if o['requests'] != 10 * groups or o['multi'] or o['by_class'].get('c00'):
+                fail('load-trickle', 'origin-fetches', expected=10*groups, origin=o)
+            vp_end = vstat(False)
+            drain('load-trickle-drain')
+            wait_rocksdb_idle('load-trickle-rocksdb')
+            vp1 = vstat(False)
+            out['phase_meta']['load-trickle'] = dict(
+                mix_groups=groups,
+                in_window_reaper_pass_delta=vp_end.get('HOGAN.hogan.c_reaper_pass', 0) - vp0.get('HOGAN.hogan.c_reaper_pass', 0),
+                in_window_reaper_killed_delta=vp_end.get('HOGAN.hogan.c_reaper_killed', 0) - vp0.get('HOGAN.hogan.c_reaper_killed', 0),
+                total_reaper_pass_delta=vp1.get('HOGAN.hogan.c_reaper_pass', 0) - vp0.get('HOGAN.hogan.c_reaper_pass', 0),
+                total_reaper_killed_delta=vp1.get('HOGAN.hogan.c_reaper_killed', 0) - vp0.get('HOGAN.hogan.c_reaper_killed', 0),
+                reaper_overflow_delta=vp1.get('HOGAN.hogan.c_reaper_overflow', 0) - vp0.get('HOGAN.hogan.c_reaper_overflow', 0))
+            last_purge_pass_done_t = time.time()
+        elif p == 'overflow':
+            wait_cooldown(last_purge_pass_done_t)
+            vp0 = vstat(False)
+            pre = capture('load-overflow-pre')
+            st = time.time() + 2; mf = st + a.settle; en = mf + 5 + a.reaper_overflow_seconds
+            ctl('/mark', post=True)
+            phase = 'load-overflow'
+            pr = drv_async('load-overflow', 'paced', rate=a.reaper_load_rate, set=load_set,
+                           start=f'{st:.6f}', measure_from=f'{mf:.6f}', end=f'{en:.6f}',
+                           workers=a.read_workers, side_workers=a.side_workers, refill_workers=a.refill_workers)
+            time.sleep(max(0, (mf + 5) - time.time()))
+            t_ovf_start = time.time()
+            s_ovf = drv('load-overflow-purges', 'purge-synthetic', synthetic_count=a.reaper_overflow_purges, workers=64)
+            t_ovf_end = time.time()
+            phase = 'load-overflow'
+            s = drv_wait('load-overflow', pr)
+            post = capture('load-overflow-post')
+            s['window'] = dict(start=st, measure_from=mf, end=en, pre=pre['time'], post=post['time'])
+            s['origin_since_mark'] = fetchstats()['since_mark']
+            s['overflow_purge'] = dict(started=t_ovf_start, finished=t_ovf_end,
+                                       elapsed_seconds=round(t_ovf_end - t_ovf_start, 3),
+                                       count=a.reaper_overflow_purges, purges_per_s=s_ovf.get('purges_per_s'))
+            wjson('load-overflow.summary.json', s)
+            expect_no_fetches('load-overflow', s)
+            vp_end = vstat(False)
+            if has_reaper:
+                phase = 'load-overflow-reaper-wait'
+                wt0 = time.time()
+                while time.time() - wt0 < 180:
+                    if vstat(False).get('HOGAN.hogan.c_reaper_pass', 0) > vp0.get('HOGAN.hogan.c_reaper_pass', 0):
+                        break
+                    time.sleep(0.5)
+            drain('load-overflow-drain', seconds=max(a.drain_seconds, 120))
+            wait_rocksdb_idle('load-overflow-rocksdb')
+            vp1 = vstat(False)
+            out['phase_meta']['load-overflow'] = dict(
+                overflow_purges=a.reaper_overflow_purges,
+                purge_elapsed_s=round(t_ovf_end - t_ovf_start, 3),
+                in_window_reaper_pass_delta=vp_end.get('HOGAN.hogan.c_reaper_pass', 0) - vp0.get('HOGAN.hogan.c_reaper_pass', 0),
+                in_window_reaper_overflow_delta=vp_end.get('HOGAN.hogan.c_reaper_overflow', 0) - vp0.get('HOGAN.hogan.c_reaper_overflow', 0),
+                total_reaper_pass_delta=vp1.get('HOGAN.hogan.c_reaper_pass', 0) - vp0.get('HOGAN.hogan.c_reaper_pass', 0),
+                total_reaper_overflow_delta=vp1.get('HOGAN.hogan.c_reaper_overflow', 0) - vp0.get('HOGAN.hogan.c_reaper_overflow', 0),
+                reaper_killed_delta=vp1.get('HOGAN.hogan.c_reaper_killed', 0) - vp0.get('HOGAN.hogan.c_reaper_killed', 0),
+                tag_gen_read_fail_delta=vp1.get('HOGAN.hogan.c_tag_gen_read_fail', 0) - vp0.get('HOGAN.hogan.c_tag_gen_read_fail', 0))
+            last_purge_pass_done_t = time.time()
+        else:
+            fail('reaper-load', 'unknown-phase', phase=p)
+        if failures: break
+    wjson('reaper-load.json', out)
+
 TYPES = dict(sizing=t_sizing, reads=t_reads, purge=t_purge, calibration=t_calibration, smoke=t_smoke,
-             ramcheck=t_ramcheck, restart=t_restart, **{'cold-purge': t_cold_purge, 'old-objects': t_old_objects})
+             ramcheck=t_ramcheck, restart=t_restart,
+             **{'cold-purge': t_cold_purge, 'old-objects': t_old_objects, 'reaper-load': t_reaper_load})
 
 def wait_ready(timeout=600):
     t0 = time.time()
