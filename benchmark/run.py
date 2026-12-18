@@ -356,12 +356,12 @@ def read_hits(label, spec, workers=64, bitmap=False):
 
 def engine_busy(v):
     """Work the engine still has in hand: Vinyl's expiry mailbox; Hogan's
-    write queue, unsaved bodies, pending tag work, pending nukes and a
-    running walker pass; Fellow's disk LRU work."""
+    write queue, unsaved bodies, pending tag work and pending nukes;
+    Fellow's disk LRU work."""
     busy = []
     if v.get('MAIN.exp_mailed') != v.get('MAIN.exp_received'): busy.append('expiry mailbox')
     if HOGAN:
-        for k in ('g_queue_items', 'g_unsaved_bytes', 'g_tag_pending_bytes', 'g_tag_purge_jobs', 'g_nuked_pending', 'g_walk_running'):
+        for k in ('g_queue_items', 'g_unsaved_bytes', 'g_tag_pending_bytes', 'g_tag_purge_jobs', 'g_nuked_pending'):
             if v.get(f'HOGAN.hogan.{k}'): busy.append(k)
     if FELLOW:
         for k in ('g_dsk_lru_waiting', 'g_dsk_lru_freeing', 'g_dsk_lru_deficit'):
@@ -389,7 +389,7 @@ def drain(label, seconds=None, fixed=False):
         if time.time()-t0 >= seconds: break
         time.sleep(1)
     res = dict(seconds=time.time()-t0, limit=seconds, first_quiet_after=first_quiet, drained=stable >= 2, busy=engine_busy(v),
-               walker_running=v.get('HOGAN.hogan.g_walk_running'), queue_items=v.get('HOGAN.hogan.g_queue_items'))
+               queue_items=v.get('HOGAN.hogan.g_queue_items'))
     wjson(f'{label}.drain.json', res)
     if not res['drained']:
         drain_timeouts.append(dict(step=label, seconds=round(res['seconds'], 1), busy=res['busy']))

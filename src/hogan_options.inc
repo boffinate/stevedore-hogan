@@ -141,19 +141,6 @@ static void hogan_parse_args(struct hogan_sc *sc, const char *name, int ac, char
 				sc->cfg.tag_history_cap = u;
 				e = NULL;
 			}
-		} else if (!strncmp(arg, "walk=", 5)) {
-			e = NULL;
-			sc->cfg.walk_set = 1;
-			if (!strcmp(arg + 5, "off"))
-				sc->cfg.walk = HOGAN_WALK_OFF;
-			else if (!strcmp(arg + 5, "count"))
-				sc->cfg.walk = HOGAN_WALK_COUNT;
-			else if (!strcmp(arg + 5, "kill"))
-				sc->cfg.walk = HOGAN_WALK_KILL;
-			else if (!strcmp(arg + 5, "on"))
-				sc->cfg.walk = HOGAN_WALK_ON;
-			else
-				e = "walk must be off, count, kill or on";
 		} else if (!strcmp(arg, "readiness=required")) {
 			sc->cfg.tag_readiness_required = 1;
 			e = NULL;
@@ -327,22 +314,6 @@ static void hogan_parse_args(struct hogan_sc *sc, const char *name, int ac, char
 				AN(sc->test_load_gate);
 				e = NULL;
 			}
-		} else if (!strncmp(arg, "test_walk_now=", 14)) {
-			if (arg[14] != '/')
-				e = "test_walk_now must be an absolute path";
-			else {
-				sc->test_walk_now = strdup(arg + 14);
-				AN(sc->test_walk_now);
-				e = NULL;
-			}
-		} else if (!strncmp(arg, "test_walk_gate=", 15)) {
-			if (arg[15] != '/')
-				e = "test_walk_gate must be an absolute path";
-			else {
-				sc->test_walk_gate = strdup(arg + 15);
-				AN(sc->test_walk_gate);
-				e = NULL;
-			}
 		} else if (!strncmp(arg, "test_tag_history_min=", 21)) {
 			errno = 0;
 			u = strtoumax(arg + 21, &p, 10);
@@ -367,84 +338,6 @@ static void hogan_parse_args(struct hogan_sc *sc, const char *name, int ac, char
 				e = "test_tag_trim must be 1 to 4294967295 (entries)";
 			else
 				sc->test_tag_trim = (size_t)u;
-		} else if (!strncmp(arg, "test_walk_set_max=", 18)) {
-			errno = 0;
-			u = strtoumax(arg + 18, &p, 10);
-			if (errno != 0 || !hogan_isdigit(arg[18]) || *p != '\0' || u == 0 ||
-			    u > HOGAN_WALK_SET_MAX)
-				e = "test_walk_set_max must be 1 to 65536";
-			else
-				sc->test_walk_set_max = (size_t)u;
-		} else if (!strncmp(arg, "test_walk_interval=", 19)) {
-			errno = 0;
-			lu = strtoul(arg + 19, &p, 10);
-			if (errno != 0 || !hogan_isdigit(arg[19]) || *p != '\0' || lu < 1 ||
-			    lu > 3600000)
-				e = "test_walk_interval must be 1 to 3600000 (ms)";
-			else
-				sc->cfg.walk_base = lu / 1e3;
-		} else if (!strncmp(arg, "test_walk_nokill=", 17)) {
-			if (strcmp(arg + 17, "1"))
-				e = "test_walk_nokill must be 1";
-			else {
-				sc->test_walk_nokill = 1;
-				e = NULL;
-			}
-		} else if (!strncmp(arg, "test_walk_record_corrupt=", 25)) {
-			if (arg[25] != '/')
-				e = "test_walk_record_corrupt must be an absolute path";
-			else {
-				sc->test_walk_record_corrupt = strdup(arg + 25);
-				AN(sc->test_walk_record_corrupt);
-				e = NULL;
-			}
-		} else if (!strncmp(arg, "test_walk_iter_fail=", 20)) {
-			errno = 0;
-			u = strtoumax(arg + 20, &p, 10);
-			if (errno != 0 || !hogan_isdigit(arg[20]) || *p != '\0' || u == 0)
-				e = "test_walk_iter_fail must be a record count from 1";
-			else
-				sc->test_walk_iter_fail = u;
-		} else if (!strncmp(arg, "test_walk_queued_max=", 21)) {
-			errno = 0;
-			u = strtoumax(arg + 21, &p, 10);
-			if (errno != 0 || !hogan_isdigit(arg[21]) || *p != '\0' || u == 0 ||
-			    u > HOGAN_WALK_QUEUED_MAX)
-				e = "test_walk_queued_max must be 1 to 4096";
-			else
-				sc->test_walk_queued_max = (size_t)u;
-		} else if (!strncmp(arg, "test_walk_held_max=", 19)) {
-			errno = 0;
-			u = strtoumax(arg + 19, &p, 10);
-			if (errno != 0 || !hogan_isdigit(arg[19]) || *p != '\0' || u == 0 ||
-			    u > HOGAN_WALK_HELD_MAX)
-				e = "test_walk_held_max must be 1 to 65536";
-			else
-				sc->test_walk_held_max = (size_t)u;
-		} else if (!strncmp(arg, "test_walk_backlog=", 18)) {
-			errno = 0;
-			lu = strtoul(arg + 18, &p, 10);
-			if (errno != 0 || !hogan_isdigit(arg[18]) || *p != '\0' || lu < 1 ||
-			    lu > HOGAN_WALK_BACKLOG)
-				e = "test_walk_backlog must be 1 to 4096";
-			else
-				sc->test_walk_backlog = (unsigned)lu;
-		} else if (!strncmp(arg, "test_walk_kill_id=", 18)) {
-			if (arg[18] != '/')
-				e = "test_walk_kill_id must be an absolute path";
-			else {
-				sc->test_walk_kill_id = strdup(arg + 18);
-				AN(sc->test_walk_kill_id);
-				e = NULL;
-			}
-		} else if (!strncmp(arg, "test_insert_gate=", 17)) {
-			if (arg[17] != '/')
-				e = "test_insert_gate must be an absolute path";
-			else {
-				sc->test_insert_gate = strdup(arg + 17);
-				AN(sc->test_insert_gate);
-				e = NULL;
-			}
 		} else if (!strncmp(arg, "test_publish_gate=", 18)) {
 			if (arg[18] != '/')
 				e = "test_publish_gate must be an absolute path";
@@ -461,44 +354,12 @@ static void hogan_parse_args(struct hogan_sc *sc, const char *name, int ac, char
 				AN(sc->test_fetch_end_gate);
 				e = NULL;
 			}
-		} else if (!strncmp(arg, "test_walk_retire_fail=", 22)) {
-			if (arg[22] != '/')
-				e = "test_walk_retire_fail must be an absolute path";
-			else {
-				sc->test_walk_retire_fail = strdup(arg + 22);
-				AN(sc->test_walk_retire_fail);
-				e = NULL;
-			}
-		} else if (!strncmp(arg, "test_walk_wait=", 15)) {
-			errno = 0;
-			lu = strtoul(arg + 15, &p, 10);
-			if (errno != 0 || !hogan_isdigit(arg[15]) || *p != '\0' || lu < 1 ||
-			    lu > 30000)
-				e = "test_walk_wait must be 1 to 30000 (ms)";
-			else
-				sc->test_walk_wait = lu / 1e3;
 		} else if (!strncmp(arg, "test_stale_gate=", 16)) {
 			if (arg[16] != '/')
 				e = "test_stale_gate must be an absolute path";
 			else {
 				sc->test_stale_gate = strdup(arg + 16);
 				AN(sc->test_stale_gate);
-				e = NULL;
-			}
-		} else if (!strncmp(arg, "test_free_gate=", 15)) {
-			if (arg[15] != '/')
-				e = "test_free_gate must be an absolute path";
-			else {
-				sc->test_free_gate = strdup(arg + 15);
-				AN(sc->test_free_gate);
-				e = NULL;
-			}
-		} else if (!strncmp(arg, "test_write_step=", 16)) {
-			if (arg[16] != '/')
-				e = "test_write_step must be an absolute path";
-			else {
-				sc->test_write_step = strdup(arg + 16);
-				AN(sc->test_write_step);
 				e = NULL;
 			}
 		} else if (!strncmp(arg, "test_free_delay=", 16)) {

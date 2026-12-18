@@ -10,9 +10,8 @@ import sys
 spec = importlib.util.spec_from_file_location('verify', Path(__file__).resolve().parents[1] / 'tools/hogan_cleanup_verify.py')
 verify = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(verify)
-# usage: DB LEDGER [cap|disk [WALK]], WALK being the store's walk= setting
+# usage: DB LEDGER [cap|disk]
 kind = sys.argv[3] if len(sys.argv) >= 4 else 'cap'
-walk = sys.argv[4] if len(sys.argv) == 5 else 'off'
 if kind == 'cap':
     generation, tag, live = 0, None, 2
     expected = [(1, 'a-1', 'replaced', 'deleted'), (2, 'b-1', 'other', 'deleted'),
@@ -44,7 +43,7 @@ ledger = Path(sys.argv[2])
 ledger.write_text(''.join(json.dumps(row) + '\n' for row in rows))
 store = verify.Store(sys.argv[1])
 try:
-    report = verify.audit(store, ledger, kind + '-http-ledger', walk)
+    report = verify.audit(store, ledger, kind + '-http-ledger')
 finally:
     store.close_all()
 print(json.dumps(report, sort_keys=True))

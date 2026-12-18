@@ -42,11 +42,6 @@ static int hogan_tag_gen_rebuild(struct hogan_sc *sc, size_t slots)
 	PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));
 	free(old);
 	HSTAT_ADD(sc, c_tag_history_rebuild, 1);
-#ifdef HOGAN_WALK_SUITE
-	/* So that a suite run can count the rebuilds of every store, also of
-	 * those a test kills before anyone reads their counters. */
-	fprintf(stderr, "hogan: walk suite: history rebuilt at %zu slots\n", slots);
-#endif
 	return 0;
 }
 
@@ -55,7 +50,7 @@ static int hogan_tag_gen_rebuild(struct hogan_sc *sc, size_t slots)
  * hold: fetches and publication can proceed during it, but see the new
  * generation and cannot make an older matching object reusable. Until the
  * write succeeds the caller has no acknowledgement. tag_change_mtx stays
- * held, so a trim or walker retirement cannot act on the early view.
+ * held across the trim selection and write.
  * Only a full history allocates a temporary list, and only a purge that
  * fills the history's present size rebuilds it larger; other purges cost at
  * most sixteen table updates, independent of object fan-out and history

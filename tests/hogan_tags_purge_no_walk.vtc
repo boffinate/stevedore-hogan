@@ -2,7 +2,7 @@ vtest "hogan: a generation purge acknowledges without walking tagged objects"
 
 # Every saved object shares site. Acknowledgement records one generation; it
 # must not kill or delete any of the three objects before a later request
-# judges that object's tags. walk=off: a walker pass would kill them.
+# judges that object's tags.
 
 server s1 {
 	rxreq
@@ -27,7 +27,7 @@ server s1 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,walk=off" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags" \
 	-vcl+backend {
 		import hogan from "${vmodhogan}";
 

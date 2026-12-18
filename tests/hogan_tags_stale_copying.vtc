@@ -1,6 +1,6 @@
 vtest "hogan: a save refused because a stale hit killed its object first is a cancel, not a persistence failure"
 
-# The lazy path (walk=off). test_save_gate holds the writer in its copy of
+# Lazy stale path: test_save_gate holds the writer in its copy of
 # /x. foo is purged and /x asked for again: the hit check finds /x stale
 # from its queued tag set, kills it and restarts, and the refetch's save
 # queues behind the held copy. The kill's OEV_EXPIRE marks /x invalid
@@ -19,7 +19,7 @@ server s1 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,walk=off,test_save_gate=${tmpdir}/save" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_save_gate=${tmpdir}/save" \
 	-vcl+backend {
 		import hogan from "${vmodhogan}";
 

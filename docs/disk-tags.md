@@ -1,6 +1,6 @@
 # Tag invalidation
 
-Tags let an origin group related cached responses. For example, a product page and its category listing can both carry `X-Cache-Tags: product-123`. Purging `product-123` makes older matching objects unusable, whether their bodies are in RAM or on disk. The next request fetches a fresh response from the origin. Tagged stores also remove invalidated objects in the background by default (`walk=on`).
+Tags let an origin group related cached responses. For example, a product page and its category listing can both carry `X-Cache-Tags: product-123`. Purging `product-123` makes older matching objects unusable, whether their bodies are in RAM or on disk. The next request fetches a fresh response from the origin.
 
 Tags are extensively tested and disabled by default. Coverage includes fetch and delivery races, origin 304 responses, restart recovery, storage failures and purge-history cleanup; see [testing and fault injection](testing.md). A tag purge does not immediately free disk space.
 
@@ -133,11 +133,9 @@ The purge writer installs the complete new history under a short lock before it 
 
 The history table holds the latest generation for each distinct purged tag. Re-purging a tag replaces its entry. The default capacity is `objects=`, or `1048576` entries without an object cap; use a positive decimal count such as `tag_history=2000000` to override it.
 
-When a purge finds the table full, Hogan removes the oldest entries and raises a persisted *floor* to cover them. A trim makes room for 4,096 entries, or one quarter of the limit when the limit is below 16,384. Every object older than that floor becomes stale, including objects with unrelated tags or no tags. This keeps memory bounded without forgetting an invalidation, at the cost of extra origin refetches. A tag purged again in that batch keeps its new generation even if the old one was selected for trimming, unless the batch itself exceeds the history limit.
+When a purge finds the table full, Hogan removes the oldest entries and raises a persisted *floor* to cover them. A trim makes room for 4,096 entries, or one quarter of the limit when the limit is below 16,384. Every object older than that floor becomes stale, including objects with unrelated tags or no tags. This keeps memory bounded without forgetting an invalidation, at the cost of extra origin refetches. A tag purged again in that batch keeps its new generation even if the old one was selected for trimming, unless the batch itself exceeds the history limit. History is never discarded merely because time has passed.
 
-By default, `walk=on` [background cleanup](background-cleanup.md#retiring-purge-history) removes entries proven unnecessary without raising the floor. Explicit `walk=kill` removes stale objects but retains their purge history, so sustained distinct-tag purges eventually force a trim. History is never discarded merely because time has passed.
-
-The RAM table starts at 24 KiB and grows with its contents, up to about 32 bytes per configured entry at the limit. At the default limit, that is about 33.6 MB. `walk=on` can shrink an underused table; restart also sizes it to the retained history. See [history memory](memory.md#purge-history-memory) for temporary allocations and rebuild costs.
+The RAM table starts at 24 KiB and grows with its contents, up to about 32 bytes per configured entry at the limit. At the default limit, that is about 33.6 MB. Restart also sizes it to the retained history. See [history memory](memory.md#purge-history-memory) for temporary allocations and rebuild costs.
 
 On open, Hogan validates history and advances its ID allocator beyond all saved IDs, purge generations and the floor. Corrupt history prevents opening the store. The loader removes stale object records without reading bodies. History loads before the loader runs, and the whole store is restored before the child accepts a request or a purge.
 
@@ -145,9 +143,9 @@ On open, Hogan validates history and advances its ID allocator beyond all saved 
 
 Format 5 stores generations in the `tag_gen` column family and each object’s sorted, distinct 128-bit tag digests in a versioned suffix of its `fixed` record. Untagged objects have an explicit untagged encoding. The `meta`, `fixed` and `body` records commit together. See [storage format](storage-format.md).
 
-The current implementation has no tag-to-object disk index. Its [background walker](background-cleanup.md) scans object tag records and pending saves after purges. The default `walk=on` removes invalidated objects and retires unneeded history; `walk=kill` performs only object removal. With `walk=off` or `walk=count`, objects wait for a stale lookup, expiry or capacity eviction. Objects keep their memory and capacity charge until outstanding readers release them, and physical bytes are reclaimed later by compaction and blob garbage collection. Purge completion and disk-space recovery remain separate events.
+The current implementation has no tag-to-object disk index. Invalidated objects wait for a stale lookup, expiry or capacity eviction. Objects keep their memory and capacity charge until outstanding readers release them, and physical bytes are reclaimed later by compaction and blob garbage collection. Purge completion and disk-space recovery remain separate events.
 
-Memory outside the configured RAM size includes the history table and pruning workspace, `tag_gen` buffers, pending decoded tags and a pointer-only object registry. The registry grows individual shards at 75% occupancy and releases an empty shard’s pointer array; partly populated shards retain capacity.
+Memory outside the configured RAM size includes the history table and pruning workspace, `tag_gen` buffers and pending decoded tags.
 
 Pending memberships use 4,096 hash buckets, costing 32 KiB on 64-bit builds, plus nodes and tag sets bounded by the pending-memory limit. Only uncommitted memberships retain decoded tags. Lookup work normally follows the bucket population; collisions can still create a linear chain. `g_tag_pending_bytes` counts live node and tag-set allocations, not the bucket directory. It returns to zero after saves drain.
 

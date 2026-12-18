@@ -26,7 +26,7 @@ server s1 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,walk=off,tag_history=16,test_tag_trim=2,test_tag_gen_gate=${tmpdir}/gate" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,tag_history=16,test_tag_trim=2,test_tag_gen_gate=${tmpdir}/gate" \
 	-vcl+backend {
 		import hogan from "${vmodhogan}";
 

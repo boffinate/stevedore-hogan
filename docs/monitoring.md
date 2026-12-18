@@ -46,17 +46,11 @@ A separate thread samples RocksDB about once a second:
 
 Request threads do not wait for those samples. Short jobs may not appear; the RocksDB log records their exact times.
 
-## Background cleanup
-
-Tagged stores now default to `walk=on`. Use `c_walk_pass`, `g_walk_running` and `g_walk_last_ms` to observe passes; `g_walk_work_us`, `g_walk_wait_us` and `g_walk_paced_us` split their active work, writer or expiry waits and deliberate scan sleeps. `c_walk_killed` counts removed objects, while `c_walk_kill_wait`, `c_walk_queued_left` and `c_walk_stopped` show pauses or unfinished work. Outstanding readers and later compaction can delay memory or physical-space recovery.
-
-`walk=on` can also retire history. Watch `c_walk_retired`, `c_walk_retired_late` and `c_walk_held_fetch` alongside the history gauges. Zero retirement is expected with `walk=kill`; it does not review individual history entries. The [cleanup guide](background-cleanup.md#monitor-cleanup) explains scan counts, lock timings, I/O accounting and logs.
-
 ## Tags and restoration
 
 `g_tag_uncertain` or a false `hogan.ready()` on a serving target requires the [recovery procedure](production-readiness.md). An increase in `c_tag_purge_fail` or `c_tag_purge_refused` means the caller still owes that target an invalidation. `g_tag_startup_unready` indicates startup quarantine.
 
-`g_tag_history_floor` records conservative invalidation of all older objects; `g_tag_history_high` records the highest generation. Neither gauge alone can detect a missing older generation. Watch `g_tag_history_bytes`, `g_tag_history_peak_bytes` and `c_tag_history_rebuild` for current allocation, copying/trim peaks and resizing. Also watch `g_tag_registry_bytes`, `g_tag_pending_bytes`, `g_tag_purge_jobs` and tag save/purge counters for resource use. `g_tag_reject_held` counts objects stored outside Hogan that were rejected at publication and are still held for the requests that have them; it returns to zero at the next hit or purge after those requests finish.
+`g_tag_history_floor` records conservative invalidation of all older objects; `g_tag_history_high` records the highest generation. Neither gauge alone can detect a missing older generation. Watch `g_tag_history_bytes`, `g_tag_history_peak_bytes` and `c_tag_history_rebuild` for current allocation, copying/trim peaks and resizing. Also watch `g_tag_pending_bytes`, `g_tag_purge_jobs` and tag save/purge counters for resource use. `g_tag_reject_held` counts objects stored outside Hogan that were rejected at publication and are still held for the requests that have them; it returns to zero at the next hit or purge after those requests finish.
 
 `g_unclean_wipe=1` means this child found the marker of a stop that was not clean and started with an empty store; expect origin refills. `g_wipe_files` counts the old store's files still to delete in the background. `g_unclean=1` means something this child wrote may not be on disk, and the next start will empty the store. See [the marker](persistence.md#the-marker).
 

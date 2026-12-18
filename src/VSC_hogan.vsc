@@ -254,8 +254,8 @@
 	The object was freed (or slimmed) while its save still waited in the
 	write-behind queue, so neither the save nor a delete was written.
 	With tags=, also a save the writer had taken from the queue when its
-	object was expired or killed, by a hit check that found it purged or
-	by the walker: the writer writes nothing for it.
+	object was expired or killed by a hit check that found it purged:
+	the writer writes nothing for it.
 
 .. vinyl_vsc:: c_copy_wait
 	:type:	counter
@@ -904,12 +904,6 @@
 	:level:	info
 	:oneliner:	1 while readiness=required awaits reconciliation for this child
 
-.. vinyl_vsc:: g_tag_registry_bytes
-	:type:	gauge
-	:level:	info
-	:format: bytes
-	:oneliner:	Allocated pointer slots in the non-owning object registry
-
 .. vinyl_vsc:: g_rocksdb_cache_bytes
 	:type:	gauge
 	:level:	info
@@ -950,10 +944,9 @@
 	:format: bytes
 	:oneliner:	Allocated purge history table memory
 
-	What the table has allocated now. It starts at 24 KiB, doubles when
-	three quarters full, up to the size for tag_history= entries, and
-	with walk=on the walker rebuilds it smaller when it is less than an
-	eighth full. A restart loads it at the size the history needs.
+	What the table has allocated now. It starts at 24 KiB and doubles when
+	three quarters full, up to the size for tag_history= entries. A
+	restart loads it at the size the history needs.
 
 .. vinyl_vsc:: g_tag_history_floor
 	:type:	gauge
@@ -985,10 +978,10 @@
 .. vinyl_vsc:: c_tag_history_rebuild
 	:type:	counter
 	:level:	info
-	:oneliner:	Purge history table rebuilds to a larger or smaller size
+	:oneliner:	Purge history table rebuilds to a larger size
 
-	Larger by a purge that fills the table's present size, smaller by the
-	walker. The size loaded at start-up is not counted.
+	Counted when a purge fills the table's present size. The size loaded
+	at start-up is not counted.
 
 .. vinyl_vsc:: c_tag_stale_block_read
 	:type:	counter
@@ -999,258 +992,6 @@
 	:type:	counter
 	:level:	info
 	:oneliner:	Stale fixed lookups that read at least one RocksDB block beyond the cache
-
-.. vinyl_vsc:: c_walk_pass
-	:type:	counter
-	:level:	info
-	:oneliner:	Walker passes made, including those that stopped early
-
-	A store with tags= runs walk=kill unless walk= says otherwise.
-	A pass reads every saved tag record and the tag sets still queued for
-	saving. With walk=count it only counts: it kills nothing, removes no
-	history entry and writes nothing. With walk=kill it also kills the
-	stale objects it finds; it removes no history entry. With walk=on it
-	also removes the history entries no object needs any more.
-
-.. vinyl_vsc:: c_walk_stopped
-	:type:	counter
-	:level:	info
-	:oneliner:	Walker passes that could clear no tag, or stopped removing history entries
-
-	The store closed, the history was fenced, the writer stopped or was
-	failing, kills and the wait for the writer took 30 seconds in all,
-	the scan reported an error, a record could not be decoded, more tags
-	were still carried than the pass can track, or a removal could not be
-	written. Objects a pass killed and entries it removed before it stopped
-	stay so.
-
-.. vinyl_vsc:: c_walk_scanned
-	:type:	counter
-	:level:	info
-	:oneliner:	Saved tag records the walker read
-
-.. vinyl_vsc:: c_walk_tagged
-	:type:	counter
-	:level:	info
-	:oneliner:	Saved tag records the walker read that carry at least one tag
-
-.. vinyl_vsc:: c_walk_stale
-	:type:	counter
-	:level:	info
-	:oneliner:	Stale objects the walker found, saved or queued for saving
-
-	An object whose save is written while a pass starts can be counted
-	twice, once in each place.
-
-.. vinyl_vsc:: c_walk_stale_floor
-	:type:	counter
-	:level:	info
-	:oneliner:	Of c_walk_stale, objects stale only because their ID is below the floor
-
-.. vinyl_vsc:: c_walk_stale_queued
-	:type:	counter
-	:level:	info
-	:oneliner:	Of c_walk_stale, objects found in a tag set queued for saving
-
-.. vinyl_vsc:: c_walk_queued_left
-	:type:	counter
-	:level:	info
-	:oneliner:	Of c_walk_stale_queued, objects a pass left for later
-
-	A pass kills at most 4096 of the stale objects it finds in queued
-	tag sets. The rest are left to the hit check and the next pass, and
-	are not looked up in the registry.
-
-.. vinyl_vsc:: c_walk_resolved
-	:type:	counter
-	:level:	info
-	:oneliner:	Of c_walk_stale, objects the registry could find by ID
-
-	With walk=kill the walker takes a reference on each, and kills it
-	unless it is already dying.
-
-.. vinyl_vsc:: c_walk_unresolved
-	:type:	counter
-	:level:	info
-	:oneliner:	Of c_walk_stale, objects the registry could not find by ID
-
-	Already expired or freed, never published, or published and not yet
-	handed to the expiry thread.
-
-.. vinyl_vsc:: c_walk_killed
-	:type:	counter
-	:level:	info
-	:oneliner:	Objects the walker killed
-
-	Counted as they happen. Their records are deleted once the last
-	reference to each is gone.
-
-.. vinyl_vsc:: c_walk_kill_wait
-	:type:	counter
-	:level:	info
-	:oneliner:	Times the walker paused its kills for the writer's queue or the expiry inbox
-
-	Counted as they happen: once per pause, while more than 4096 records
-	wait for the writer or more than 4096 objects in the expiry thread's
-	inbox.
-
-.. vinyl_vsc:: c_walk_not_cleared
-	:type:	counter
-	:level:	info
-	:oneliner:	Tags the walker found still carried by an object below their generation
-
-	Counted once per tag and pass.
-
-.. vinyl_vsc:: c_walk_would_retire
-	:type:	counter
-	:level:	info
-	:oneliner:	History entries a pass found no longer needed
-
-	Entries purged before the pass began, carried by no object the pass
-	found, below every running fetch's reservation, and not the newest.
-	Counted with walk=count and walk=on only: a walk=kill pass does not
-	look at the history. With walk=on the pass removes them
-	(c_walk_retired); with walk=count nothing is removed.
-
-.. vinyl_vsc:: c_walk_held_fetch
-	:type:	counter
-	:level:	info
-	:oneliner:	History entries kept only because a fetch older than the purge still runs
-
-	Counted with walk=count and walk=on only. With walk=on such entries
-	are tried again once a second, without a new scan, until they are
-	removed or the next pass begins.
-
-.. vinyl_vsc:: c_walk_retired
-	:type:	counter
-	:level:	info
-	:oneliner:	History entries the walker removed
-
-	Counted as they leave the history in RAM, after their removal is
-	written. Includes c_walk_retired_late.
-
-.. vinyl_vsc:: c_walk_retired_late
-	:type:	counter
-	:level:	info
-	:oneliner:	Of c_walk_retired, entries removed by the once-a-second retry
-
-.. vinyl_vsc:: c_walk_retries
-	:type:	counter
-	:level:	info
-	:oneliner:	Once-a-second retries of entries held back by a running fetch
-
-.. vinyl_vsc:: c_walk_read_bytes
-	:type:	counter
-	:level:	info
-	:format: bytes
-	:oneliner:	Bytes of RocksDB blocks the walker's scans read from files
-
-	Blocks that were not in the block cache, which the scan does not fill.
-	RocksDB reads them through the operating system, so some of these
-	bytes may have come from its page cache rather than from the device.
-	Records still in the memtable are read without any.
-
-.. vinyl_vsc:: g_walk_running
-	:type:	gauge
-	:level:	info
-	:oneliner:	1 while a walker pass runs
-
-.. vinyl_vsc:: g_walk_last_ms
-	:type:	gauge
-	:level:	info
-	:format:	integer
-	:oneliner:	Milliseconds the last walker pass took, pauses included
-
-.. vinyl_vsc:: g_walk_work_us
-	:type:	gauge
-	:level:	info
-	:format:	integer
-	:oneliner:	Microseconds of active work in the last walker pass
-
-	The pass duration excluding writer/expiry backlog and fence waits,
-	waiting and yielding during history review, and deliberate scan sleeps.
-	The interval before the next pass is based on this value.
-
-.. vinyl_vsc:: g_walk_wait_us
-	:type:	gauge
-	:level:	info
-	:format:	integer
-	:oneliner:	Microseconds the last walker pass waited for the writer or expiry thread
-
-	This includes pauses while their backlogs are above the walker's limit and
-	the wait for the writer's fence.
-
-.. vinyl_vsc:: g_walk_paced_us
-	:type:	gauge
-	:level:	info
-	:format:	integer
-	:oneliner:	Microseconds the last walker pass deliberately slept between scan groups
-
-	The sleeps make sustained fixed-record scans take about a quarter of a core.
-	They are excluded from g_walk_work_us so they do not cause an additional
-	twentyfold delay before the next pass.
-
-.. vinyl_vsc:: g_walk_last_start_us
-	:type:	gauge
-	:level:	info
-	:format:	integer
-	:oneliner:	Microseconds the last pass held the tag order lock at its start
-
-	Every new object ID, tag registration and purge waits for that lock.
-
-.. vinyl_vsc:: g_walk_view_max_us
-	:type:	gauge
-	:level:	info
-	:format:	integer
-	:oneliner:	Longest hold of the tag view lock in the last pass, in microseconds
-
-	Every hit check of a tagged object waits for that lock.
-
-.. vinyl_vsc:: g_walk_order_max_us
-	:type:	gauge
-	:level:	info
-	:format:	integer
-	:oneliner:	Longest hold of the tag order lock while the last pass looked at the history, in microseconds
-
-	The pass looks at the history in short holds of the lock, and pauses
-	after a hold while another thread waits for the lock, so that no thread
-	waits much longer than one hold. With walk=on it writes the removal of
-	the entries it retires inside the hold, so this includes that write.
-	The hold at the
-	start of the pass is g_walk_last_start_us; the once-a-second retry of
-	entries held back by a fetch is not counted. Every new object ID, tag
-	registration and purge waits for that lock. 0 with walk=kill, whose
-	passes do not look at the history.
-
-.. vinyl_vsc:: g_walk_history_us
-	:type:	gauge
-	:level:	info
-	:format:	integer
-	:oneliner:	Microseconds the last pass took to look at the history, pauses included
-
-	From the wait for the first hold of the tag order lock to the end of
-	the last, as wall time.
-	g_walk_history_held_us is the part spent holding the lock and
-	g_walk_history_paused_us the pauses for threads that waited for it;
-	the rest is the walker waiting for the lock itself, as behind purges,
-	which hold it across a synced write. The time to the next
-	pass is reckoned without the pauses and the waits. This gauge and the
-	two below are 0 with walk=kill, whose passes do not look at the
-	history.
-
-.. vinyl_vsc:: g_walk_history_held_us
-	:type:	gauge
-	:level:	info
-	:format:	integer
-	:oneliner:	Microseconds the last pass held the tag order lock while it looked at the history
-
-	The sum of the holds in g_walk_history_us, the pauses left out.
-
-.. vinyl_vsc:: g_walk_history_paused_us
-	:type:	gauge
-	:level:	info
-	:format:	integer
-	:oneliner:	Microseconds the last pass paused in its look at the history for threads that waited for the tag order lock
 
 .. vinyl_vsc:: c_test_tag_pending_lookup_calls
 	:type:	counter
@@ -1287,22 +1028,6 @@
 	:type:	counter
 	:level:	diag
 	:oneliner:	DEBUG objects marked as never to be saved again on OEV_EXPIRE
-
-.. vinyl_vsc:: g_test_order_wait_max_us
-	:type:	gauge
-	:level:	diag
-	:format:	integer
-	:oneliner:	DEBUG longest wait of a thread other than the walker for the tag order lock, in microseconds
-
-.. vinyl_vsc:: c_test_order_wait_1ms
-	:type:	counter
-	:level:	diag
-	:oneliner:	DEBUG waits of a thread other than the walker for the tag order lock of 1 ms or more
-
-.. vinyl_vsc:: c_test_change_wait
-	:type:	counter
-	:level:	diag
-	:oneliner:	DEBUG attempts to acquire a busy history change lock
 
 .. vinyl_vsc:: g_test_purge_generation
 	:type:	gauge

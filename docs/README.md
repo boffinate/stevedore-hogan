@@ -9,7 +9,6 @@ Start with the [project README](../README.md) for an introduction, a launch exam
 - [Object and disk limits](storage-limits.md): set capacity targets and understand what happens when saves stop.
 - [Persistence and restart](persistence.md): understand queued writes, crash recovery, bans and storage errors.
 - [Tag invalidation](disk-tags.md): label origin responses and invalidate them by tag.
-- [Background cleanup](background-cleanup.md): remove invalidated objects, optionally retire purge history, and monitor the work.
 - [Deployment and recovery](production-readiness.md): keep a restarting or uncertain tagged cache out of service until it is safe to reuse its content.
 - [Monitoring](monitoring.md): find counters for memory, save queues, disk pressure and recovery.
 
