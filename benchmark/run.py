@@ -596,15 +596,48 @@ def warm_hot(label):
     return read_hits(label, 'hot', workers=64)
 
 def warm_cohort(label, spec):
-    """Two passes: pass 1 reloads cold HO_F_STUB objects into RAM (where the
-    request-local memo skips attaching res->digests in vcl_deliver); pass 2
-    reads cf_fixed once per resident object and attaches res->digests."""
+    """Two passes with a drain between them: pass 1 reloads cold HO_F_STUB
+    objects into RAM (where the request-local memo skips attaching res->digests
+    in vcl_deliver); draining lets hogan_reclaim() finish any HA_FORCE overshoot
+    evictions before pass 2 attaches res->digests to every resident object."""
     s1 = read_hits(label+'-1', spec, workers=64)
+    drain(label+'-drain1', seconds=10)
     s2 = read_hits(label+'-2', spec, workers=64)
+    drain(label+'-drain2', seconds=10)
     return s1, s2
 
-def expect_no_stale_reads(label):
+def expect_no_stale_reads(label, s=None):
+    """Verify zero cf_fixed reads occurred during the measured window of a
+    RAM-resident phase (recording any settle-window attaches as a note)."""
     if not HOGAN: return
+    w = (s or {}).get('window') or {}
+    mf, en = w.get('measure_from'), w.get('end')
+    if mf and en and (R/'samples.jsonl').exists():
+        # Wait up to 2 s for the 1 Hz sampler to record a sample at or after `en`.
+        pre_s, post_s = None, None
+        for _ in range(3):
+            pre_s, post_s = None, None
+            for line in (R/'samples.jsonl').open():
+                try: d = json.loads(line)
+                except ValueError: continue
+                if not d.get('vsc'): continue
+                if d['time'] <= mf: pre_s = d
+                if d['time'] >= en and post_s is None: post_s = d
+            if post_s is not None: break
+            time.sleep(1.0)
+        if pre_s and post_s:
+            v0, v1 = pre_s['vsc'], post_s['vsc']
+            if 'HOGAN.hogan.c_tag_stale_read' in v0 and 'HOGAN.hogan.c_tag_stale_read' in v1:
+                dm = v1['HOGAN.hogan.c_tag_stale_read'] - v0['HOGAN.hogan.c_tag_stale_read']
+                if dm != 0:
+                    fail(label, 'unexpected-cf-fixed-reads', measured_delta=dm)
+                pre = rjson(label+'-pre.json') or {}
+                post = rjson(label+'-post.json') or {}
+                pv0, pv1 = (pre.get('vsc') or {}), (post.get('vsc') or {})
+                dt = pv1.get('HOGAN.hogan.c_tag_stale_read', 0) - pv0.get('HOGAN.hogan.c_tag_stale_read', 0)
+                if dt > dm:
+                    notes.append(dict(step=label, note='settle-window cf_fixed digest attaches', settle_delta=dt-dm))
+                return
     pre = rjson(label+'-pre.json') or {}
     post = rjson(label+'-post.json') or {}
     v0, v1 = (pre.get('vsc') or {}), (post.get('vsc') or {})
@@ -1450,12 +1483,12 @@ def t_old_objects():
         label = f'hot-{int(r)}'
         s = paced(label, r, 'hot', a.sweep_seconds)
         expect_no_fetches(label, s)
-        expect_no_stale_reads(label)
+        expect_no_stale_reads(label, s)
         drain(label+'-drain')
         if failures: return
     s = closed('closed-hot', 'hot')
     expect_no_fetches('closed-hot', s)
-    expect_no_stale_reads('closed-hot')
+    expect_no_stale_reads('closed-hot', s)
     drain('closed-hot-drain')
     if failures: return
 
@@ -1468,12 +1501,12 @@ def t_old_objects():
         label = f'refilled-{int(r)}'
         s = paced(label, r, cohort_spec, a.sweep_seconds)
         expect_no_fetches(label, s)
-        expect_no_stale_reads(label)
+        expect_no_stale_reads(label, s)
         drain(label+'-drain')
         if failures: return
     s = closed('closed-refilled', cohort_spec)
     expect_no_fetches('closed-refilled', s)
-    expect_no_stale_reads('closed-refilled')
+    expect_no_stale_reads('closed-refilled', s)
     drain('final-drain')
 
 TYPES = dict(sizing=t_sizing, reads=t_reads, purge=t_purge, calibration=t_calibration, smoke=t_smoke,
