@@ -1,18 +1,16 @@
-vtest "hogan: parallel fetches while saves are stopped stay within the hard limit, and nuke nothing"
+vtest "hogan: parallel fetches while saves are stopped all finish, past a quarter of the RAM size, and nuke nothing"
 
-# RAM 4M, so the hard limit for objects not saved is 1M. Ten saved objects
-# are restored after a restart with a 56 MiB file in the directory, so
-# saves are stopped from the start and the average object size is still 0.
+# RAM 4M. Ten saved objects are restored after a restart with a 56 MiB
+# file in the directory, so saves are stopped from the start and the
+# average object size is still 0.
 #
-# Eight new objects without a Content-Length are then fetched at once. Each
-# reserves the floor, the headers and one chunk, and its reservation grows
-# with its body. The origin sends 100000 bytes of each, then waits; the rest
-# would take them past the hard limit, so some fetches fail rather than
-# grow past it (c_unsaved_fail), and the others finish.
+# Eight new objects without a Content-Length, 200000 bytes each, are then
+# fetched at once. The origin sends half of each, then waits, so all eight
+# are being fetched together. Every fetch finishes and is kept, 1.6 MB
+# together, more than a quarter of the RAM size. Those are purged.
 #
-# Then eight new objects of 200000 bytes with a Content-Length at once: five
-# fit under the hard limit, and the others go to Transient storage
-# (c_unsaved_transient).
+# Then eight new objects of 200000 bytes with a Content-Length at once:
+# all eight are kept as well, none in Transient storage.
 #
 # Nothing is nuked, no saved object is deleted, and the saved objects are
 # still hits.
@@ -31,8 +29,6 @@ server sp1 {
 	chunkedlen 50000
 	chunkedlen 50000
 	barrier b1 sync
-	# Hogan fails some of these fetches, and Vinyl closes the connection.
-	non_fatal
 	chunkedlen 50000
 	chunkedlen 50000
 	chunkedlen 0
@@ -44,8 +40,6 @@ server sp2 {
 	chunkedlen 50000
 	chunkedlen 50000
 	barrier b1 sync
-	# Hogan fails some of these fetches, and Vinyl closes the connection.
-	non_fatal
 	chunkedlen 50000
 	chunkedlen 50000
 	chunkedlen 0
@@ -57,8 +51,6 @@ server sp3 {
 	chunkedlen 50000
 	chunkedlen 50000
 	barrier b1 sync
-	# Hogan fails some of these fetches, and Vinyl closes the connection.
-	non_fatal
 	chunkedlen 50000
 	chunkedlen 50000
 	chunkedlen 0
@@ -70,8 +62,6 @@ server sp4 {
 	chunkedlen 50000
 	chunkedlen 50000
 	barrier b1 sync
-	# Hogan fails some of these fetches, and Vinyl closes the connection.
-	non_fatal
 	chunkedlen 50000
 	chunkedlen 50000
 	chunkedlen 0
@@ -83,8 +73,6 @@ server sp5 {
 	chunkedlen 50000
 	chunkedlen 50000
 	barrier b1 sync
-	# Hogan fails some of these fetches, and Vinyl closes the connection.
-	non_fatal
 	chunkedlen 50000
 	chunkedlen 50000
 	chunkedlen 0
@@ -96,8 +84,6 @@ server sp6 {
 	chunkedlen 50000
 	chunkedlen 50000
 	barrier b1 sync
-	# Hogan fails some of these fetches, and Vinyl closes the connection.
-	non_fatal
 	chunkedlen 50000
 	chunkedlen 50000
 	chunkedlen 0
@@ -109,8 +95,6 @@ server sp7 {
 	chunkedlen 50000
 	chunkedlen 50000
 	barrier b1 sync
-	# Hogan fails some of these fetches, and Vinyl closes the connection.
-	non_fatal
 	chunkedlen 50000
 	chunkedlen 50000
 	chunkedlen 0
@@ -122,8 +106,6 @@ server sp8 {
 	chunkedlen 50000
 	chunkedlen 50000
 	barrier b1 sync
-	# Hogan fails some of these fetches, and Vinyl closes the connection.
-	non_fatal
 	chunkedlen 50000
 	chunkedlen 50000
 	chunkedlen 0
@@ -195,10 +177,12 @@ server sq8 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-p shortlived=1" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,4M,disk=64M,memtable=512K,queue=512K" \
 	-vcl+backend {
 	sub vcl_recv {
+		if (req.method == "PURGE") {
+			return (purge);
+		}
 		if (req.url == "/p1") {
 			set req.backend_hint = sp1;
 		} elsif (req.url == "/c1") {
@@ -266,46 +250,53 @@ shell {
 
 client c1 {
 	txreq -url "/p1"
-	rxresphdrs
+	rxresp
 	expect resp.status == 200
+	expect resp.bodylen == 200000
 } -start
 client c2 {
 	txreq -url "/p2"
-	rxresphdrs
+	rxresp
 	expect resp.status == 200
+	expect resp.bodylen == 200000
 } -start
 client c3 {
 	txreq -url "/p3"
-	rxresphdrs
+	rxresp
 	expect resp.status == 200
+	expect resp.bodylen == 200000
 } -start
 client c4 {
 	txreq -url "/p4"
-	rxresphdrs
+	rxresp
 	expect resp.status == 200
+	expect resp.bodylen == 200000
 } -start
 client c5 {
 	txreq -url "/p5"
-	rxresphdrs
+	rxresp
 	expect resp.status == 200
+	expect resp.bodylen == 200000
 } -start
 client c6 {
 	txreq -url "/p6"
-	rxresphdrs
+	rxresp
 	expect resp.status == 200
+	expect resp.bodylen == 200000
 } -start
 client c7 {
 	txreq -url "/p7"
-	rxresphdrs
+	rxresp
 	expect resp.status == 200
+	expect resp.bodylen == 200000
 } -start
 client c8 {
 	txreq -url "/p8"
-	rxresphdrs
+	rxresp
 	expect resp.status == 200
+	expect resp.bodylen == 200000
 } -start
 vinyl v1 -expect HOGAN.hogan.c_disk_full == 8
-vinyl v1 -expect HOGAN.hogan.g_unsaved_fetch_bytes > 800000
 barrier b1 sync
 client c1 -wait
 client c2 -wait
@@ -315,68 +306,64 @@ client c5 -wait
 client c6 -wait
 client c7 -wait
 client c8 -wait
-vinyl v1 -expect HOGAN.hogan.g_unsaved_fetch_bytes == 0
-shell {
-	set -- $(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.c_unsaved_fail \
-	    -f MAIN.fetch_failed -f HOGAN.hogan.g_unsaved_peak |
-	    awk '{ v[$1] = $2 } END { print v["HOGAN.hogan.c_unsaved_fail"],
-		v["MAIN.fetch_failed"], v["HOGAN.hogan.g_unsaved_peak"] }')
-	echo "refused $1, failed fetches $2, peak $3"
-	test "$1" -ge 1 && test "$1" -le 7 && test "$2" -eq "$1"
-	test "$3" -le 1048576
+vinyl v1 -expect MAIN.fetch_failed == 0
+vinyl v1 -expect HOGAN.hogan.c_unsaved_fail == 0
+vinyl v1 -expect HOGAN.hogan.c_unsaved_kept == 8
+vinyl v1 -expect HOGAN.hogan.g_unsaved_peak > 1048576
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} p 1 8 0 purge
 }
 shell {sh ${testdir}/hogan_unsaved_check.sh ${v1_name} wait}
 
 client c1 {
 	txreq -url "/c1"
-	rxresphdrs
+	rxresp
 	expect resp.status == 200
+	expect resp.bodylen == 200000
 } -start
 client c2 {
 	txreq -url "/c2"
-	rxresphdrs
+	rxresp
 	expect resp.status == 200
+	expect resp.bodylen == 200000
 } -start
 client c3 {
 	txreq -url "/c3"
-	rxresphdrs
+	rxresp
 	expect resp.status == 200
+	expect resp.bodylen == 200000
 } -start
 client c4 {
 	txreq -url "/c4"
-	rxresphdrs
+	rxresp
 	expect resp.status == 200
+	expect resp.bodylen == 200000
 } -start
 client c5 {
 	txreq -url "/c5"
-	rxresphdrs
+	rxresp
 	expect resp.status == 200
+	expect resp.bodylen == 200000
 } -start
 client c6 {
 	txreq -url "/c6"
-	rxresphdrs
+	rxresp
 	expect resp.status == 200
+	expect resp.bodylen == 200000
 } -start
 client c7 {
 	txreq -url "/c7"
-	rxresphdrs
+	rxresp
 	expect resp.status == 200
+	expect resp.bodylen == 200000
 } -start
 client c8 {
 	txreq -url "/c8"
-	rxresphdrs
+	rxresp
 	expect resp.status == 200
+	expect resp.bodylen == 200000
 } -start
 vinyl v1 -expect HOGAN.hogan.c_disk_full == 16
-shell {
-	set -- $(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.c_unsaved_transient \
-	    -f HOGAN.hogan.g_unsaved_fetch_bytes |
-	    awk '{ v[$1] = $2 } END {
-		print v["HOGAN.hogan.c_unsaved_transient"],
-		    v["HOGAN.hogan.g_unsaved_fetch_bytes"] }')
-	echo "to Transient $1, reserved $2"
-	test "$1" -eq 3 && test "$2" -gt 1000000 && test "$2" -le 1048576
-}
 barrier b2 sync
 client c1 -wait
 client c2 -wait
@@ -386,8 +373,14 @@ client c5 -wait
 client c6 -wait
 client c7 -wait
 client c8 -wait
+vinyl v1 -expect HOGAN.hogan.c_unsaved_kept == 16
+vinyl v1 -expect HOGAN.hogan.c_unsaved_transient == 0
+vinyl v1 -expect SMA.Transient.c_req == 0
+vinyl v1 -expect MAIN.fetch_failed == 0
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} c 1 8 0 purge
+}
 shell {sh ${testdir}/hogan_unsaved_check.sh ${v1_name} wait}
-vinyl v1 -expect HOGAN.hogan.g_unsaved_peak <= 1048576
 
 vinyl v1 -expect MAIN.n_lru_nuked == 0
 vinyl v1 -expect HOGAN.hogan.c_delete == 0

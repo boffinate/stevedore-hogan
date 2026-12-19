@@ -4,9 +4,7 @@ vtest "hogan: a purge during a stop still restarts a request holding the purged 
 # hogan's RAM. A second request hits it and is held in vcl_hit's call of
 # stale(), the URL is purged on another connection, and the request goes
 # on: in vcl_deliver the object is dying, and stale() must say so, so that
-# the VCL restarts and the request fetches again. During a stop stale()
-# passes one kind of dying object only, the one hogan itself expired
-# because the unsaved budget had no room for it, and this one was kept.
+# the VCL restarts and the request fetches again.
 
 shell {
 	python3 -I ${testdir}/hogan_stop_origin.py ${tmpdir}/origin.port \

@@ -1,19 +1,14 @@
 vtest "hogan: every new response after the warning of a stop reaches its client"
 
-# After the warning of a stop a new object is not saved. One that fits the
-# unsaved limit is kept in hogan's RAM; one that does not, or whose length
-# is not known, goes to Transient storage. A tagged response cannot be
-# shared from Transient storage and is marked dying before it becomes
-# visible (hogan_tags_transient_race.vtc has one whose fetch crosses a
-# purge of its tag). In every case the client that asked gets the whole response:
-# small, larger than the limit (2 MB against 1 MB at 4M), without a
-# Content-Length, and each of those tagged. Nothing saved is deleted for
-# them, and each has one outcome in the counters.
-#
-# Ten more small tagged responses then pass the keep budget (512K), so
-# most are expired as their fetch ends, often before their request reaches
-# vcl_deliver. stale() does not call such an object stale: the request
-# would be restarted into the same end until it ran out of restarts.
+# After the warning of a stop a new object is not saved. Each is kept in
+# hogan's RAM, and the client that asked gets the whole response: small,
+# larger than a quarter of the RAM size (2 MB at 4M), without a
+# Content-Length, and each of those tagged. Ten more small tagged
+# responses follow. Together they take more than the RAM size, so they
+# make room with saved bodies and with each other. None is expired as its
+# fetch ends, so stale() finds none of them dying and no request is
+# restarted. Nothing goes to Transient storage, nothing saved is deleted
+# for them, and each has one outcome in the counters.
 
 shell {
 	python3 -I ${testdir}/hogan_stop_origin.py ${tmpdir}/origin.port \
@@ -95,12 +90,12 @@ shell {
 	stat() { awk -v n="$1" '$1 == n { print $2 }' ${tmpdir}/stats; }
 	set -x
 	test "$(stat HOGAN.hogan.c_stop_unsaved)" -eq 22
-	test "$(stat HOGAN.hogan.c_unsaved_expired)" -ge 1
+	test "$(stat HOGAN.hogan.c_unsaved_kept)" -eq 22
 	# 40 before the stop, 22 after its warning and /hold: none twice.
 	test "$(stat MAIN.backend_req)" -eq 63
-	# Larger than the limit, or of unknown length: eight. A small one
-	# goes there too if frees are slow and the limit is reached.
-	test "$(stat HOGAN.hogan.c_unsaved_transient)" -ge 8
+	test "$(stat HOGAN.hogan.c_unsaved_transient)" -eq 0
+	test "$(stat SMA.Transient.c_req)" -eq 0
+	test "$(stat HOGAN.hogan.g_unsaved_peak)" -gt 1048576
 	test "$(stat MAIN.n_lru_nuked)" -eq 0
 	test "$(stat HOGAN.hogan.c_delete)" -eq 0
 	test "$(stat HOGAN.hogan.g_objects)" -eq 40

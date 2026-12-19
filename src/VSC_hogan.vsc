@@ -590,7 +590,7 @@
 	object's own size reached disk=, or the filesystem had less free
 	space than one body compaction needs, when the object was created.
 	It stays in hogan's RAM unsaved, or goes to Transient storage when
-	unsaved bytes are at the hard limit (c_unsaved_transient); the
+	no RAM can be found without nuking (c_unsaved_transient); the
 	c_unsaved_* counters say what became of it. Saves stopped by the end
 	of the fetch for an object created while they ran are in
 	c_late_disk_full.
@@ -614,36 +614,19 @@
 	:oneliner:	RAM of finished objects hogan holds without saving them
 
 	From the end of the fetch until the object is freed; once it is
-	nuked, only its headers. Such an object is kept for shortlived
-	seconds while this stays within the keep budget, an eighth of the
-	RAM size, and expired at once otherwise.
-
-.. vinyl_vsc:: g_unsaved_fetch_bytes
-	:type:	gauge
-	:level:	info
-	:format: bytes
-	:oneliner:	Bytes held for objects created while saves were stopped and still fetched
-
-	The larger of the estimate at creation and the RAM allocated so
-	far, until the fetch and its last streaming client are done. With
-	g_unsaved_bytes, kept within the hard limit, a quarter of the RAM
-	size.
+	nuked, only its headers. Such an object is served from RAM for its
+	own TTL, until hogan removes it to make room (c_unsaved_evict).
 
 .. vinyl_vsc:: g_unsaved_peak
 	:type:	gauge
 	:level:	info
 	:format: bytes
-	:oneliner:	Highest g_unsaved_bytes plus g_unsaved_fetch_bytes since start
+	:oneliner:	Highest g_unsaved_bytes since start
 
 .. vinyl_vsc:: c_unsaved_kept
 	:type:	counter
 	:level:	info
-	:oneliner:	Finished objects not saved, kept for shortlived seconds
-
-.. vinyl_vsc:: c_unsaved_expired
-	:type:	counter
-	:level:	info
-	:oneliner:	Finished objects not saved, expired when their fetch ended
+	:oneliner:	Finished objects not saved, kept in RAM
 
 .. vinyl_vsc:: c_unsaved_evict
 	:type:	counter
@@ -662,8 +645,6 @@
 	The object was already on its way out of the cache; only its RAM
 	came back sooner than the expiry thread would have freed it.
 
-	Over the keep budget, or already expired when they arrived.
-
 .. vinyl_vsc:: c_unsaved_resumed
 	:type:	counter
 	:level:	info
@@ -676,13 +657,13 @@
 	:level:	info
 	:oneliner:	Objects created while saves were stopped and sent to Transient
 
-	Unsaved bytes were at the hard limit, or no RAM could be found
-	without nuking. Vinyl stores them for shortlived seconds.
+	No RAM could be found without nuking. Vinyl stores them for
+	shortlived seconds.
 
 .. vinyl_vsc:: c_unsaved_dropped
 	:type:	counter
 	:level:	info
-	:oneliner:	Objects created while saves were stopped that reached no keep decision
+	:oneliner:	Objects created while saves were stopped that were neither saved nor kept
 
 	The fetch failed or was abandoned, the object was killed or freed
 	during it, hogan was stopping, or there was no memory for its stub.
@@ -692,20 +673,9 @@
 	:level:	info
 	:oneliner:	Body allocations refused for objects created while saves were stopped
 
-	The body would have taken unsaved bytes past the hard limit, or no
-	RAM could be found without nuking. Each fails its fetch. Vinyl also
-	counts the refusal in MAIN.n_lru_limited, because hogan lets it nuke
-	nothing for these objects.
-
-.. vinyl_vsc:: c_unsaved_recut
-	:type:	counter
-	:level:	diag
-	:oneliner:	TTL cuts of kept objects mailed to the expiry thread again
-
-	The cut can race the expiry thread's first time for the object, and
-	be lost. Hogan checks for that on both sides and mails the move again
-	when the stored time is later than the cut. The two checks can both
-	fire for one object, so this is an upper bound on cuts saved.
+	No RAM could be found without nuking. Each fails its fetch. Vinyl
+	also counts the refusal in MAIN.n_lru_limited, because hogan lets
+	it nuke nothing for these objects.
 
 .. vinyl_vsc:: c_unsaved_at_end
 	:type:	counter
@@ -716,8 +686,8 @@
 	(c_late_too_big), the queue was full while writes failed, or the
 	warning of a stop came during the fetch. With c_disk_full and
 	c_stop_unsaved, these are the objects c_unsaved_kept,
-	c_unsaved_expired, c_unsaved_resumed, c_unsaved_transient and
-	c_unsaved_dropped account for.
+	c_unsaved_resumed, c_unsaved_transient and c_unsaved_dropped
+	account for.
 
 .. vinyl_vsc:: c_stop_unsaved
 	:type:	counter
@@ -725,10 +695,9 @@
 	:oneliner:	Objects created after the warning of a stop
 
 	Nothing is saved once Vinyl has told the store that the child is
-	stopping, so an object created after that is admitted like one
-	created while saves are stopped: within the unsaved limits and with
-	nothing nuked for it, or in Transient storage, where one without a
-	Content-Length always goes. It is lost at the stop.
+	stopping, so an object created after that is created like one
+	created while saves are stopped, with nothing nuked for it. It is
+	lost at the stop.
 
 .. vinyl_vsc:: c_stop_fetch_fail
 	:type:	counter

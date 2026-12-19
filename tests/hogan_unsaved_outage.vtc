@@ -1,12 +1,11 @@
-vtest "hogan: during a write outage, objects not saved past the keep budget expire"
+vtest "hogan: during a write outage, objects not saved are kept and served from RAM"
 
 # test_write_fail makes every batch write fail while the file exists. RAM
-# 1M, so the keep budget for objects not saved is 128K. /b's batch fails
-# and /c's save queues behind it; the queue is then full, and /push's save
-# is not made (c_persist_fail) rather than holding the fetch. /push takes
-# 300K of RAM, over the keep budget, so it is expired as its fetch ends
-# instead of being kept for shortlived seconds: the next request for it
-# goes to the origin. /small, 10K, fits the budget and is kept.
+# 1M. /b's batch fails and /c's save queues behind it; the queue is then
+# full, and /push's save is not made (c_persist_fail) rather than holding
+# the fetch. /push takes 300K of RAM, more than an eighth of the RAM size,
+# and is kept all the same: the next request for it is a hit. So is
+# /small, 10K.
 
 server s1 -repeat 6 {
 	rxreq
@@ -57,8 +56,6 @@ client c3 {
 	expect resp.bodylen == 307200
 } -run
 vinyl v1 -expect HOGAN.hogan.c_persist_fail == 1
-vinyl v1 -expect HOGAN.hogan.c_unsaved_expired == 1
-vinyl v1 -expect HOGAN.hogan.c_unsaved_kept == 0
 
 client c4 {
 	txreq -url "/small"
@@ -70,7 +67,6 @@ client c4 {
 	expect resp.http.X-Vinyl ~ " "
 } -run
 vinyl v1 -expect HOGAN.hogan.c_persist_fail == 2
-vinyl v1 -expect HOGAN.hogan.c_unsaved_kept == 1
 vinyl v1 -expect HOGAN.hogan.c_unsaved_at_end == 2
 
 client c5 {
@@ -78,9 +74,11 @@ client c5 {
 	rxresp
 	expect resp.http.X-Obj == "/push"
 	expect resp.bodylen == 307200
-	expect resp.http.X-Vinyl !~ " "
+	expect resp.http.X-Vinyl ~ " "
 } -run
-vinyl v1 -expect HOGAN.hogan.c_unsaved_expired == 2
+vinyl v1 -expect MAIN.backend_req == 4
+vinyl v1 -expect HOGAN.hogan.c_unsaved_kept == 2
+vinyl v1 -expect HOGAN.hogan.c_unsaved_evict == 0
 vinyl v1 -expect MAIN.n_lru_nuked == 0
 vinyl v1 -expect MAIN.fetch_failed == 0
 

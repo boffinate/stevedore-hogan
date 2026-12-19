@@ -1,14 +1,14 @@
-vtest "hogan: a resumed save waiting for the queue keeps its reservation, and saves stopping again make it unsaved once"
+vtest "hogan: a resumed save waiting for the queue keeps its mark, and saves stopping again make it unsaved once"
 
 # test_write_gate holds every batch write while its file exists, and
 # queue=256K holds one body of 150000 bytes. /r is created while a 26 MiB
 # file stops saves. Saves resume, and /q1 and /q2 are fetched: /q1's batch
 # is held at the gate and /q2 waits in the queue. /r's fetch then ends with
-# saves running, so it waits for room in the queue, still counted in
-# g_unsaved_fetch_bytes rather than in neither count. The file is put back
-# meanwhile, and the gate opened. When the writer takes /q2, /r gets room,
-# finds saves stopped, and becomes a finished object not saved: its bytes
-# move to g_unsaved_bytes once.
+# saves running, so it waits for room in the queue, still marked as created
+# while saves were stopped. The file is put back meanwhile, and the gate
+# opened. When the writer takes /q2, /r gets room, finds saves stopped, and
+# becomes a finished object not saved, counted once: its bytes move to
+# g_unsaved_bytes, and leave it when /r is purged.
 
 barrier b1 cond 2
 
@@ -34,6 +34,9 @@ vinyl v1 -jail "-jnone" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=32M,memtable=256K,queue=256K,test_write_gate=${tmpdir}/gate" \
 	-vcl+backend {
 	sub vcl_recv {
+		if (req.method == "PURGE") {
+			return (purge);
+		}
 		if (req.url == "/r") {
 			set req.backend_hint = s1;
 		} else {
@@ -103,7 +106,6 @@ vinyl v1 -expect HOGAN.hogan.g_queue_bytes > 100000
 
 barrier b1 sync
 vinyl v1 -expect HOGAN.hogan.c_queue_wait == 1
-vinyl v1 -expect HOGAN.hogan.g_unsaved_fetch_bytes > 150000
 vinyl v1 -expect HOGAN.hogan.g_unsaved_bytes == 0
 
 shell {
@@ -130,10 +132,14 @@ shell {
 	done
 	exit 1
 }
-vinyl v1 -expect HOGAN.hogan.g_unsaved_fetch_bytes == 0
 vinyl v1 -expect HOGAN.hogan.g_unsaved_bytes > 150000
 vinyl v1 -expect HOGAN.hogan.c_unsaved_resumed == 0
 vinyl v1 -expect HOGAN.hogan.c_late_disk_full == 0
 vinyl v1 -expect HOGAN.hogan.c_unsaved_at_end == 0
 vinyl v1 -expect HOGAN.hogan.g_objects == 2
+client c2 {
+	txreq -req PURGE -url "/r"
+	rxresp
+	expect resp.status == 200
+} -run
 shell {sh ${testdir}/hogan_unsaved_check.sh ${v1_name} wait}

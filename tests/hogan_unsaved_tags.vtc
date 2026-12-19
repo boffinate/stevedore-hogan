@@ -1,0 +1,141 @@
+vtest "hogan: in a tagged store, objects not saved reach the request that fetched them, and purges still make them stale"
+
+# RAM 4M, tags on, and a 128 MiB file stops saves. Three tagged objects of
+# 400000 bytes are fetched one after another, 1.2 MB together, more than a
+# quarter of the RAM size. Each request that fetched one gets it without a
+# restart, and each is a hit afterwards. A purge of /1's tag makes /1
+# stale, and a purge of /2's URL removes it: the next request for each
+# fetches it again. Once all are purged, the unsaved gauges return to 0.
+
+server s1 {
+	rxreq
+	expect req.url == "/1"
+	txresp -hdr "X-Cache-Tags: t1" -bodylen 400000
+	rxreq
+	expect req.url == "/2"
+	txresp -hdr "X-Cache-Tags: t2" -bodylen 400000
+	rxreq
+	expect req.url == "/3"
+	txresp -hdr "X-Cache-Tags: t3" -bodylen 400000
+	rxreq
+	expect req.url == "/1"
+	txresp -hdr "X-Cache-Tags: t1" -bodylen 400000
+	rxreq
+	expect req.url == "/2"
+	txresp -hdr "X-Cache-Tags: t2" -bodylen 400000
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,4M,disk=128M,memtable=512K,queue=512K,tags=X-Cache-Tags" \
+	-vcl+backend {
+	import hogan from "${vmodhogan}";
+
+	sub vcl_recv {
+		if (req.method == "PURGE") {
+			if (!req.http.X-Purge-Tag) {
+				return (purge);
+			}
+			if (hogan.invalidate("hogan", req.http.X-Purge-Tag)) {
+				return (synth(200));
+			}
+			return (synth(503));
+		}
+	}
+	sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+		set beresp.http.X-Obj = bereq.url;
+	}
+	sub vcl_hit { if (hogan.stale()) { return (restart); } }
+	sub vcl_deliver {
+		if (hogan.stale()) { return (restart); }
+		set resp.http.X-Restarts = req.restarts;
+	}
+} -start
+
+shell {
+	head -c 134217728 /dev/urandom > ${tmpdir}/hogan.db/filler
+	for i in $(seq 100); do
+		b=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes |
+		    awk '{print $2}')
+		test "$b" -gt 134000000 && exit 0
+		sleep 0.1
+	done
+	echo "disk bytes $b"
+	exit 1
+}
+
+client c1 {
+	txreq -url "/1"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 400000
+	expect resp.http.X-Restarts == 0
+	txreq -url "/2"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 400000
+	expect resp.http.X-Restarts == 0
+	txreq -url "/3"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 400000
+	expect resp.http.X-Restarts == 0
+} -run
+vinyl v1 -expect MAIN.backend_req == 3
+vinyl v1 -expect HOGAN.hogan.c_disk_full == 3
+
+client c1 {
+	txreq -url "/1"
+	rxresp
+	expect resp.bodylen == 400000
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.X-Restarts == 0
+	txreq -url "/2"
+	rxresp
+	expect resp.bodylen == 400000
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.X-Restarts == 0
+	txreq -url "/3"
+	rxresp
+	expect resp.bodylen == 400000
+	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.X-Restarts == 0
+} -run
+vinyl v1 -expect MAIN.backend_req == 3
+vinyl v1 -expect HOGAN.hogan.c_unsaved_kept == 3
+vinyl v1 -expect HOGAN.hogan.g_unsaved_bytes > 1200000
+
+client c1 {
+	txreq -req PURGE -url "/" -hdr "X-Purge-Tag: t1"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/1"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 400000
+	expect resp.http.X-Vinyl !~ " "
+	txreq -req PURGE -url "/2"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/2"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 400000
+	expect resp.http.X-Vinyl !~ " "
+	txreq -url "/3"
+	rxresp
+	expect resp.bodylen == 400000
+	expect resp.http.X-Vinyl ~ " "
+} -run
+vinyl v1 -expect MAIN.backend_req == 5
+vinyl v1 -expect MAIN.n_lru_nuked == 0
+vinyl v1 -expect MAIN.fetch_failed == 0
+vinyl v1 -expect SMA.Transient.c_req == 0
+vinyl v1 -expect HOGAN.hogan.c_unsaved_evict == 0
+
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} "" 1 3 0 purge
+}
+shell {sh ${testdir}/hogan_unsaved_check.sh ${v1_name} wait}

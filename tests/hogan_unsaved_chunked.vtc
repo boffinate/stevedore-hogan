@@ -1,0 +1,129 @@
+vtest "hogan: a body without a Content-Length is stored while saves are stopped, up to what RAM holds, and nukes nothing"
+
+# RAM 4M. Ten saved objects of 100000 bytes are in RAM. A 56 MiB file
+# stops saves.
+#
+# /huge arrives chunked, 6000000 bytes, more than the RAM size. Hogan moves
+# the saved bodies out to disk to make room, and then RAM is full of the
+# body being fetched: the next chunk is refused (c_unsaved_fail) and the
+# fetch fails. A body hogan will not save may not make Vinyl nuke saved
+# objects, so none is nuked or deleted.
+#
+# /big then arrives chunked, 2000000 bytes, half of the RAM size. It is
+# stored in hogan's RAM, not saved, and is a hit afterwards. The saved
+# objects are still hits, read back from disk. A purge frees /big.
+
+server s1 -repeat 10 {
+	rxreq
+	txresp -bodylen 100000
+} -start
+
+server s2 {
+	rxreq
+	expect req.url == "/huge"
+	txresp -nolen -hdr "Transfer-Encoding: chunked"
+	# Vinyl closes the connection when the fetch fails.
+	non_fatal
+	loop 60 {
+		chunkedlen 100000
+	}
+	chunkedlen 0
+} -start
+
+server s3 {
+	rxreq
+	expect req.url == "/big"
+	txresp -nolen -hdr "Transfer-Encoding: chunked"
+	loop 20 {
+		chunkedlen 100000
+	}
+	chunkedlen 0
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,4M,disk=64M,memtable=512K,queue=512K" \
+	-vcl+backend {
+	sub vcl_recv {
+		if (req.method == "PURGE") {
+			return (purge);
+		}
+		if (req.url == "/huge") {
+			set req.backend_hint = s2;
+		} elsif (req.url == "/big") {
+			set req.backend_hint = s3;
+		} else {
+			set req.backend_hint = s1;
+		}
+	}
+	sub vcl_backend_fetch {
+		set bereq.http.Connection = "close";
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+		set beresp.http.X-Obj = bereq.url;
+	}
+} -start
+
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} s 0 9 100000 miss
+}
+vinyl v1 -expect HOGAN.hogan.c_persist == 10
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+shell {
+	head -c 58720256 /dev/urandom > ${tmpdir}/hogan.db/filler
+	for i in $(seq 100); do
+		b=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes |
+		    awk '{print $2}')
+		test "$b" -gt 60000000 && exit 0
+		sleep 0.1
+	done
+	echo "disk bytes $b"
+	exit 1
+}
+
+# The status is 200 if delivery started before the fetch failed, else 503.
+client c1 {
+	txreq -url "/huge"
+	rxresphdrs
+	expect resp.status ~ "^(200|503)$"
+} -run
+vinyl v1 -expect HOGAN.hogan.c_disk_full == 1
+vinyl v1 -expect HOGAN.hogan.c_unsaved_fail == 1
+vinyl v1 -expect MAIN.fetch_failed == 1
+vinyl v1 -expect HOGAN.hogan.c_unsaved_dropped == 1
+vinyl v1 -expect MAIN.n_lru_nuked == 0
+vinyl v1 -expect HOGAN.hogan.c_delete == 0
+shell {sh ${testdir}/hogan_unsaved_check.sh ${v1_name} wait}
+
+client c1 {
+	txreq -url "/big"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 2000000
+	txreq -url "/big"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 2000000
+	expect resp.http.X-Vinyl ~ " "
+} -run
+vinyl v1 -expect HOGAN.hogan.c_disk_full == 2
+vinyl v1 -expect HOGAN.hogan.c_unsaved_kept == 1
+vinyl v1 -expect HOGAN.hogan.c_unsaved_fail == 1
+vinyl v1 -expect MAIN.fetch_failed == 1
+vinyl v1 -expect HOGAN.hogan.g_unsaved_bytes > 2000000
+vinyl v1 -expect SMA.Transient.c_req == 0
+vinyl v1 -expect MAIN.n_lru_nuked == 0
+vinyl v1 -expect HOGAN.hogan.c_delete == 0
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} s 0 9 100000 hit
+}
+vinyl v1 -expect HOGAN.hogan.c_reload_fail == 0
+
+client c1 {
+	txreq -req PURGE -url "/big"
+	rxresp
+	expect resp.status == 200
+} -run
+shell {sh ${testdir}/hogan_unsaved_check.sh ${v1_name} wait}

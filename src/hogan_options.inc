@@ -393,11 +393,6 @@ static void hogan_parse_args(struct hogan_sc *sc, const char *name, int ac, char
 				sc->test_free_delay = (unsigned)lu;
 		} else if (!strcmp(arg, "test_esi_nuke=1")) {
 			sc->test_esi_nuke = 1;
-		} else if (!strncmp(arg, "test_unsaved=", 13)) {
-			e = VNUM_2bytes(arg + 13, &u, 0);
-			if (e == NULL && u == 0)
-				e = "test_unsaved must be above 0";
-			sc->cfg.unsaved_keep = u;
 		} else if (!strncmp(arg, "test_compact_idle=", 18)) {
 			errno = 0;
 			lu = strtoul(arg + 18, &p, 10);

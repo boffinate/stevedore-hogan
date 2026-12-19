@@ -52,12 +52,12 @@
  * (c_too_big) and diverted to Transient when Content-Length is known.
  *
  * Unsaved objects (created during disk pressure, shutdown, or found unsavable
- * at fetch end) cannot be demoted to disk stubs. They live in dedicated RAM
- * sub-budgets (keep budget 1/8 RAM, combined in-flight hard limit 1/4 RAM)
- * and never trigger Vinyl LRU nukes, because LRU victims are mostly disk-only
- * stubs that free no body RAM. When a fetch needs RAM and no saved object is
- * left to drop, the least recently used finished unsaved object is removed
- * from the cache instead.
+ * at fetch end) cannot be demoted to disk stubs. They keep their own TTL and
+ * are served from RAM. Those created while saves are stopped never trigger
+ * Vinyl LRU nukes, because LRU victims are mostly disk-only stubs that free
+ * no body RAM. When a fetch needs RAM and no saved object is left to drop,
+ * the least recently used finished unsaved object is removed from the cache
+ * instead.
  *
  * The configured RAM size covers cached bodies and headers only. Additional
  * RAM is used by RocksDB memtables and block cache (4.25 x memtable +
@@ -75,7 +75,6 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
-#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -307,8 +306,8 @@ struct hogan_obj {
 	/* Removed by Vinyl's LRU or by hogan_evict_unsaved(), and in
 	 * g_nuked_pending until it is freed. */
 #define HO_F_NUKED (1U << 9)
-	/* Created while saves were stopped, and still fetched: charged is
-	 * its share of g_unsaved_fetch_bytes. Implies UNCOUNTED. */
+	/* Created while saves were stopped, and still fetched: its
+	 * allocations nuke nothing. Implies UNCOUNTED. */
 #define HO_F_REFUSED (1U << 10)
 	/* Finished and not saved: charged is its share of g_unsaved_bytes.
 	 * Implies UNCOUNTED. */
@@ -342,15 +341,8 @@ struct hogan_obj {
 	 * writer has built the first record, and events before that are left
 	 * to the writer, which reads the objcore when it copies. 64 bits
 	 * because a collision skips a real change: if that change is a soft
-	 * purge, the object comes back fresh after a restart.
-	 *
-	 * An object with UNSAVED is never saved and has no such record, so
-	 * for it the field says instead whether hogan itself expired it for
-	 * the unsaved budget (HOGAN_UNSAVED_EXPIRED) or not (0): the struct
-	 * has no bit or byte left for that. Read and written atomically,
-	 * under no lock. */
+	 * purge, the object comes back fresh after a restart. */
 	uint64_t saved_hash;
-#define HOGAN_UNSAVED_EXPIRED 1
 	/* What this object adds to g_live_bytes: an estimate from
 	 * hogan_allocobj() until its save is queued, then the size of its
 	 * records, and 0 once it will not be saved or no longer counts. The
@@ -358,10 +350,10 @@ struct hogan_obj {
 	 * freed, and a stub has nothing else to work it out from. A saved
 	 * object that no longer counts keeps the size of its records, which
 	 * its delete takes off rec_bytes: a nuked object's records stay on
-	 * disk until it is freed. With
-	 * REFUSED or UNSAVED, which keep it out of the live bytes, it is the
-	 * object's share of the unsaved bytes instead. Under q_mtx once the
-	 * object is visible. */
+	 * disk until it is freed. With REFUSED it is 0, and with UNSAVED,
+	 * which keeps it out of the live bytes, it is the object's share of
+	 * the unsaved bytes instead. Under q_mtx once the object is
+	 * visible. */
 	uint64_t charged;
 	uint8_t	 vary[]; /* OA_VARY, vary_len bytes */
 };
@@ -532,8 +524,6 @@ struct hogan_sc {
 		uint64_t cap_disk;
 		uint64_t live_target; /* cap_disk x HOGAN_FILL */
 		uint64_t too_big;
-		uint64_t unsaved_keep;
-		uint64_t unsaved_max;
 		unsigned sst_index;
 		/* RocksDB tuning (hogan_tuning_arg()); hogan_init() sets the
 		 * defaults. */
@@ -614,12 +604,8 @@ struct hogan_sc {
 		/* Every batch up to this one is written to the memtables, which reads
 		 * see as well. Atomic. */
 		uint64_t written_seq;
-		/* Objects not saved: a finished one is kept while u_bytes stays
-		 * within unsaved_keep, and a new one created during a stop is
-		 * admitted, and its body grows, while u_bytes + u_fetch stays within
-		 * unsaved_max. Both sums are under q.mtx. */
+		/* The RAM of finished objects not saved. */
 		uint64_t u_bytes;
-		uint64_t u_fetch;
 	} q;
 
 	struct {
@@ -1017,14 +1003,6 @@ static inline void hogan_flag_set(struct hogan_obj *ho, unsigned f)
 static inline void hogan_flag_clear(struct hogan_obj *ho, unsigned f)
 {
 	(void)__atomic_fetch_and(&ho->flags, (uint16_t)~f, __ATOMIC_ACQ_REL);
-}
-
-/* Whether hogan_bocdone() expired the object because the unsaved budget
- * had no room to keep it. */
-static inline int hogan_unsaved_expired(const struct hogan_obj *ho)
-{
-	return (hogan_flags(ho) & HO_F_UNSAVED) &&
-	    __atomic_load_n(&ho->saved_hash, __ATOMIC_ACQUIRE) == HOGAN_UNSAVED_EXPIRED;
 }
 
 static inline uint64_t hogan_body_len(const struct hogan_obj *ho)
@@ -3002,31 +2980,24 @@ static void hogan_uncount_locked(struct hogan_sc *sc, struct hogan_obj *ho, int 
 }
 
 /* Call with q_mtx held. Gauges are set rather than adjusted so that they
- * always agree with the sums the decisions are taken on. */
+ * always agree with the sum. */
 static void hogan_unsaved_gauges_locked(struct hogan_sc *sc)
 {
-	uint64_t t;
 
 	sc->stats->g_unsaved_bytes = sc->q.u_bytes;
-	sc->stats->g_unsaved_fetch_bytes = sc->q.u_fetch;
-	t = sc->q.u_bytes + sc->q.u_fetch;
-	if (t > sc->stats->g_unsaved_peak)
-		sc->stats->g_unsaved_peak = t;
+	if (sc->q.u_bytes > sc->stats->g_unsaved_peak)
+		sc->stats->g_unsaved_peak = sc->q.u_bytes;
 }
 
-/* Call with q_mtx held. Gives back the reservation of an object created
- * while saves were stopped, once its fetch is over one way or another.
- * Returns whether it held one. */
-static int hogan_unrefuse_locked(struct hogan_sc *sc, struct hogan_obj *ho)
+/* Call with q_mtx held. Clears the mark of an object created while saves
+ * were stopped, once its fetch is over one way or another. Returns whether
+ * it had the mark. */
+static int hogan_unrefuse_locked(struct hogan_obj *ho)
 {
 
 	if (!(hogan_flags(ho) & HO_F_REFUSED))
 		return 0;
-	assert(sc->q.u_fetch >= ho->charged);
-	sc->q.u_fetch -= ho->charged;
-	ho->charged = 0;
 	hogan_flag_clear(ho, HO_F_REFUSED);
-	hogan_unsaved_gauges_locked(sc);
 	return 1;
 }
 
@@ -3800,10 +3771,11 @@ static void *hogan_writer(void *priv)
  *
  * An object not saved leaves the unsaved bytes in two steps when it is
  * slimmed first: a slim frees the body but not the object's own storage,
- * keep bytes, which go at the free. A reservation still held at a free
- * means the fetch freed its own object, as Vinyl does to replace a failed
- * fetch that was not streamed with an error response; nothing else gives
- * it back on that path. */
+ * keep bytes, which go at the free. The mark of an object created while
+ * saves were stopped, still there at a free, means the fetch freed its own
+ * object, as Vinyl does to replace a failed fetch that was not streamed
+ * with an error response; nothing else counts it as dropped on that
+ * path. */
 static int hogan_q_detach(struct hogan_sc *sc, struct objcore *oc, struct hogan_obj *ho, int nuked,
     int slim, uint64_t keep)
 {
@@ -3852,7 +3824,7 @@ static int hogan_q_detach(struct hogan_sc *sc, struct objcore *oc, struct hogan_
 			hogan_flag_clear(ho, HO_F_UNSAVED);
 		hogan_unsaved_gauges_locked(sc);
 	}
-	if (!slim && hogan_unrefuse_locked(sc, ho))
+	if (!slim && hogan_unrefuse_locked(ho))
 		HSTAT_ADD(sc, c_unsaved_dropped, 1);
 	PTOK(pthread_mutex_unlock(&sc->q.mtx));
 	if (r != NULL)
@@ -4264,23 +4236,10 @@ static __thread struct {
 	int		      unsaved;
 } hogan_admit;
 
-/* The RAM of the object this thread is fetching while saves are stopped,
- * so that hogan_getspace() need not walk a long body for every chunk.
- * Only the fetch thread adds chunks, and hogan_stub_new() starts it over
- * for each new object; one that does not match is summed again. */
-static __thread struct {
-	const struct objcore *oc;
-	uint64_t	      ram;
-} hogan_grow;
-
-/* Admit an object created while saves are stopped, in RAM that hogan's
- * eviction cannot move to disk. Its estimate is reserved first, under q_mtx
- * with the check, so that concurrent fetches cannot all get in under the
- * hard limit. The reservation is in RAM bytes, records plus the object's own
- * storage, so that a body with a Content-Length stays within it as it
- * arrives and cannot fail for a few bytes of difference at the limit.
- * Over it, Vinyl stores the object in Transient storage with its TTL cut
- * to shortlived, as for any refusal.
+/* Create an object while saves are stopped, in RAM where hogan's eviction
+ * can only remove it from the cache. With no RAM to be had that way, Vinyl
+ * stores it in Transient storage with its TTL cut to shortlived, as for
+ * any refusal.
  *
  * Nothing is nuked for it: strangelove at 0 makes SML's loop give up
  * instead. What Vinyl's LRU nukes first is mostly stubs, so the nuke would
@@ -4288,36 +4247,20 @@ static __thread struct {
  * free no RAM. LRU_NukeOne() decrements strangelove even when it refuses,
  * so it is restored rather than left at what SML made of it. */
 static int hogan_allocobj_unsaved(struct worker *wrk, const struct stevedore *stv,
-    struct hogan_sc *sc, struct objcore *oc, unsigned wsl, uint64_t bytes)
+    struct hogan_sc *sc, struct objcore *oc, unsigned wsl)
 {
 	int ok, sl;
-
-	bytes += sizeof(struct object) + PRNDUP(wsl);
-	PTOK(pthread_mutex_lock(&sc->q.mtx));
-	if (sc->q.u_bytes + sc->q.u_fetch + bytes > sc->cfg.unsaved_max) {
-		PTOK(pthread_mutex_unlock(&sc->q.mtx));
-		HSTAT_ADD(sc, c_unsaved_transient, 1);
-		return 0;
-	}
-	sc->q.u_fetch += bytes;
-	hogan_unsaved_gauges_locked(sc);
-	PTOK(pthread_mutex_unlock(&sc->q.mtx));
 
 	sl = wrk->strangelove;
 	wrk->strangelove = 0;
 	ok = SML_allocobj(wrk, stv, oc, wsl);
 	wrk->strangelove = sl;
 	if (!ok) {
-		PTOK(pthread_mutex_lock(&sc->q.mtx));
-		assert(sc->q.u_fetch >= bytes);
-		sc->q.u_fetch -= bytes;
-		hogan_unsaved_gauges_locked(sc);
-		PTOK(pthread_mutex_unlock(&sc->q.mtx));
 		HSTAT_ADD(sc, c_unsaved_transient, 1);
 		return 0;
 	}
 	hogan_admit.oc = oc;
-	hogan_admit.bytes = bytes;
+	hogan_admit.bytes = 0;
 	hogan_admit.unsaved = 1;
 	return 1;
 }
@@ -4337,7 +4280,7 @@ static int v_matchproto_(storage_allocobj_f) hogan_allocobj(
 {
 	struct hogan_sc *sc;
 	struct busyobj	*bo;
-	uint64_t	 bytes, n, live, floor;
+	uint64_t	 bytes, n, live;
 	ssize_t		 cl = -1;
 	int		 obj_over, disk_over;
 
@@ -4356,18 +4299,10 @@ static int v_matchproto_(storage_allocobj_f) hogan_allocobj(
 	CHECK_OBJ_ORNULL(bo, BUSYOBJ_MAGIC);
 	if (bo != NULL && bo->fetch_objcore == oc)
 		cl = http_GetContentLength(bo->beresp);
-	/* The average is 0 until a fetch has finished since the start, and
-	 * an object created during a stop would then reserve nothing. The
-	 * floor is the headers and one chunk; the body's growth is counted
-	 * as it comes (hogan_getspace()). */
-	if (cl >= 0) {
+	if (cl >= 0)
 		bytes = hogan_rec_bytes((uint64_t)cl, 0, wsl);
-	} else {
+	else
 		bytes = __atomic_load_n(&sc->disk.avg_bytes, __ATOMIC_RELAXED);
-		floor = hogan_rec_bytes(cache_param->fetch_chunksize, 0, wsl);
-		if (bytes < floor)
-			bytes = floor;
-	}
 
 	/* Refused before it takes any RAM, so the fetch's vbf_allocobj()
 	 * stores it in Transient storage with its TTL cut to shortlived and
@@ -4377,26 +4312,14 @@ static int v_matchproto_(storage_allocobj_f) hogan_allocobj(
 		return 0;
 	}
 	/* After the stop's warning nothing new is saved (hogan_bocdone()),
-	 * so a new object is admitted like one created while saves are
-	 * stopped: into reserved, bounded RAM for which nothing is nuked, or
-	 * into Transient storage. Admitted the usual way it would stay where
-	 * eviction cannot move it to disk, the RAM size would fill with such
-	 * objects within seconds of a stop under misses, and every later
-	 * allocation would have to remove one of them or make Vinyl nuke
-	 * saved objects, whose deletes the clean stop then writes. Ahead of
-	 * the disk= check, whose last resort nukes.
-	 *
-	 * Without a Content-Length it goes to Transient at once: admitted on
-	 * an estimate, its body could outgrow the limit and fail the fetch
-	 * (hogan_getspace()), and while saves are stopped for disk= that is
-	 * the price of a full disk, but a stop is routine. */
+	 * so a new object is created like one created while saves are
+	 * stopped, with nothing nuked for it. Admitted the usual way, its
+	 * allocations would make Vinyl nuke saved objects, whose deletes the
+	 * clean stop then writes, and free no RAM. Ahead of the disk= check,
+	 * whose last resort nukes. */
 	if (hogan_closing(sc)) {
 		HSTAT_ADD(sc, c_stop_unsaved, 1);
-		if (cl < 0) {
-			HSTAT_ADD(sc, c_unsaved_transient, 1);
-			return 0;
-		}
-		return hogan_allocobj_unsaved(wrk, stv, sc, oc, wsl, bytes);
+		return hogan_allocobj_unsaved(wrk, stv, sc, oc, wsl);
 	}
 	if (hogan_disk_full(sc, bytes)) {
 		HSTAT_ADD(sc, c_disk_full, 1);
@@ -4423,7 +4346,7 @@ static int v_matchproto_(storage_allocobj_f) hogan_allocobj(
 			HSTAT_ADD(sc, c_cap_nuke_stuck, 1);
 			__atomic_add_fetch(&sc->disk.stuck_bytes, live / n, __ATOMIC_RELAXED);
 		}
-		return hogan_allocobj_unsaved(wrk, stv, sc, oc, wsl, bytes);
+		return hogan_allocobj_unsaved(wrk, stv, sc, oc, wsl);
 	}
 	if (!SML_allocobj(wrk, stv, oc, wsl))
 		return 0;
@@ -4498,11 +4421,6 @@ static void hogan_stub_new(struct objcore *oc)
 			/* Without a hogan_obj the object cannot be told
 			 * apart from one to save, so its body may make SML
 			 * nuke after all. */
-			PTOK(pthread_mutex_lock(&sc->q.mtx));
-			assert(sc->q.u_fetch >= bytes);
-			sc->q.u_fetch -= bytes;
-			hogan_unsaved_gauges_locked(sc);
-			PTOK(pthread_mutex_unlock(&sc->q.mtx));
 			HSTAT_ADD(sc, c_unsaved_dropped, 1);
 		} else if (admitted) {
 			HSTAT_SUB(sc, g_objects, 1);
@@ -4510,12 +4428,9 @@ static void hogan_stub_new(struct objcore *oc)
 		}
 		return;
 	}
-	if (unsaved) {
+	if (unsaved)
 		hogan_flag_set(ho, HO_F_UNCOUNTED | HO_F_REFUSED);
-		AN(o->objstore);
-		hogan_grow.oc = oc;
-		hogan_grow.ram = o->objstore->space;
-	} else if (!admitted)
+	else if (!admitted)
 		HSTAT_ADD(sc, g_objects, 1);
 	ho->charged = bytes;
 	ho->magic = HOGAN_OBJ_MAGIC;
@@ -4549,12 +4464,6 @@ static void hogan_stub_new(struct objcore *oc)
 		free(ho);
 		free(res);
 		if (unsaved) {
-			PTOK(pthread_mutex_lock(&sc->q.mtx));
-			assert(sc->q.u_fetch >= bytes);
-			sc->q.u_fetch -= bytes;
-			hogan_unsaved_gauges_locked(sc);
-			PTOK(pthread_mutex_unlock(&sc->q.mtx));
-			hogan_grow.oc = NULL;
 			HSTAT_ADD(sc, c_unsaved_dropped, 1);
 		} else if (admitted) {
 			HSTAT_SUB(sc, g_objects, 1);
@@ -4578,132 +4487,56 @@ static void hogan_stub_new(struct objcore *oc)
 	oc->stobj->priv2 = (uintptr_t)ho;
 }
 
-/* Body storage for an object created while saves are stopped. Its
- * reservation grows with the body, so a body without a Content-Length,
- * admitted on an estimate, is still held to the hard limit: one that would
- * pass it fails its fetch (c_unsaved_fail). Letting it grow until RAM ran
- * out would leave the fetches of objects to be saved without room, and
- * those make Vinyl nuke saved objects. As in hogan_allocobj_unsaved(), SML
- * may not nuke for it either; hogan_alloc() can still evict saved bodies,
+/* Body storage for an object that will not be saved: one created while
+ * saves are stopped, or one created before the stop's warning and still
+ * fetched after it. SML may not nuke for it, for the reason given at
+ * hogan_allocobj_unsaved(); hogan_alloc() can still evict saved bodies,
  * which are on disk, and remove finished objects that were not saved.
- *
- * The reservation is made for the most SML may allocate before calling it,
- * under q_mtx with the check, and brought down to what it did allocate
- * afterwards: SML halves the size when RAM is short. q_mtx is not held
- * across the allocation, which may evict. Every other object goes straight
- * to SML. */
+ * Every other object goes straight to SML. */
 static int v_matchproto_(objgetspace_f)
     hogan_getspace(struct worker *wrk, struct objcore *oc, ssize_t *sz, uint8_t **ptr)
 {
-	struct hogan_sc	 *sc;
-	struct hogan_obj *ho;
-	struct object	 *o;
-	struct storage	 *st, *st2;
-	uint64_t	  want, need, add, before;
-	int		  r, sl;
+	struct hogan_sc *sc;
+	int		 refused, r, sl;
 
 	if (oc->stobj->priv2 == 0)
 		return SML_methods.objgetspace(wrk, oc, sz, ptr);
-	ho = hogan_ho(oc);
 	sc = hogan_sc_of(oc);
-	if (!(hogan_flags(ho) & HO_F_REFUSED)) {
-		if (!hogan_closing(sc))
-			return SML_methods.objgetspace(wrk, oc, sz, ptr);
-		/* Created before the stop's warning and still fetched after
-		 * it: it will not be saved either, so its body may evict
-		 * saved bodies but nukes nothing. It holds no reservation,
-		 * and there are no more of these than fetches were running
-		 * when the warning came. */
-		sl = wrk->strangelove;
-		wrk->strangelove = 0;
-		r = SML_methods.objgetspace(wrk, oc, sz, ptr);
-		wrk->strangelove = sl;
-		if (!r)
-			HSTAT_ADD(sc, c_stop_fetch_fail, 1);
-		return r;
-	}
-	CAST_OBJ_NOTNULL(o, oc->stobj->priv, OBJECT_MAGIC);
-	st = VTAILQ_FIRST(&o->list);
-	if (st != NULL && st->len < st->space)
+	refused = (hogan_flags(hogan_ho(oc)) & HO_F_REFUSED) != 0;
+	if (!refused && !hogan_closing(sc))
 		return SML_methods.objgetspace(wrk, oc, sz, ptr);
-
-	want = *sz > 0 ? (uint64_t)*sz : (uint64_t)cache_param->fetch_chunksize;
-	if (want > cache_param->fetch_maxchunksize)
-		want = cache_param->fetch_maxchunksize;
-	if (hogan_grow.oc != oc) {
-		hogan_grow.oc = oc;
-		hogan_grow.ram = o->objstore->space;
-		VTAILQ_FOREACH (st2, &o->list, list)
-			hogan_grow.ram += st2->space;
-		if (o->aa_esidata != NULL)
-			hogan_grow.ram += o->aa_esidata->space;
-	}
-	need = hogan_grow.ram + want;
-
-	PTOK(pthread_mutex_lock(&sc->q.mtx));
-	before = ho->charged;
-	add = need > before ? need - before : 0;
-	if (add > 0 && sc->q.u_bytes + sc->q.u_fetch + add > sc->cfg.unsaved_max) {
-		PTOK(pthread_mutex_unlock(&sc->q.mtx));
-		HSTAT_ADD(sc, c_unsaved_fail, 1);
-		return 0;
-	}
-	sc->q.u_fetch += add;
-	ho->charged += add;
-	hogan_unsaved_gauges_locked(sc);
-	PTOK(pthread_mutex_unlock(&sc->q.mtx));
-
 	sl = wrk->strangelove;
 	wrk->strangelove = 0;
 	r = SML_methods.objgetspace(wrk, oc, sz, ptr);
 	wrk->strangelove = sl;
-	st2 = VTAILQ_FIRST(&o->list);
-	if (r && st2 != st)
-		hogan_grow.ram += st2->space;
-
-	need = hogan_grow.ram > before ? hogan_grow.ram : before;
-	PTOK(pthread_mutex_lock(&sc->q.mtx));
-	assert(ho->charged >= need);
-	sc->q.u_fetch -= ho->charged - need;
-	ho->charged = need;
-	hogan_unsaved_gauges_locked(sc);
-	PTOK(pthread_mutex_unlock(&sc->q.mtx));
-	if (!r)
+	if (!r && refused)
 		HSTAT_ADD(sc, c_unsaved_fail, 1);
+	else if (!r)
+		HSTAT_ADD(sc, c_stop_fetch_fail, 1);
 	return r;
 }
 
-/* ESI data for an object created while saves are stopped. It is the one
- * attribute SML allocates storage for, with nukes allowed.
+/* ESI data for an object that will not be saved, as for hogan_getspace().
+ * It is the one attribute SML allocates storage for, with nukes allowed.
  *
- * It is tried first with no nukes, for the reason given at
- * hogan_allocobj_unsaved(), and then once with them: a 304 copies the
- * stale object's ESI data and asserts that the copy succeeds, so failing
- * it would panic the child, where stock Vinyl nukes for it. ESI data is
- * small and few objects have it, so this does not let bodies not saved
- * push out saved objects.
- *
- * It is charged once allocated, without the hard limit check, like an
- * object found unsaved at the end of its fetch: refusing it would fail the
- * fetch or the 304 for a few bytes. The charge goes into ho->charged, so
- * whatever gives back the reservation gives it back too, and into
- * hogan_grow, so that a later chunk is not reserved against it. */
+ * It is tried first with no nukes, and then once with them: a 304 copies
+ * the stale object's ESI data and asserts that the copy succeeds, so
+ * failing it would panic the child, where stock Vinyl nukes for it. ESI
+ * data is small and few objects have it, so this does not let bodies not
+ * saved push out saved objects. */
 static void *hogan_setattr_esi_unsaved(
     struct worker *wrk, struct hogan_sc *sc, struct objcore *oc, ssize_t len, const void *ptr)
 {
-	struct hogan_obj *ho;
-	struct object	 *o;
-	void		 *r;
-	uint64_t	  add;
-	int		  sl, had;
+	struct object *o;
+	void	      *r;
+	int	       sl;
 
-	ho = hogan_ho(oc);
+	(void)sc;
 	CAST_OBJ_NOTNULL(o, oc->stobj->priv, OBJECT_MAGIC);
-	had = o->aa_esidata != NULL;
 	sl = wrk->strangelove;
 	wrk->strangelove = 0;
 #ifdef HOGAN_DEBUG
-	if (sc->test_esi_nuke && !had)
+	if (sc->test_esi_nuke && o->aa_esidata == NULL)
 		r = NULL;
 	else
 #endif
@@ -4711,17 +4544,6 @@ static void *hogan_setattr_esi_unsaved(
 	wrk->strangelove = sl;
 	if (r == NULL)
 		r = SML_methods.objsetattr(wrk, oc, OA_ESIDATA, len, ptr);
-	if (r == NULL || had)
-		return r;
-	CHECK_OBJ_NOTNULL(o->aa_esidata, STORAGE_MAGIC);
-	add = o->aa_esidata->space;
-	if (hogan_grow.oc == oc)
-		hogan_grow.ram += add;
-	PTOK(pthread_mutex_lock(&sc->q.mtx));
-	sc->q.u_fetch += add;
-	ho->charged += add;
-	hogan_unsaved_gauges_locked(sc);
-	PTOK(pthread_mutex_unlock(&sc->q.mtx));
 	return r;
 }
 
@@ -4729,24 +4551,14 @@ static void *hogan_setattr_esi_unsaved(
 static void *v_matchproto_(objsetattr_f) hogan_setattr(
     struct worker *wrk, struct objcore *oc, enum obj_attr attr, ssize_t len, const void *ptr)
 {
-	void *r;
-	int   sl;
+	struct hogan_sc *sc;
+	void		*r;
 
-	if (attr == OA_ESIDATA && oc->stobj->priv2 != 0 &&
-	    (hogan_flags(hogan_ho(oc)) & HO_F_REFUSED))
-		r = hogan_setattr_esi_unsaved(wrk, hogan_sc_of(oc), oc, len, ptr);
-	else if (attr == OA_ESIDATA && oc->stobj->priv2 != 0 && hogan_closing(hogan_sc_of(oc))) {
-		/* Created before the stop's warning: tried without nukes
-		 * first and then with them, for the reasons given at
-		 * hogan_setattr_esi_unsaved(). It holds no reservation to
-		 * charge. */
-		sl = wrk->strangelove;
-		wrk->strangelove = 0;
-		r = SML_methods.objsetattr(wrk, oc, attr, len, ptr);
-		wrk->strangelove = sl;
-		if (r == NULL)
-			r = SML_methods.objsetattr(wrk, oc, attr, len, ptr);
-	} else
+	sc = oc->stobj->priv2 != 0 ? hogan_sc_of(oc) : NULL;
+	if (attr == OA_ESIDATA && sc != NULL &&
+	    ((hogan_flags(hogan_ho(oc)) & HO_F_REFUSED) || hogan_closing(sc)))
+		r = hogan_setattr_esi_unsaved(wrk, sc, oc, len, ptr);
+	else
 		r = SML_methods.objsetattr(wrk, oc, attr, len, ptr);
 	if (oc->stobj->priv2 != 0) {
 		/* The stub's copies would go stale. */
@@ -4900,81 +4712,19 @@ static uint64_t hogan_obj_ram(const struct object *o)
 	return ram;
 }
 
-/*--------------------------------------------------------------------
- * A TTL cut can be lost to the expiry thread. exp_inbox() reads the
- * timers and stores timer_when outside any lock, and EXP_Rearm() writes
- * the timers and then mails a move only if timer_when is already stored
- * and later than the new time. If the expiry thread reads the old TTL
- * before the cut is written, and EXP_Rearm() reads timer_when before the
- * expiry thread stores it, the object keeps its old time. Neither side
- * orders its write before its read, so each needs a full fence before it
- * checks: then at least one of hogan_unsaved_cut() and the OEV_TTLCHG
- * that follows the store sees the other's write, and mails the move. Both
- * seeing it only mails twice. EXP_Rearm() with NAN timers changes nothing
- * and mails a move when the stored time is too late.
- */
-static void hogan_recut(struct hogan_sc *sc, struct objcore *oc)
-{
-	vtim_real stored;
-
-	__atomic_thread_fence(__ATOMIC_SEQ_CST);
-	__atomic_load(&oc->timer_when, &stored, __ATOMIC_RELAXED);
-	if (stored == 0 || !(EXP_WHEN(oc) < stored))
-		return;
-	EXP_Rearm(oc, VTIM_real(), NAN, NAN, NAN);
-	HSTAT_ADD(sc, c_unsaved_recut, 1);
-}
-
-/* A finished object hogan does not save, within the keep budget. It is in
- * hogan's RAM, where hogan's eviction cannot move it to disk, so its life
- * is cut to shortlived from now, with no grace or keep. Measured from now
- * rather than from t_origin, as Vinyl does for Transient: the budget bounds
- * the RAM, and a response that arrived with an Age would otherwise miss on
- * its next request. Returns 0 if the object has expired already.
- *
- * Done from hogan_bocdone(), whose caller, HSH_DerefBoc(), holds a
- * reference and has dropped oh->mtx, which EXP_Rearm() may take. The
- * writer, which finds out that a batch cannot be written, holds neither a
- * reference to the objcore nor a safe way to get one, so objects in a
- * failing batch stay until it is written; they are at most queue= bytes.
- *
- * The cut usually comes just after the fetch's EXP_Insert(), and can race
- * the expiry thread's first time for the object; hogan_recut() is the
- * other half of the remedy. If the time was already stored before the
- * cut, EXP_Rearm() compared against it and mailed a move itself. */
-static int hogan_unsaved_cut(struct objcore *oc)
-{
-	vtim_real now, stored;
-	vtim_dur  ttl;
-
-	now = VTIM_real();
-	ttl = oc->t_origin + oc->ttl - now;
-	if (ttl <= 0)
-		return 0;
-	if (ttl > cache_param->shortlived)
-		ttl = cache_param->shortlived;
-	__atomic_load(&oc->timer_when, &stored, __ATOMIC_RELAXED);
-	EXP_Rearm(oc, now, ttl, 0, 0);
-	if (stored == 0)
-		hogan_recut(hogan_sc_of(oc), oc);
-	return 1;
-}
-
 /* Queue the save; the writer does the I/O. No objcore reference is taken:
  * objfree and slim take the object back out of the queue before its memory
  * goes. Vinyl calls this without oh->mtx (HSH_DerefBoc() unlocks first), so
  * waiting for room here blocks no other lookup.
  *
- * An object created while saves were stopped keeps its reservation until
- * its save is queued, it becomes a finished object not saved, or it is
- * given up, each under q_mtx: released any earlier, a long wait for the
- * queue would let other fetches take its room. It counts in g_objects only
- * once queued, after every way out, so nothing has to take it out again.
+ * An object created while saves were stopped keeps its mark until its
+ * save is queued, it becomes a finished object not saved, or it is given
+ * up, each under q_mtx. It counts in g_objects only once queued, after
+ * every way out, so nothing has to take it out again.
  *
- * Expiring an object not saved uses HSH_Kill() rather than a TTL of 0:
- * EXP_Rearm() keeps it findable until the expiry thread gets to it, while
- * a kill marks it dying at once, so no lookup finds it. Nothing here may
- * nuke: on a client's thread, strangelove is the Vary counter. */
+ * An object not saved keeps its own TTL and is listed for
+ * hogan_evict_unsaved(). Nothing here may nuke: on a client's thread,
+ * strangelove is the Vary counter. */
 static void v_matchproto_(objbocdone_f)
     hogan_bocdone(struct worker *wrk, struct objcore *oc, struct boc *boc)
 {
@@ -4985,7 +4735,7 @@ static void v_matchproto_(objbocdone_f)
 	struct object	 *o = NULL;
 	struct storage	 *st;
 	uint64_t	  len = 0, bytes, avg;
-	int		  waited = 0, unsaved = 0, refused, keep = 0, wake;
+	int		  waited = 0, unsaved = 0, refused, wake;
 
 	SML_methods.objbocdone(wrk, oc, boc);
 
@@ -5022,10 +4772,8 @@ static void v_matchproto_(objbocdone_f)
 	if (oc->objhead == NULL)
 		goto nosave;
 	CAST_OBJ_NOTNULL(o, oc->stobj->priv, OBJECT_MAGIC);
-	/* After the stop's warning: not saved, and so charged, cut to
-	 * shortlived or expired like any object not saved. Left as it is, it
-	 * would stay in RAM for its whole TTL where eviction cannot reach
-	 * it. */
+	/* After the stop's warning: not saved, and so charged and listed like
+	 * any object not saved, where hogan_evict_unsaved() can reach it. */
 	if (hogan_closing(sc)) {
 		unsaved = 1;
 		goto nosave;
@@ -5136,7 +4884,7 @@ static void v_matchproto_(objbocdone_f)
 	/* Saves resumed before the fetch ended. Nothing is nuked for it: a
 	 * cap it takes over is won back by later new objects (c_cap_over). */
 	if (refused) {
-		AN(hogan_unrefuse_locked(sc, ho));
+		AN(hogan_unrefuse_locked(ho));
 		hogan_flag_clear(ho, HO_F_UNCOUNTED);
 		HSTAT_ADD(sc, g_objects, 1);
 		HSTAT_ADD(sc, c_unsaved_resumed, 1);
@@ -5159,20 +4907,18 @@ static void v_matchproto_(objbocdone_f)
 nosave:
 	/* What allocobj expected to save is not coming. A restored object
 	 * that a lookup reloaded before this ran is already saved, and is
-	 * left as it is. The keep decision is taken under q_mtx with the
-	 * charge, so it reflects this object's bytes and no later ones. */
+	 * left as it is. */
 	PTOK(pthread_mutex_lock(&sc->q.mtx));
 	if (unsaved && ho->qstate == HQ_NONE) {
-		(void)hogan_unrefuse_locked(sc, ho);
+		(void)hogan_unrefuse_locked(ho);
 		hogan_uncount_locked(sc, ho, 0);
 		ho->charged = hogan_obj_ram(o);
 		hogan_flag_set(ho, HO_F_UNSAVED);
 		sc->q.u_bytes += ho->charged;
 		hogan_unsaved_gauges_locked(sc);
-		keep = sc->q.u_bytes <= sc->cfg.unsaved_keep;
 	} else {
 		unsaved = 0;
-		if (hogan_unrefuse_locked(sc, ho))
+		if (hogan_unrefuse_locked(ho))
 			HSTAT_ADD(sc, c_unsaved_dropped, 1);
 		if (ho->qstate == HQ_NONE)
 			hogan_charge_locked(sc, ho, 0);
@@ -5180,9 +4926,9 @@ nosave:
 	PTOK(pthread_mutex_unlock(&sc->q.mtx));
 	if (!unsaved)
 		return;
-	/* Whatever becomes of it below, until it is freed it holds RAM that
-	 * only hogan_evict_unsaved() can win back. Never listed before: the
-	 * writer and a reload list saved objects only. */
+	/* Until it is freed it holds RAM that only hogan_evict_unsaved() can
+	 * win back. Never listed before: the writer and a reload list saved
+	 * objects only. */
 	PTOK(pthread_mutex_lock(&sc->res_mtx));
 	res = hogan_res_of(oc);
 	AN(res);
@@ -5193,17 +4939,7 @@ nosave:
 	PTOK(pthread_mutex_unlock(&sc->res_mtx));
 	if (!refused)
 		HSTAT_ADD(sc, c_unsaved_at_end, 1);
-	if (keep && hogan_unsaved_cut(oc)) {
-		HSTAT_ADD(sc, c_unsaved_kept, 1);
-	} else {
-		/* Before the kill, so that whoever sees the object dying for
-		 * this sees the mark too (hogan_tag_stale()). Not when
-		 * something else has killed it already. */
-		if (!(oc->flags & OC_F_DYING))
-			__atomic_store_n(&ho->saved_hash, HOGAN_UNSAVED_EXPIRED, __ATOMIC_RELEASE);
-		HSH_Kill(oc);
-		HSTAT_ADD(sc, c_unsaved_expired, 1);
-	}
+	HSTAT_ADD(sc, c_unsaved_kept, 1);
 }
 
 /* Deletes the records of a freed object whose save reached a batch. No
@@ -5425,6 +5161,7 @@ static void v_matchproto_(obj_event_f)
 	int		      valid, wake;
 
 	(void)wrk;
+	(void)ev;
 	CAST_OBJ_NOTNULL(sc, priv, HOGAN_SC_MAGIC);
 	CHECK_OBJ_NOTNULL(oc, OBJCORE_MAGIC);
 	if (oc->stobj->stevedore != sc->stv || oc->stobj->priv2 == 0)
@@ -5432,14 +5169,6 @@ static void v_matchproto_(obj_event_f)
 	ho = hogan_ho(oc);
 	if (oc->objhead == NULL)
 		return;
-	/* OEV_BANCHG can come under oh->mtx, which EXP_Rearm() may take. The
-	 * flag is set before the cut, so after the fence it is seen whenever
-	 * the cut is. */
-	if (ev == OEV_TTLCHG) {
-		__atomic_thread_fence(__ATOMIC_SEQ_CST);
-		if (hogan_flags(ho) & HO_F_UNSAVED)
-			hogan_recut(sc, oc);
-	}
 	ms = &sc->meta_stripes[ho->id % HOGAN_STRIPES];
 	/* Not saved, or saved but not yet copied: the writer reads the
 	 * objcore when it copies, so there is nothing to add. SAVED_VALID is
@@ -7864,14 +7593,6 @@ static void v_matchproto_(storage_init_f)
 		if (sc->cfg.q_cap > 64 << 20)
 			sc->cfg.q_cap = 64 << 20;
 	}
-	/* A fixed share, queue='s default, so that with that default any
-	 * object small enough to save can be kept while saves are stopped.
-	 * With the hard limit reached, a full queue and a batch being written
-	 * still leave about half of the RAM size for saved bodies and the
-	 * fetches of objects to save. */
-	if (sc->cfg.unsaved_keep == 0)
-		sc->cfg.unsaved_keep = sc->cfg.mem_max / 8;
-	sc->cfg.unsaved_max = 2 * sc->cfg.unsaved_keep;
 	/* Large memtables cut compaction work several times over, but the
 	 * write buffers hold recent bodies in RAM outside the -s budget, so
 	 * they scale with it: a fixed 256M next to a 256M budget would serve

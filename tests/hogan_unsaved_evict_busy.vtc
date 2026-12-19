@@ -1,8 +1,7 @@
 vtest "hogan: an object not saved that a request holds is not removed to make room"
 
-# RAM 4M, saves stopped by a 56 MiB file, and test_unsaved=8M so that RAM
-# is what runs out. /a1 is fetched and is then a finished object not saved,
-# the oldest one. A second request for it is a hit and is held in
+# RAM 4M, and saves stopped by a 56 MiB file. /a1 is fetched and is then a
+# finished object not saved, the oldest one. A second request for it is a hit and is held in
 # vcl_deliver, before any of the body is sent, so it holds the object.
 #
 # /u1 to /u24 follow, 200000 bytes each: 25 objects are 5 MB, so the later
@@ -20,8 +19,7 @@ server s1 -repeat 26 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-p shortlived=120" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,4M,disk=64M,memtable=512K,queue=512K,test_unsaved=8M" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,4M,disk=64M,memtable=512K,queue=512K" \
 	-vcl+backend {
 	import vtc;
 

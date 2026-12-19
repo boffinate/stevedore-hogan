@@ -185,20 +185,12 @@ static int hogan_stale_unstubbed(const struct vrt_ctx *ctx, struct objcore *oc)
 	return hogan_stale_gap(ctx, oc, (flags & OC_F_DYING) != 0);
 }
 
-static inline int hogan_stale_dying(
-    const struct hogan_sc *sc, const struct objcore *oc, const struct hogan_obj *ho)
-{
-
-	return (oc->flags & OC_F_DYING) != 0 && !(hogan_closing(sc) && hogan_unsaved_expired(ho));
-}
-
 static int hogan_stale_finish(const struct vrt_ctx *ctx, struct hogan_sc *sc, struct objcore *oc,
-    const struct hogan_obj *ho, struct objcore **held, uint64_t id, uint64_t counter,
-    enum hogan_tag_verdict tv, int uncertain)
+    struct objcore **held, uint64_t id, uint64_t counter, enum hogan_tag_verdict tv, int uncertain)
 {
 	int stale;
 
-	stale = (tv != HTG_FRESH) || hogan_stale_dying(sc, oc, ho) || hogan_ho(oc)->id != id;
+	stale = (tv != HTG_FRESH) || (oc->flags & OC_F_DYING) || hogan_ho(oc)->id != id;
 	if (uncertain)
 		HSTAT_ADD(sc, c_tag_stale_uncertain, 1);
 	else if (tv == HTG_UNAVAILABLE)
@@ -269,17 +261,7 @@ int hogan_tag_stale(const struct vrt_ctx *ctx)
 	if (sc->cfg.tags_header == NULL)
 		return 0;
 	HSTAT_ADD(sc, c_tag_stale, 1);
-	/* A dying object is stale, except one that hogan_bocdone() expired
-	 * after the stop's warning because nothing is saved any more: its
-	 * content is as good as any, and the request that fetched it is
-	 * often still on its way here. Sent back, that request would fetch
-	 * again, have that object expired too, and end in a 503 after
-	 * max_restarts. Such an object goes on to the checks below, which
-	 * decide from its tags. One kept unsaved and dying for any other
-	 * reason, a purge among them, is stale like any other. A URL purge
-	 * that comes after hogan's own kill finds the object dying and
-	 * leaves no trace, so it is not seen here. */
-	if (hogan_stale_dying(sc, oc, ho))
+	if (oc->flags & OC_F_DYING)
 		return 1;
 	/* Take the extra lifetime reference before tags.view_mtx: publication can
 	 * reach that mutex while holding an object lock. */
@@ -374,8 +356,7 @@ int hogan_tag_stale(const struct vrt_ctx *ctx)
 			tv = hogan_tag_digests_check(
 			    sc, id, digests, res_n, &counter, NULL, &uncertain);
 			free(res_heap);
-			return hogan_stale_finish(
-			    ctx, sc, oc, ho, &held, id, counter, tv, uncertain);
+			return hogan_stale_finish(ctx, sc, oc, &held, id, counter, tv, uncertain);
 		}
 		want_n = 0;
 	} else {
@@ -388,7 +369,7 @@ int hogan_tag_stale(const struct vrt_ctx *ctx)
 		HSTAT_ADD(sc, c_tag_stale_resident, 1);
 		tv = hogan_tag_digests_check(sc, id, digests, res_n, &counter, NULL, &uncertain);
 		free(res_heap);
-		return hogan_stale_finish(ctx, sc, oc, ho, &held, id, counter, tv, uncertain);
+		return hogan_stale_finish(ctx, sc, oc, &held, id, counter, tv, uncertain);
 	}
 
 	hogan_key(id, key);
@@ -452,10 +433,10 @@ int hogan_tag_stale(const struct vrt_ctx *ctx)
 		tv = hogan_tag_digests_check(sc, id, digests, n, &counter, NULL, &uncertain);
 		/* Lazily cache parsed tag digests on live resident objects so later hits
 		 * skip cf_fixed reads; skip stubs and dying objects. */
-		if (tv == HTG_FRESH && !hogan_stale_dying(sc, oc, ho) && hogan_ho(oc)->id == id &&
+		if (tv == HTG_FRESH && !(oc->flags & OC_F_DYING) && hogan_ho(oc)->id == id &&
 		    !(hogan_flags(ho) & HO_F_STUB))
 			hogan_res_attach_digests(sc, oc, digests, n);
 		rocksdb_free(value);
-		return hogan_stale_finish(ctx, sc, oc, ho, &held, id, counter, tv, uncertain);
+		return hogan_stale_finish(ctx, sc, oc, &held, id, counter, tv, uncertain);
 	}
 }

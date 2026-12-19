@@ -62,7 +62,7 @@ Hogan writes new Vinyl bans right away under their own key. Full ban-list export
 If an ordinary RocksDB batch write fails:
 
 - The writer retries the same batch with exponential backoff from 1 ms to 1 s (`c_write_fail`, `g_write_failing`, `c_write_recover`).
-- While writes are failing, new saves that hit a full queue are refused (`c_persist_fail`) and fall back to the [unsaved-object budget](storage-limits.md#unsaved-objects-during-disk-pressure-or-shutdown).
+- While writes are failing, new saves that hit a full queue are refused (`c_persist_fail`), and the objects stay in RAM [unsaved](storage-limits.md#unsaved-objects-during-disk-pressure-or-shutdown).
 - Hogan does not reopen RocksDB automatically during a run. At shutdown, each pending batch gets one final attempt before being abandoned (marking the stop unclean).
 - Failed background flushes or compactions increment `c_rocksdb_bg_errors` and log the RocksDB `LOG` path.
 

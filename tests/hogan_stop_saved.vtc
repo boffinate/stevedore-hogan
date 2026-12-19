@@ -4,12 +4,12 @@ vtest "hogan: new objects after the warning of a stop delete no saved object"
 # with their bodies on disk. A request held at the origin then keeps the
 # stop waiting after its warning, and a client that was connected before
 # the stop asks for 40 new objects, 8 MB. Nothing is saved after the
-# warning. Admitted the usual way, those objects would fill the RAM size
-# where eviction cannot reach them, and Vinyl would nuke from the old end
-# of its LRU: the saved stubs, whose deletes the clean stop would then
-# write. Instead they are admitted like objects created while saves are
-# stopped. While the stop is still held: nothing nuked, nothing deleted,
-# RAM within its size. After the restart all 30 are restored and hit.
+# warning. Their allocations may not make Vinyl nuke from the old end of
+# its LRU: the saved stubs, whose deletes the clean stop would then write.
+# Instead they take more than a quarter of the RAM size, and make room with
+# saved bodies and with each other. While the stop is still held: nothing
+# nuked, nothing deleted, nothing sent to Transient storage, RAM within its
+# size. After the restart all 30 are restored and hit.
 
 shell {
 	python3 -I ${testdir}/hogan_stop_origin.py ${tmpdir}/origin.port \
@@ -94,10 +94,8 @@ shell {
 	test "$(stat HOGAN.hogan.c_unsaved_fail)" -eq 0
 	test "$(stat HOGAN.hogan.c_stop_fetch_fail)" -eq 0
 	test "$(stat HOGAN.hogan.g_bytes)" -le 4194304
-	# An eighth of the RAM size is kept and a quarter is the limit;
-	# real bytes are added at the end of a fetch and then compared, so
-	# the peak can pass the limit by one object.
-	test "$(stat HOGAN.hogan.g_unsaved_peak)" -le 1300000
+	test "$(stat HOGAN.hogan.c_unsaved_transient)" -eq 0
+	test "$(stat HOGAN.hogan.g_unsaved_peak)" -gt 1048576
 	test ! -e ${tmpdir}/hogan.db/hogan.open
 }
 

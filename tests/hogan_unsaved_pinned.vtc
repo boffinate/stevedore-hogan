@@ -1,10 +1,9 @@
 vtest "hogan: objects not saved held by their fetches do not make a fetch to save nuke"
 
-# RAM 4M, hard limit for objects not saved 1M. 30 saved objects of 100000
-# bytes fill most of RAM with bodies on disk, which hogan's eviction can
-# drop. A 56 MiB file stops saves, and four new objects of 200000 bytes are
-# fetched at once; the origin holds the last 10000 bytes of each, so their
-# bodies stay in RAM and cannot be dropped. Saves then resume, and a new
+# RAM 4M. 30 saved objects of 100000 bytes fill most of RAM with bodies on
+# disk, which hogan's eviction can drop. A 56 MiB file stops saves, and four
+# new objects of 200000 bytes are fetched at once; the origin holds the last
+# 10000 bytes of each, so their bodies stay in RAM and cannot be dropped. Saves then resume, and a new
 # object of 400000 bytes is fetched to be saved: it gets its RAM by
 # evicting saved bodies, not by Vinyl nuking saved objects. Then the four
 # finish, and are saved since saves have resumed.
@@ -15,6 +14,7 @@ server s1 -repeat 30 {
 } -start
 
 barrier b1 cond 5
+barrier b2 cond 5
 
 server s0 {
 	rxreq
@@ -72,26 +72,38 @@ shell {
 
 client c1 {
 	txreq -url "/p1"
-	rxresp
+	rxresphdrs
+	rxrespbody -max 190000
+	barrier b2 sync
+	rxrespbody
 	expect resp.bodylen == 200000
 } -start
 client c2 {
 	txreq -url "/p2"
-	rxresp
+	rxresphdrs
+	rxrespbody -max 190000
+	barrier b2 sync
+	rxrespbody
 	expect resp.bodylen == 200000
 } -start
 client c3 {
 	txreq -url "/p3"
-	rxresp
+	rxresphdrs
+	rxrespbody -max 190000
+	barrier b2 sync
+	rxrespbody
 	expect resp.bodylen == 200000
 } -start
 client c4 {
 	txreq -url "/p4"
-	rxresp
+	rxresphdrs
+	rxrespbody -max 190000
+	barrier b2 sync
+	rxrespbody
 	expect resp.bodylen == 200000
 } -start
 vinyl v1 -expect HOGAN.hogan.c_disk_full == 4
-vinyl v1 -expect HOGAN.hogan.g_unsaved_fetch_bytes > 800000
+barrier b2 sync
 
 shell {
 	rm ${tmpdir}/hogan.db/filler

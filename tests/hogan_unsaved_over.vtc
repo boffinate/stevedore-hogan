@@ -1,23 +1,28 @@
-vtest "hogan: objects not saved past the keep budget expire when their fetch ends"
+vtest "hogan: objects not saved are kept when they take more than a quarter of the RAM size"
 
-# RAM 4M, so the keep budget for finished objects not saved is 512K. A
-# 56 MiB file stops saves. Three objects of 200000 bytes are fetched one
-# after another: the first two are kept, and the third takes the finished
-# objects past the budget, so it is expired as its fetch ends. A request
-# for it again goes to the origin, while the first is still a hit. Nothing
-# is nuked and no fetch fails.
+# RAM 4M. A 56 MiB file stops saves. Six objects of 200000 bytes are
+# fetched one after another, 1.2 MB together, more than a quarter of the
+# RAM size. None is expired as its fetch ends and none goes to Transient
+# storage: each is a hit afterwards. Nothing is nuked and no fetch fails.
+# A purge frees them, and the unsaved gauges return to 0.
 
-server s1 {
-	loop 4 {
-		rxreq
-		txresp -bodylen 200000
-	}
+server s1 -repeat 6 {
+	rxreq
+	txresp -bodylen 200000
 } -start
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,4M,disk=64M,memtable=512K,queue=512K" \
 	-vcl+backend {
+	sub vcl_recv {
+		if (req.method == "PURGE") {
+			return (purge);
+		}
+	}
+	sub vcl_backend_fetch {
+		set bereq.http.Connection = "close";
+	}
 	sub vcl_backend_response {
 		set beresp.ttl = 1h;
 		set beresp.http.X-Obj = bereq.url;
@@ -36,34 +41,23 @@ shell {
 	exit 1
 }
 
-client c1 {
-	txreq -url "/1"
-	rxresp
-	expect resp.bodylen == 200000
-	txreq -url "/2"
-	rxresp
-	expect resp.bodylen == 200000
-	txreq -url "/3"
-	rxresp
-	expect resp.bodylen == 200000
-} -run
-vinyl v1 -expect HOGAN.hogan.c_disk_full == 3
-vinyl v1 -expect HOGAN.hogan.c_unsaved_kept == 2
-vinyl v1 -expect HOGAN.hogan.c_unsaved_expired == 1
-
-client c1 {
-	txreq -url "/3"
-	rxresp
-	expect resp.bodylen == 200000
-	expect resp.http.X-Vinyl !~ " "
-	txreq -url "/1"
-	rxresp
-	expect resp.bodylen == 200000
-	expect resp.http.X-Vinyl ~ " "
-} -run
-vinyl v1 -expect MAIN.backend_req == 4
+shell -exit 0 -expect "6 requests, 0 hits, 0 errors" {
+	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} "" 1 6 200000 miss
+}
+shell -exit 0 -expect "6 requests, 6 hits, 0 errors" {
+	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} "" 1 6 200000 hit
+}
+vinyl v1 -expect MAIN.backend_req == 6
+vinyl v1 -expect MAIN.n_expired == 0
+vinyl v1 -expect HOGAN.hogan.c_disk_full == 6
+vinyl v1 -expect HOGAN.hogan.c_unsaved_kept == 6
+vinyl v1 -expect HOGAN.hogan.g_unsaved_bytes > 1200000
 vinyl v1 -expect MAIN.n_lru_nuked == 0
 vinyl v1 -expect MAIN.fetch_failed == 0
 vinyl v1 -expect HOGAN.hogan.c_unsaved_fail == 0
+vinyl v1 -expect HOGAN.hogan.c_unsaved_evict == 0
 vinyl v1 -expect SMA.Transient.c_req == 0
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} "" 1 6 0 purge
+}
 shell {sh ${testdir}/hogan_unsaved_check.sh ${v1_name} wait}

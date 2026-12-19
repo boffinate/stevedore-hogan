@@ -1,18 +1,18 @@
-vtest "hogan: the budget for objects not saved is given back on every way out"
+vtest "hogan: the RAM counted for objects not saved is given back on every way out"
 
-# While a 26 MiB file stops saves, each object here is created unsaved, and
-# what it holds must leave g_unsaved_bytes or g_unsaved_fetch_bytes:
+# While a 26 MiB file stops saves, each object here is created unsaved.
+# What a finished one holds must leave g_unsaved_bytes, and each must have
+# one outcome:
 #
-# - /e when it expires, shortlived (8 s) after its fetch;
+# - /e when it expires, at its own TTL of 3 s;
 # - /p when it is purged;
 # - /f when its fetch fails mid-body while streamed: the end of the fetch
-#   gives its reservation back without a keep decision;
+#   counts it dropped, as the object is neither saved nor kept;
 # - /n when its fetch fails mid-body without streaming: Vinyl frees the
 #   object while the fetch still holds it, to store the error response,
-#   and the free is what gives the reservation back.
+#   and the free counts it dropped.
 #
-# v2 has objects=1, test_free_delay=3 s and a shortlived long enough that
-# /u cannot expire before it is nuked. /u is kept unsaved, then saves
+# v2 has objects=1 and test_free_delay=3 s. /u is kept unsaved, then saves
 # resume and two saved objects follow. The second takes the cache over the
 # cap, and Vinyl's LRU nuke picks /u, the oldest: the slim frees its body,
 # so only its own storage stays counted, and that goes at the free, 3 s
@@ -45,7 +45,7 @@ server s3 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-p shortlived=8" \
+	-arg "-p shortlived=1" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=32M,memtable=256K,queue=256K" \
 	-vcl+backend {
 	sub vcl_recv {
@@ -63,6 +63,10 @@ vinyl v1 -jail "-jnone" \
 	sub vcl_backend_response {
 		set beresp.ttl = 1h;
 		set beresp.http.X-Obj = bereq.url;
+		if (bereq.url == "/e") {
+			set beresp.ttl = 3s;
+			set beresp.grace = 0s;
+		}
 		if (bereq.url == "/n") {
 			set beresp.do_stream = false;
 		}
@@ -111,7 +115,6 @@ client c1 {
 } -run
 vinyl v1 -expect MAIN.fetch_failed == 1
 vinyl v1 -expect HOGAN.hogan.c_unsaved_dropped == 1
-vinyl v1 -expect HOGAN.hogan.g_unsaved_fetch_bytes == 0
 
 client c1 {
 	txreq -url "/n"
@@ -137,7 +140,6 @@ server s4 {
 
 vinyl v2 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-p shortlived=60" \
 	-arg "-shogan=hogan,${tmpdir}/hogan2.db,16M,disk=32M,memtable=256K,queue=256K,objects=1,test_free_delay=3000000" \
 	-vcl {
 	backend s4 { .host = "${s4_addr}"; .port = "${s4_port}"; }

@@ -92,7 +92,8 @@ shell {
 }
 
 # The newest are still there, read back from disk or RAM, apart from any
-# kept in RAM unsaved while saves were stopped, and that expired since.
+# kept in RAM unsaved while saves were stopped and removed since to make
+# room.
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} d 360 379 200000
 }

@@ -11,7 +11,7 @@ Start with the [project README](../README.md) for a quick overview and launch ex
 
 - [Building and installing](building.md): build with Docker, test against packaged Vinyl, and install the libraries.
 - [Memory sizing and disk reads](memory.md): budget RAM beyond the body limit, tune RocksDB buffers, and handle disk read failures.
-- [Object and disk limits](storage-limits.md): configure `objects=` and `disk=`, understand unsaved-object budgets, and tune blob garbage collection.
+- [Object and disk limits](storage-limits.md): configure `objects=` and `disk=`, understand what happens to objects that cannot be saved, and tune blob garbage collection.
 - [Persistence and restart](persistence.md): keep cached objects across clean stops, size `startup_timeout`, and check format compatibility.
 - [Tag invalidation](disk-tags.md): configure `tags=`, purge related objects, size the tag filter, and run the background reaper.
 

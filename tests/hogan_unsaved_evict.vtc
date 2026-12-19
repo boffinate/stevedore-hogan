@@ -1,9 +1,8 @@
 vtest "hogan: with RAM full of objects not saved, a fetch makes room with the least recently used of them"
 
-# RAM 4M. A 56 MiB file stops saves, and test_unsaved=8M puts the budget
-# for objects not saved above the RAM size, so RAM is what runs out. No
-# object here is saved, so hogan has no body on disk to drop, and Vinyl
-# may not nuke for an object that will not be saved.
+# RAM 4M. A 56 MiB file stops saves. No object here is saved, so hogan has
+# no body on disk to drop, and Vinyl may not nuke for an object that will
+# not be saved.
 #
 # /u1 to /u10 are fetched, 200000 bytes each, and /u1 is then read again,
 # which makes it the most recently used. /u11 to /u25 follow: 25 objects
@@ -19,9 +18,8 @@ server s1 -repeat 26 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-p shortlived=120" \
 	-arg "-p lru_interval=0" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,4M,disk=64M,memtable=512K,queue=512K,test_unsaved=8M" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,4M,disk=64M,memtable=512K,queue=512K" \
 	-vcl+backend {
 	sub vcl_backend_fetch {
 		set bereq.http.Connection = "close";

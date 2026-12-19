@@ -47,7 +47,7 @@ New objects reserve their expected record size immediately (from `Content-Length
 With `disk=`, the largest savable object record is the smaller of `queue=` and **1/8 of the live target**.
 
 - If `Content-Length` is already over that limit, Hogan refuses the object up front (`c_too_big`) and Vinyl stores it in Transient with TTL capped to `shortlived`.
-- If the size is known only when the fetch finishes (for example chunked or gzipped), the object stays unsaved in RAM under the rules below (`c_late_too_big`).
+- If the size is known only when the fetch finishes (for example chunked or gzipped), the object stays unsaved in RAM, as described below (`c_late_too_big`).
 
 ### Physical disk checks and pausing saves
 
@@ -70,19 +70,13 @@ Deletes, metadata updates, and bans still run while saves are paused. Saving res
 
 ## Unsaved objects during disk pressure or shutdown
 
-When saves are paused (due to `disk=` pressure, write failures, or a child stop), unsaved bodies cannot be demoted to disk stubs. Letting them fill the main RAM cap would force Vinyl's LRU to destroy saved disk stubs without freeing body RAM.
+When saves are paused (due to `disk=` pressure, write failures, or a child stop), new objects are not saved. Each stays in Hogan's RAM and is served from there for its own TTL, grace and keep, like any other object (`c_unsaved_kept`). It is not counted against `objects=` or `disk=`. It is lost at a restart.
 
-Hogan instead isolates unsaved objects inside two strict RAM sub-budgets (and never lets their ordinary allocations trigger Vinyl LRU removals):
+A finished unsaved object has no copy on disk, so Hogan cannot move its body out of RAM and bring it back later. When a fetch needs RAM and no saved body is left to move out, Hogan removes the least recently used finished unsaved object from the cache instead (`c_unsaved_evict`); its next request goes to the origin. An unsaved object that was purged or replaced but not yet freed gives up its body first (`c_unsaved_evict_dead`). An object that a request is still reading is never removed. So during a long pause, unsaved objects can take all of the RAM size, and saved bodies move out to disk to make room for them.
 
-- **Keep budget (1/8 of RAM cap):** Finished unsaved objects stay in RAM for at most Vinyl's `shortlived` period (default 10 s), with no grace or keep (`c_unsaved_kept`). When full, new finished unsaved objects expire immediately (`c_unsaved_expired`), though active deliveries finish normally.
-- **In-flight limit (1/4 of RAM cap, including the keep budget):** Limits concurrent unsaved fetches. New fetches over this limit fall back to Transient (`c_unsaved_transient`); chunked/compressed bodies that grow past it mid-fetch fail (`c_unsaved_fail`).
+Allocations for objects that will not be saved never make Vinyl's LRU remove objects: what it would remove first are mostly saved objects whose bodies are already on disk, so it would delete them without freeing RAM. When no RAM can be found any other way, a new object goes to Transient storage (`c_unsaved_transient`), and a body that cannot grow fails its fetch (`c_unsaved_fail`). That only happens when RAM is full of objects in use.
 
-A finished unsaved object has no copy on disk, so Hogan cannot move its body out of RAM and bring it back later. When a fetch needs RAM and no saved body is left to move out, Hogan removes the least recently used finished unsaved object from the cache instead (`c_unsaved_evict`); its next request goes to the origin. An unsaved object that was purged or replaced but not yet freed gives up its body first (`c_unsaved_evict_dead`).
-
-During a clean stop (`c_stop_unsaved`), two extra rules apply:
-
-- Responses without `Content-Length` go straight to Transient so they cannot fail mid-body during shutdown.
-- In tagged stores, `hogan.stale()` does not restart an active request merely because Hogan expired its unsaved object for the shutdown keep budget.
+A purge of an unsaved object's URL or tag makes it stale like any other object.
 
 If saving resumes before a fetch completes, Hogan saves the object normally (`c_unsaved_resumed`). Note that refreshing an expired object while saves are paused replaces and deletes the old saved disk copy, so a long disk-full outage gradually shrinks the saved cache.
 

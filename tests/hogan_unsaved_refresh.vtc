@@ -6,6 +6,10 @@ vtest "hogan: a refresh while saves are stopped replaces the saved copy with one
 # is created while saves are stopped, so it stays in hogan's RAM unsaved,
 # and it replaces the saved copy, which is deleted. Nothing goes to
 # Transient storage. A long stop shrinks the saved cache this way.
+#
+# The new objects keep their own grace and keep, so once they have expired
+# they are revalidated in turn: a 304 copies the body of an object not
+# saved into another one. A purge then frees them.
 
 server s1 {
 	rxreq
@@ -23,12 +27,26 @@ server s1 {
 	expect req.url == "/y"
 	expect req.http.If-None-Match == "\"y1\""
 	txresp -hdr "ETag: \"y2\"" -bodylen 12000
+
+	rxreq
+	expect req.url == "/x"
+	expect req.http.If-None-Match == "\"x1\""
+	txresp -status 304 -hdr "ETag: \"x1\"" -nolen
+	rxreq
+	expect req.url == "/y"
+	expect req.http.If-None-Match == "\"y2\""
+	txresp -status 304 -hdr "ETag: \"y2\"" -nolen
 } -start
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=32M,memtable=256K,queue=256K" \
 	-vcl+backend {
+	sub vcl_recv {
+		if (req.method == "PURGE") {
+			return (purge);
+		}
+	}
 	sub vcl_backend_response {
 		set beresp.ttl = 1s;
 		set beresp.grace = 0s;
@@ -79,4 +97,32 @@ vinyl v1 -expect HOGAN.hogan.c_delete == 2
 vinyl v1 -expect HOGAN.hogan.g_objects == 0
 vinyl v1 -expect HOGAN.hogan.c_persist == 2
 vinyl v1 -expect MAIN.n_lru_nuked == 0
+
+delay 1.5
+client c1 {
+	txreq -url "/x"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 10000
+	txreq -url "/y"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 12000
+} -run
+vinyl v1 -expect MAIN.backend_req == 6
+vinyl v1 -expect HOGAN.hogan.c_disk_full == 4
+vinyl v1 -expect HOGAN.hogan.c_unsaved_kept == 4
+vinyl v1 -expect SMA.Transient.c_req == 0
+client c1 {
+	txreq -url "/x"
+	rxresp
+	expect resp.bodylen == 10000
+	expect resp.http.X-Vinyl ~ " "
+	txreq -req PURGE -url "/x"
+	rxresp
+	expect resp.status == 200
+	txreq -req PURGE -url "/y"
+	rxresp
+	expect resp.status == 200
+} -run
 shell {sh ${testdir}/hogan_unsaved_check.sh ${v1_name} wait}

@@ -1,11 +1,9 @@
 vtest "hogan: purged objects not saved give their bodies to a fetch before the expiry thread frees them"
 
-# RAM 4M, saves stopped by a 56 MiB file, and test_unsaved=8M so that RAM
-# is what runs out. An object not saved lives shortlived seconds, 2 here,
-# and test_free_delay holds every free for three seconds, as an expiry
-# thread that falls behind would.
+# RAM 4M, and saves stopped by a 56 MiB file. test_free_delay holds every
+# free for three seconds, as an expiry thread that falls behind would.
 #
-# /b1 is fetched first, so it expires first, and the expiry thread then
+# /b1 has a TTL of 2 s, so it expires first, and the expiry thread then
 # sleeps in its free. What is purged meanwhile waits behind it: /u1 to
 # /u15, 200000 bytes each and 3 MB together, are all dying, each still
 # holding its body. /v1 to /v15 are then fetched and need 3 MB, of which
@@ -20,8 +18,8 @@ server s1 -repeat 31 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-p shortlived=2" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,4M,disk=64M,memtable=512K,queue=512K,test_unsaved=8M,test_free_delay=3000000" \
+	-arg "-p shortlived=1" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,4M,disk=64M,memtable=512K,queue=512K,test_free_delay=3000000" \
 	-vcl+backend {
 	sub vcl_recv {
 		if (req.method == "PURGE") {
@@ -33,6 +31,10 @@ vinyl v1 -jail "-jnone" \
 	}
 	sub vcl_backend_response {
 		set beresp.ttl = 1h;
+		if (bereq.url == "/b1") {
+			set beresp.ttl = 2s;
+			set beresp.grace = 0s;
+		}
 		set beresp.http.X-Obj = bereq.url;
 	}
 } -start
