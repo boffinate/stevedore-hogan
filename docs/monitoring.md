@@ -17,7 +17,7 @@ Always read counters alongside Vinyl's logs and RocksDB's `LOG` file in the data
 | `c_overcommit`, `g_overcommit_bytes`, `c_reclaim` | Reloads that temporarily exceeded the RAM cap, current excess bytes, and background reclamation passes. |
 | `c_placeholder`, `c_body_read_fail`, `c_reload_fail` | Failed header reloads turned into 503 placeholders, failed body-only reloads, and total reload failures (includes the first two). |
 | `c_stub_slim` | Times Vinyl asked to slim an object that was already a disk-only stub (freed 0 body RAM). |
-| `c_fail`, `c_fail_tries`, `c_fail_nofree`, `c_fetch_over` | Refused allocations, eviction passes that freed too little or nothing, and fetches that temporarily exceeded the RAM cap after concurrent allocations took newly freed space. |
+| `c_fail`, `c_fail_tries`, `c_fail_nofree`, `c_fetch_over` | Refused allocations, eviction passes that freed too little or nothing, and fetches that temporarily exceeded the RAM cap after concurrent allocations took newly freed space. A fetch that finds no RAM is not given room by Vinyl's LRU: it shows in `c_fail` and in Vinyl's `MAIN.n_lru_limited`. |
 
 See [Memory sizing and disk reads](memory.md).
 
@@ -44,7 +44,7 @@ See [Persistence and restart](persistence.md).
 |---|---|
 | `g_objects`, `g_live_bytes` | Tracked objects and primary-record bytes (updated even without `objects=` or `disk=`). |
 | `g_cap_over_objects`, `g_cap_over_bytes`, `c_cap_over`, `g_nuked_pending` | Temporary overshoot above `objects=` / `disk=` and removed objects awaiting final free. |
-| `c_cap_nuke_objects`, `c_cap_nuke_disk`, `c_cap_nuke_stuck` | Capacity LRU removals for `objects=`, `disk=`, and last-resort stuck-reclamation removals. Subtract the first two from Vinyl's `MAIN.n_lru_nuked` to see RAM-driven nukes. |
+| `c_cap_nuke_objects`, `c_cap_nuke_disk`, `c_cap_nuke_stuck` | Capacity LRU removals for `objects=`, `disk=`, and last-resort stuck-reclamation removals. Vinyl's `MAIN.n_lru_nuked` counts these too. It also counts the rare removals for ESI data and for objects Hogan does not manage, which Vinyl's LRU still makes to free RAM. |
 | `g_disk_bytes`, `g_disk_reserve`, `g_gc_cutoff` | Allocated database directory bytes, active reserve bytes, and active `gc_cutoff` × 1,000. |
 | `c_disk_full`, `c_late_disk_full`, `c_too_big`, `c_late_too_big` | Saves refused for disk pressure or oversize limits (at creation vs at fetch completion). |
 | `c_disk_compact`, `c_disk_compact_stopped`, `g_disk_compact_gap` | Forced flush/compaction requests and current backoff gap (seconds). |

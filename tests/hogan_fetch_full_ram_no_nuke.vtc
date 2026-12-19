@@ -1,0 +1,131 @@
+vtest "hogan: a fetch that finds RAM full of bodies in use fails, and Vinyl deletes no saved object for it"
+
+# RAM 4M. /s1 to /s10 are saved, 200000 bytes each. Four fetches of
+# 1000000 bytes each are then held by the origin after 900000 bytes, so
+# their bodies fill most of RAM and cannot leave it; the saved bodies move
+# out to disk for them and are left as stubs. /x then arrives, chunked,
+# more than RAM holds: hogan's eviction finds nothing more to move out,
+# its next chunk is refused (c_fail), and the fetch fails. Vinyl's LRU
+# would start with the stubs of /s1 to /s10, which hold no RAM, so it must
+# remove nothing (MAIN.n_lru_nuked) and only count the refusal
+# (MAIN.n_lru_limited). The held fetches then finish, and every saved
+# object is still a hit, with an origin that answers no more requests.
+
+server s1 -repeat 10 {
+	rxreq
+	txresp -bodylen 200000
+} -start
+
+barrier b1 cond 5
+barrier b2 cond 5
+
+server s0 {
+	rxreq
+	txresp -nolen -hdr "Content-Length: 1000000"
+	send_n 9000 "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"
+	barrier b1 sync
+	send_n 1000 "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"
+} -dispatch
+
+server s2 {
+	rxreq
+	expect req.url == "/x"
+	txresp -nolen -hdr "Transfer-Encoding: chunked"
+	# Vinyl closes the connection when the fetch fails.
+	non_fatal
+	loop 60 {
+		chunkedlen 100000
+	}
+	chunkedlen 0
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,4M,memtable=512K,queue=512K" \
+	-vcl+backend {
+	sub vcl_recv {
+		if (req.url ~ "^/p") {
+			set req.backend_hint = s0;
+		} elsif (req.url == "/x") {
+			set req.backend_hint = s2;
+		} else {
+			set req.backend_hint = s1;
+		}
+	}
+	sub vcl_backend_fetch {
+		set bereq.http.Connection = "close";
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+		set beresp.http.X-Obj = bereq.url;
+	}
+} -start
+vinyl v1 -cliok "param.set vsl_mask none"
+
+shell -exit 0 -expect " 0 errors" {
+	HOGAN_SETTLE="${v1_name} 1" python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} s 1 10 200000 miss
+}
+vinyl v1 -expect HOGAN.hogan.c_persist == 10
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+client c1 {
+	txreq -url "/p1"
+	rxresphdrs
+	rxrespbody -max 890000
+	barrier b2 sync
+	rxrespbody
+	expect resp.bodylen == 1000000
+} -start
+client c2 {
+	txreq -url "/p2"
+	rxresphdrs
+	rxrespbody -max 890000
+	barrier b2 sync
+	rxrespbody
+	expect resp.bodylen == 1000000
+} -start
+client c3 {
+	txreq -url "/p3"
+	rxresphdrs
+	rxrespbody -max 890000
+	barrier b2 sync
+	rxrespbody
+	expect resp.bodylen == 1000000
+} -start
+client c4 {
+	txreq -url "/p4"
+	rxresphdrs
+	rxrespbody -max 890000
+	barrier b2 sync
+	rxrespbody
+	expect resp.bodylen == 1000000
+} -start
+barrier b2 sync
+vinyl v1 -expect HOGAN.hogan.c_evict >= 1
+vinyl v1 -expect HOGAN.hogan.c_fail == 0
+
+# The status is 200 if delivery started before the fetch failed, else 503.
+client cx {
+	txreq -url "/x"
+	rxresphdrs
+	expect resp.status ~ "^(200|503)$"
+} -run
+vinyl v1 -expect MAIN.fetch_failed == 1
+vinyl v1 -expect HOGAN.hogan.c_fail >= 1
+vinyl v1 -expect MAIN.n_lru_limited >= 1
+vinyl v1 -expect MAIN.n_lru_nuked == 0
+vinyl v1 -expect HOGAN.hogan.c_delete == 0
+
+barrier b1 sync
+client c1 -wait
+client c2 -wait
+client c3 -wait
+client c4 -wait
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+shell -exit 0 -expect "10 hits, 0 errors" {
+	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} s 1 10 200000 hit
+}
+vinyl v1 -expect MAIN.backend_req == 15
+vinyl v1 -expect MAIN.n_lru_nuked == 0
+vinyl v1 -expect HOGAN.hogan.c_delete == 0

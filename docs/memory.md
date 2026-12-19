@@ -70,7 +70,7 @@ When the body RAM cap fills, Hogan evicts idle objects that are already saved in
 - **Full delivery reload:** Reads headers, ESI data, and body in one RocksDB `Get`, evicting other idle resident objects to make room.
 - **Header-only reload** (such as `obj.http` in VCL or a ban check): Reads only headers and ESI data. Because Vinyl may hold an object-head lock during this call, Hogan temporarily allocates above the RAM cap instead of evicting, and the background writer reclaims the excess (`c_overcommit`, `g_overcommit_bytes`, `c_reclaim`).
 - **Ban lurker warning:** An `obj.http` ban forces the ban lurker to reload headers for evicted objects. A `req.*` ban runs at lookup time and can block concurrent requests for the same URL for one disk read.
-- **Reloads under pressure:** If every other resident object is busy being saved or delivered, a body reload temporarily exceeds the RAM cap rather than truncating an active response. Normal fetch allocations can still fail under heavy pressure, triggering Vinyl's LRU.
+- **Reloads under pressure:** If every other resident object is busy being saved or delivered, a body reload temporarily exceeds the RAM cap rather than truncating an active response. Fetch allocations can still fail under heavy pressure. Vinyl's LRU then removes nothing: a new object goes to Transient storage, and a body that cannot grow fails its fetch (`c_fail`, and Vinyl's `MAIN.n_lru_limited`).
 
 ## Read failures
 

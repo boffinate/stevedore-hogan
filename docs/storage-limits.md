@@ -13,7 +13,7 @@ Before a new fetch's body arrives, Hogan checks `objects=` and `disk=` and asks 
 - Removed objects stop counting toward Hogan's caps right away, even if Vinyl's expiry thread frees their disk records slightly later (`g_nuked_pending`).
 - If candidates are busy or `nuke_limit` is hit, Hogan admits the new object and tracks the temporary excess (`c_cap_over`, `g_cap_over_objects`, `g_cap_over_bytes`) for later fetches to clean up.
 
-Capacity removals count in `c_cap_nuke_objects`, `c_cap_nuke_disk`, and Vinyl's `MAIN.n_lru_nuked`. Subtract the two Hogan counters from `MAIN.n_lru_nuked` to see RAM-driven LRU removals.
+Capacity removals count in `c_cap_nuke_objects`, `c_cap_nuke_disk`, and Vinyl's `MAIN.n_lru_nuked`. Vinyl's LRU removes objects only for these caps, not to make room in RAM. There are two exceptions: ESI data, and objects Hogan does not manage. Both are described under [Unsaved objects](#unsaved-objects-during-disk-pressure-or-shutdown).
 
 ## Limiting object count (`objects=`)
 
@@ -76,7 +76,9 @@ An unsaved object is never written to disk later: not when saves resume, and not
 
 A finished unsaved object has no copy on disk, so Hogan cannot move its body out of RAM and bring it back later. When a fetch needs RAM, Hogan frees the idle object that was used longest ago, whichever kind it is. A saved object loses its RAM copy of the body and is read back from disk on its next hit. An unsaved object is removed from the cache (`c_unsaved_evict`), and its next request goes to the origin. So a cold unsaved object does not stay in RAM for its whole TTL while popular saved objects are read from disk. The choice is approximate: each time, Hogan compares only the object used longest ago of each kind. An unsaved object that was purged or replaced but not yet freed gives up its body first (`c_unsaved_evict_dead`). An object that a request is still reading is never removed.
 
-Allocations for objects that will not be saved never make Vinyl's LRU remove objects: what it would remove first are mostly saved objects whose bodies are already on disk, so it would delete them without freeing RAM. When no RAM can be found any other way, a new object goes to Transient storage (`c_unsaved_transient`), and a body that cannot grow fails its fetch (`c_unsaved_fail`). That only happens when RAM is full of objects in use.
+Allocations for objects that Hogan manages, saved or not, never make Vinyl's LRU remove objects to free RAM. What the LRU would remove first is mostly saved objects whose bodies are already on disk, so it would delete them without freeing RAM. When Hogan's own eviction finds no room, a new object goes to Transient storage (`c_unsaved_transient` counts the unsaved ones), and a body that cannot grow fails its fetch. Both show in `c_fail` and in Vinyl's `MAIN.n_lru_limited`, and an unsaved body also in `c_unsaved_fail`. That only happens when RAM is full of objects in use.
+
+There are two exceptions. ESI data is tried once more with the LRU allowed to remove objects, because Vinyl panics if copying it on a 304 fails; it is small and few objects have it. Objects Hogan does not manage (private and hit-for-miss objects, and objects with a `Vary` value over 65,535 bytes) are stored the way Vinyl stores any object in RAM, so the LRU may remove objects to make room for them.
 
 A purge of an unsaved object's URL or tag makes it stale like any other object.
 

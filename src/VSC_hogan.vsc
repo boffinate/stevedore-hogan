@@ -16,9 +16,12 @@
 	:oneliner:	Allocator failures
 
 	Allocations refused because RAM was full and no body could be dropped,
-	or because malloc failed. Body reloads are not refused for lack of RAM;
-	they count in c_overcommit instead. c_fail_tries and c_fail_nofree
-	split the first cause; c_fail minus both is the malloc failures.
+	or because malloc failed. Nothing is nuked for RAM for an object
+	hogan keeps a stub for, so its fetch fails, and Vinyl counts the
+	refusal in MAIN.n_lru_limited too. Body reloads are not refused for
+	lack of RAM; they count in c_overcommit instead. c_fail_tries and
+	c_fail_nofree split the first cause; c_fail minus both is the malloc
+	failures.
 
 .. vinyl_vsc:: c_fail_tries
 	:type:	counter
@@ -534,8 +537,9 @@
 	:level:	info
 	:oneliner:	Objects nuked to keep within objects=
 
-	Also in Vinyl's MAIN.n_lru_nuked, which counts these with the nukes
-	for RAM.
+	Also in Vinyl's MAIN.n_lru_nuked, which counts these with the
+	other caps' nukes and with nukes for objects hogan does not keep a
+	stub for (private and hit-for-miss) or for ESI data.
 
 .. vinyl_vsc:: c_cap_nuke_disk
 	:type:	counter
@@ -676,7 +680,7 @@
 
 	No RAM could be found without nuking. Each fails its fetch. Vinyl
 	also counts the refusal in MAIN.n_lru_limited, because hogan lets
-	it nuke nothing for these objects.
+	it nuke nothing for RAM. Also in c_fail.
 
 .. vinyl_vsc:: c_unsaved_at_end
 	:type:	counter
@@ -697,8 +701,7 @@
 
 	Nothing is saved once Vinyl has told the store that the child is
 	stopping, so an object created after that is created like one
-	created while saves are stopped, with nothing nuked for it. It is
-	lost at the stop.
+	created while saves are stopped. It is lost at the stop.
 
 .. vinyl_vsc:: c_stop_fetch_fail
 	:type:	counter
@@ -706,8 +709,8 @@
 	:oneliner:	Body allocations refused after the warning of a stop
 
 	For an object created before the warning and still fetched after it:
-	no RAM could be found without nuking, and nothing is nuked for an
-	object that will not be saved. Each fails its fetch.
+	no RAM could be found without nuking. Each fails its fetch. Also in
+	c_fail.
 
 .. vinyl_vsc:: c_late_disk_full
 	:type:	counter
