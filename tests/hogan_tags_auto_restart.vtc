@@ -104,6 +104,7 @@ shell {
 	test "$(cat ${tmpdir}/new-child)" != "$(cat ${tmpdir}/old-child)"
 }
 vinyl v1 -expect MGT.child_start == 2
+vinyl v1 -expect MGT.child_exit == 1
 vinyl v1 -cliexpect "running" "status"
 vinyl v1 -expect HOGAN.hogan.g_loaded == 1
 vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 1

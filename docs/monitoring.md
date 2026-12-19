@@ -83,4 +83,4 @@ See [Object and disk limits](storage-limits.md).
 
 Watch the tag-filter skip rate (`c_tag_filter_skip / c_tag_digests_checked`) together with the match rate (`c_tag_gen_match / c_tag_gen_lookup`). A falling skip rate with a low match rate means distinct purge churn is saturating the filter; raise `tag_filter=`.
 
-After a purge write error, `g_tag_uncertain` may vanish before monitoring polls because the child exits immediately. Alert on child error logs, Vinyl's `MGT.child_stop` / `MGT.child_start`, and `g_unclean_wipe=1` on the replacement child. See [Tag recovery and production rollout](tag-recovery.md).
+After a purge write error, `g_tag_uncertain` may vanish before monitoring polls because the child exits immediately. Alert on child error logs, Vinyl's `MGT.child_exit` / `MGT.child_start`, and `g_unclean_wipe=1` on the replacement child. See [Tag recovery and production rollout](tag-recovery.md).

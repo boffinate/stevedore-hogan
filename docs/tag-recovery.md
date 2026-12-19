@@ -125,7 +125,7 @@ If RocksDB returns an error during `hogan.invalidate()`, the batch might still h
 What to do when this happens:
 
 1. **Retry unacknowledged purges:** Keep retrying any purge that returned `false` or lost its connection.
-2. **Verify replacement:** Check the child error log, Vinyl's `MGT.child_stop` / `MGT.child_start` counters (the exiting child's `g_tag_uncertain` gauge disappears quickly), and `g_unclean_wipe=1` on the new child.
+2. **Verify replacement:** Check the child error log, Vinyl's `MGT.child_exit` / `MGT.child_start` counters (the exiting child's `g_tag_uncertain` gauge disappears quickly), and `g_unclean_wipe=1` on the new child.
 3. **Reconcile if `readiness=required`:** With `readiness=legacy`, the empty replacement refills and serves automatically. With `readiness=required`, the empty replacement stays quarantined until your controller completes steps 1, 3, and 4 above.
 4. **Check underlying storage:** If the storage fault persists, the replacement child may fail repeatedly (Vinyl's manager does not back off). Remove the node from rotation and repair the disk or filesystem before returning it.
 
