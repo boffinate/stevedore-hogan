@@ -55,7 +55,9 @@
  * at fetch end) cannot be demoted to disk stubs. They live in dedicated RAM
  * sub-budgets (keep budget 1/8 RAM, combined in-flight hard limit 1/4 RAM)
  * and never trigger Vinyl LRU nukes, because LRU victims are mostly disk-only
- * stubs that free no body RAM.
+ * stubs that free no body RAM. When a fetch needs RAM and no saved object is
+ * left to drop, the least recently used finished unsaved object is removed
+ * from the cache instead.
  *
  * The configured RAM size covers cached bodies and headers only. Additional
  * RAM is used by RocksDB memtables and block cache (4.25 x memtable +
@@ -302,7 +304,8 @@ struct hogan_obj {
 #define HO_F_BROKEN (1U << 7)
 	/* No longer in g_objects and g_live_bytes: nuked or freed. */
 #define HO_F_UNCOUNTED (1U << 8)
-	/* Nuked by Vinyl's LRU, and in g_nuked_pending until it is freed. */
+	/* Removed by Vinyl's LRU or by hogan_evict_unsaved(), and in
+	 * g_nuked_pending until it is freed. */
 #define HO_F_NUKED (1U << 9)
 	/* Created while saves were stopped, and still fetched: charged is
 	 * its share of g_unsaved_fetch_bytes. Implies UNCOUNTED. */
@@ -369,7 +372,7 @@ struct hogan_obj {
  * nothing in RAM to evict costs just its hogan_obj. */
 struct hogan_res {
 	struct objcore *oc;
-	VTAILQ_ENTRY(hogan_res) list; /* res_list, under res_mtx */
+	VTAILQ_ENTRY(hogan_res) list; /* res_list or unsaved_list, under res_mtx */
 	vtim_real touched;
 	/* The batch this object was saved in. Its body may only be dropped
 	 * once RocksDB has that batch (written_seq). */
@@ -381,6 +384,8 @@ struct hogan_res {
 	 * protected by res_mtx. */
 	struct hg_digest *digests;
 	uint16_t	  ndigests;
+	/* Listed on unsaved_list rather than res_list. Under res_mtx. */
+	uint8_t unsaved;
 };
 
 _Static_assert(sizeof(struct hogan_obj) == 48, "hogan_obj grew");
@@ -453,7 +458,11 @@ struct hogan_sc {
 	VCL_BYTES   mem_alloc;
 
 	pthread_mutex_t res_mtx;
-	VTAILQ_HEAD(, hogan_res) res_list;
+	VTAILQ_HEAD(hogan_reshead, hogan_res) res_list;
+	/* Finished objects that were not saved, least recently used first.
+	 * Nothing on disk could bring one back, so making room with one
+	 * removes it from the cache (hogan_evict_unsaved()). */
+	struct hogan_reshead unsaved_list;
 
 	/* Serialise reloads of one object, its eviction (trylocked) and the
 	 * OEV_EXPIRE mark. Held across a RocksDB
@@ -1059,6 +1068,13 @@ static inline void hogan_res_set(const struct objcore *oc, struct hogan_res *res
 	hogan_res_set_object(o, res);
 }
 
+/* The list a listed hogan_res is on. Call with res_mtx held. */
+static inline struct hogan_reshead *hogan_res_head(struct hogan_sc *sc, const struct hogan_res *res)
+{
+
+	return res->unsaved ? &sc->unsaved_list : &sc->res_list;
+}
+
 static inline uint16_t hogan_vary_len(const struct hogan_sc *sc, const struct hogan_obj *ho)
 {
 	uint16_t len;
@@ -1462,7 +1478,9 @@ static inline struct object *hogan_priv(const struct objcore *oc)
  * RAM allocator
  */
 
-static size_t hogan_evict(struct hogan_sc *sc, size_t want, int *more);
+static size_t	hogan_evict(struct hogan_sc *sc, size_t want, int *more);
+static size_t	hogan_evict_unsaved(struct hogan_sc *sc, size_t want);
+static uint64_t hogan_obj_ram(const struct object *o);
 
 /* Call with sc->mtx held. Set rather than adjusted: a forced reload takes
  * mem_alloc past mem_max, and these gauges are unsigned. */
@@ -1565,13 +1583,21 @@ static struct storage *hogan_alloc_ram(
 		 * failing then makes Vinyl nuke an object, most likely a
 		 * stub, which frees nothing and loses a stale copy. So up to
 		 * HOGAN_EVICT_EMPTY such passes, 1024 entries, are made
-		 * before giving up. */
+		 * before giving up.
+		 *
+		 * Objects not saved come last: dropping a saved body costs a
+		 * read from disk, dropping one of those costs the copy. */
 		if (tries >= 4) {
 			last = 1;
 		} else if ((f = hogan_evict(sc, want, &more)) > 0) {
 			freed += f;
 			tries++;
-		} else if (!more || ++empty >= HOGAN_EVICT_EMPTY) {
+		} else if (more && ++empty < HOGAN_EVICT_EMPTY) {
+			continue;
+		} else if (mode == HA_FETCH && (f = hogan_evict_unsaved(sc, want)) > 0) {
+			freed += f;
+			tries++;
+		} else {
 			last = 1;
 			nofree = 1;
 		}
@@ -1813,6 +1839,16 @@ static VCL_BYTES hogan_free_space(const struct stevedore *stv)
  * contended objhead is usually one whose objects are in use.
  */
 
+/* With oh->mtx held: whether the expiry thread's reference is the only one,
+ * so that nobody is reading the object and nobody can start until the lock
+ * is released. */
+static inline int hogan_idle_locked(const struct objcore *oc)
+{
+
+	return oc->refcnt == 1 && oc->boc == NULL && (oc->exp_flags & OC_EF_REFD) &&
+	    !(oc->flags & (OC_F_BUSY | OC_F_PRIVATE));
+}
+
 static void hogan_evict_keep(struct hogan_sc *sc, struct hogan_res *res, struct hogan_res **kept)
 {
 
@@ -1862,8 +1898,7 @@ static size_t hogan_evict(struct hogan_sc *sc, size_t want, int *more)
 			hogan_evict_keep(sc, res, &kept);
 			continue;
 		}
-		if (oc->refcnt != 1 || oc->boc != NULL || !(oc->exp_flags & OC_EF_REFD) ||
-		    (oc->flags & (OC_F_BUSY | OC_F_PRIVATE))) {
+		if (!hogan_idle_locked(oc)) {
 			Lck_Unlock(&oh->mtx);
 			hogan_evict_keep(sc, res, &kept);
 			continue;
@@ -1948,6 +1983,127 @@ static size_t hogan_evict(struct hogan_sc *sc, size_t want, int *more)
 		HSTAT_ADD(sc, c_attr_evict, nattr);
 		HSTAT_ADD(sc, g_stub, nattr);
 	}
+	return freed;
+}
+
+/* Make room with finished objects that were not saved. Nothing on disk
+ * could bring one back, so it cannot be left as a stub: it is removed from
+ * the cache, the way Vinyl's LRU removes an object, but with a victim of
+ * hogan's choosing. Vinyl's LRU takes the least recently used object of
+ * all, which is mostly a stub, and frees no RAM. HSH_Snipe() marks an
+ * object dying and takes a reference if the expiry thread's reference is
+ * the only one, ObjSlim() frees the body (hogan_slim()), and the last
+ * reference frees the rest.
+ *
+ * res_mtx plays the part of Vinyl's LRU lock: hogan_objfree() takes it to
+ * unlink the object before the objcore goes, so a listed object is still
+ * there while HSH_Snipe() looks at it. Nothing is slimmed or released under
+ * it, because the last reference runs hogan_objfree() on this thread.
+ *
+ * An object that is dying already (purged, or replaced by a newer fetch)
+ * cannot be sniped, and until the expiry thread reaches it its body would
+ * hold RAM that nothing here could free; after a purge of many objects
+ * that is most of the RAM. Its body is freed in place, under the locks and
+ * tests hogan_evict() uses: with only the expiry thread's reference left
+ * nobody is reading it, and no lookup returns a dying object. A reference
+ * taken later without a lookup (the reaper's, by id) reads no body.
+ * struct object stays for whoever reads an attribute before the free,
+ * which also takes the bytes off the unsaved count.
+ *
+ * Only for the allocations Vinyl makes through hogan_alloc(), for a fetch or
+ * a delivery buffer, which hold no hogan lock: ObjSlim() waits for the
+ * victim's reload stripe and the release for its oh->mtx, and a reload
+ * allocates holding either. */
+static size_t hogan_evict_unsaved(struct hogan_sc *sc, size_t want)
+{
+	struct storagehead victims;
+	struct storage	  *st, *stn;
+	struct worker	  *wrk;
+	struct hogan_res  *res, *kept = NULL;
+	struct objcore	  *oc, *sniped[HOGAN_EVICT_SCAN];
+	struct objhead	  *oh;
+	struct object	  *o;
+	struct hogan_obj  *ho;
+	pthread_mutex_t	  *stripe;
+	unsigned	   scanned = 0, n = 0, ndead = 0, i;
+	size_t		   freed = 0, before;
+	int		   took;
+
+	wrk = THR_GetWorker();
+	if (wrk == NULL)
+		return 0;
+	VTAILQ_INIT(&victims);
+	PTOK(pthread_mutex_lock(&sc->res_mtx));
+	while (freed < want && scanned++ < HOGAN_EVICT_SCAN) {
+		res = VTAILQ_FIRST(&sc->unsaved_list);
+		if (res == NULL || res == kept)
+			break;
+		VTAILQ_REMOVE(&sc->unsaved_list, res, list);
+		oc = res->oc;
+		CHECK_OBJ_NOTNULL(oc, OBJCORE_MAGIC);
+		/* An object is only listed with an objhead (hogan_bocdone()). */
+		oh = oc->objhead;
+		CHECK_OBJ_NOTNULL(oh, OBJHEAD_MAGIC);
+		/* Never a stub: eviction only makes stubs of saved objects. */
+		CAST_OBJ_NOTNULL(o, oc->stobj->priv, OBJECT_MAGIC);
+		before = freed;
+		took = HSH_Snipe(wrk, oc);
+		if (took) {
+			/* What the slim frees. Its own storage goes with the
+			 * last reference, which may not be ours. */
+			freed += hogan_obj_ram(o) - o->objstore->space;
+			sniped[n++] = oc;
+		} else if (!Lck_Trylock(&oh->mtx)) {
+			ho = hogan_ho(oc);
+			stripe = &sc->stripes[ho->id % HOGAN_STRIPES];
+			took = (oc->flags & OC_F_DYING) && hogan_idle_locked(oc) &&
+			    !pthread_mutex_trylock(stripe);
+			if (took && (hogan_flags(ho) & HO_F_EXPIRING)) {
+				PTOK(pthread_mutex_unlock(stripe));
+				took = 0;
+			}
+			if (took) {
+				VTAILQ_FOREACH (st, &o->list, list)
+					freed += st->space;
+				VTAILQ_CONCAT(&victims, &o->list, list);
+				if (o->aa_esidata != NULL) {
+					CHECK_OBJ(o->aa_esidata, STORAGE_MAGIC);
+					freed += o->aa_esidata->space;
+					VTAILQ_INSERT_TAIL(&victims, o->aa_esidata, list);
+					o->aa_esidata = NULL;
+				}
+				PTOK(pthread_mutex_unlock(stripe));
+				/* Vinyl's LRU may have slimmed it already. */
+				if (freed > before)
+					ndead++;
+			}
+			Lck_Unlock(&oh->mtx);
+		}
+		if (!took) {
+			/* In use: look further on the next pass. */
+			VTAILQ_INSERT_TAIL(&sc->unsaved_list, res, list);
+			if (kept == NULL)
+				kept = res;
+			continue;
+		}
+		res->unsaved = 0;
+		hogan_flag_clear(hogan_ho(oc), HO_F_LISTED);
+	}
+	PTOK(pthread_mutex_unlock(&sc->res_mtx));
+
+	for (i = 0; i < n; i++) {
+		oc = sniped[i];
+		ObjSlim(wrk, oc);
+		(void)HSH_DerefObjCore(wrk, &oc);
+	}
+	VTAILQ_FOREACH_SAFE (st, &victims, list, stn) {
+		VTAILQ_REMOVE(&victims, st, list);
+		hogan_free(st);
+	}
+	if (n > 0)
+		HSTAT_ADD(sc, c_unsaved_evict, n);
+	if (ndead > 0)
+		HSTAT_ADD(sc, c_unsaved_evict_dead, ndead);
 	return freed;
 }
 
@@ -4118,9 +4274,9 @@ static __thread struct {
 } hogan_grow;
 
 /* Admit an object created while saves are stopped, in RAM that hogan's
- * eviction cannot reach. Its estimate is reserved first, under q_mtx with
- * the check, so that concurrent fetches cannot all get in under the hard
- * limit. The reservation is in RAM bytes, records plus the object's own
+ * eviction cannot move to disk. Its estimate is reserved first, under q_mtx
+ * with the check, so that concurrent fetches cannot all get in under the
+ * hard limit. The reservation is in RAM bytes, records plus the object's own
  * storage, so that a body with a Content-Length stays within it as it
  * arrives and cannot fail for a few bytes of difference at the limit.
  * Over it, Vinyl stores the object in Transient storage with its TTL cut
@@ -4224,11 +4380,11 @@ static int v_matchproto_(storage_allocobj_f) hogan_allocobj(
 	 * so a new object is admitted like one created while saves are
 	 * stopped: into reserved, bounded RAM for which nothing is nuked, or
 	 * into Transient storage. Admitted the usual way it would stay where
-	 * eviction cannot reach it, the RAM size would fill with such
+	 * eviction cannot move it to disk, the RAM size would fill with such
 	 * objects within seconds of a stop under misses, and every later
-	 * allocation would make Vinyl nuke saved objects, whose deletes the
-	 * clean stop then writes. Ahead of the disk= check, whose last
-	 * resort nukes.
+	 * allocation would have to remove one of them or make Vinyl nuke
+	 * saved objects, whose deletes the clean stop then writes. Ahead of
+	 * the disk= check, whose last resort nukes.
 	 *
 	 * Without a Content-Length it goes to Transient at once: admitted on
 	 * an estimate, its body could outgrow the limit and fail the fetch
@@ -4429,7 +4585,7 @@ static void hogan_stub_new(struct objcore *oc)
  * out would leave the fetches of objects to be saved without room, and
  * those make Vinyl nuke saved objects. As in hogan_allocobj_unsaved(), SML
  * may not nuke for it either; hogan_alloc() can still evict saved bodies,
- * which are on disk.
+ * which are on disk, and remove finished objects that were not saved.
  *
  * The reservation is made for the most SML may allocate before calling it,
  * under q_mtx with the check, and brought down to what it did allocate
@@ -4770,11 +4926,11 @@ static void hogan_recut(struct hogan_sc *sc, struct objcore *oc)
 }
 
 /* A finished object hogan does not save, within the keep budget. It is in
- * hogan's RAM, where hogan's eviction cannot drop it, so its life is cut to
- * shortlived from now, with no grace or keep. Measured from now rather than
- * from t_origin, as Vinyl does for Transient: the budget bounds the RAM,
- * and a response that arrived with an Age would otherwise miss on its next
- * request. Returns 0 if the object has expired already.
+ * hogan's RAM, where hogan's eviction cannot move it to disk, so its life
+ * is cut to shortlived from now, with no grace or keep. Measured from now
+ * rather than from t_origin, as Vinyl does for Transient: the budget bounds
+ * the RAM, and a response that arrived with an Age would otherwise miss on
+ * its next request. Returns 0 if the object has expired already.
  *
  * Done from hogan_bocdone(), whose caller, HSH_DerefBoc(), holds a
  * reference and has dropped oh->mtx, which EXP_Rearm() may take. The
@@ -4825,6 +4981,7 @@ static void v_matchproto_(objbocdone_f)
 	struct hogan_obj *ho;
 	struct hogan_sc	 *sc;
 	struct hogan_rec *r;
+	struct hogan_res *res;
 	struct object	 *o = NULL;
 	struct storage	 *st;
 	uint64_t	  len = 0, bytes, avg;
@@ -5023,6 +5180,17 @@ nosave:
 	PTOK(pthread_mutex_unlock(&sc->q.mtx));
 	if (!unsaved)
 		return;
+	/* Whatever becomes of it below, until it is freed it holds RAM that
+	 * only hogan_evict_unsaved() can win back. Never listed before: the
+	 * writer and a reload list saved objects only. */
+	PTOK(pthread_mutex_lock(&sc->res_mtx));
+	res = hogan_res_of(oc);
+	AN(res);
+	AZ(hogan_flags(ho) & HO_F_LISTED);
+	res->unsaved = 1;
+	VTAILQ_INSERT_TAIL(&sc->unsaved_list, res, list);
+	hogan_flag_set(ho, HO_F_LISTED);
+	PTOK(pthread_mutex_unlock(&sc->res_mtx));
 	if (!refused)
 		HSTAT_ADD(sc, c_unsaved_at_end, 1);
 	if (keep && hogan_unsaved_cut(oc)) {
@@ -5107,7 +5275,7 @@ static void v_matchproto_(objfree_f) hogan_objfree(struct worker *wrk, struct ob
 	res = hogan_res_of(oc);
 	if (flags & HO_F_LISTED) {
 		AN(res);
-		VTAILQ_REMOVE(&sc->res_list, res, list);
+		VTAILQ_REMOVE(hogan_res_head(sc, res), res, list);
 	}
 	hogan_flag_clear(ho, HO_F_LISTED);
 	hogan_res_set(oc, NULL);
@@ -5231,8 +5399,8 @@ static void v_matchproto_(objtouch_f)
 	if (pthread_mutex_trylock(&sc->res_mtx))
 		return;
 	if (hogan_flags(ho) & HO_F_LISTED) {
-		VTAILQ_REMOVE(&sc->res_list, res, list);
-		VTAILQ_INSERT_TAIL(&sc->res_list, res, list);
+		VTAILQ_REMOVE(hogan_res_head(sc, res), res, list);
+		VTAILQ_INSERT_TAIL(hogan_res_head(sc, res), res, list);
 	}
 	res->touched = now;
 	PTOK(pthread_mutex_unlock(&sc->res_mtx));
@@ -7828,6 +7996,7 @@ static void v_matchproto_(storage_open_f) hogan_open(struct stevedore *st)
 		PTOK(pthread_mutex_init(&sc->meta_stripes[i].mtx, NULL));
 	}
 	VTAILQ_INIT(&sc->res_list);
+	VTAILQ_INIT(&sc->unsaved_list);
 	PTOK(pthread_mutex_init(&sc->tags.order_mtx, NULL));
 	PTOK(pthread_mutex_init(&sc->tags.view_mtx, NULL));
 	VTAILQ_INIT(&sc->tags.fetches);

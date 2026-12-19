@@ -543,7 +543,7 @@ def peak_between(t0, t1):
 HOGAN_FAULTS = ('c_write_fail', 'c_tag_reject', 'c_rocksdb_bg_errors', 'c_body_read_fail', 'c_reload_fail', 'c_ban_fail',
                 'c_tag_purge_fail', 'c_tag_stale_read_fail', 'c_tag_stale_bad_record', 'g_write_failing')
 HOGAN_NOT_KEPT = ('c_persist_fail', 'c_cap_nuke_objects', 'c_cap_nuke_disk', 'c_cap_nuke_stuck', 'c_disk_full', 'c_too_big',
-                  'c_unsaved_kept', 'c_unsaved_expired', 'c_unsaved_transient', 'c_unsaved_dropped', 'c_unsaved_fail', 'c_fail',
+                  'c_unsaved_kept', 'c_unsaved_expired', 'c_unsaved_evict', 'c_unsaved_transient', 'c_unsaved_dropped', 'c_unsaved_fail', 'c_fail',
                   'c_late_disk_full', 'c_late_too_big')
 
 def inventory(label, n, v):

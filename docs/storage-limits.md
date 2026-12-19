@@ -77,6 +77,8 @@ Hogan instead isolates unsaved objects inside two strict RAM sub-budgets (and ne
 - **Keep budget (1/8 of RAM cap):** Finished unsaved objects stay in RAM for at most Vinyl's `shortlived` period (default 10 s), with no grace or keep (`c_unsaved_kept`). When full, new finished unsaved objects expire immediately (`c_unsaved_expired`), though active deliveries finish normally.
 - **In-flight limit (1/4 of RAM cap, including the keep budget):** Limits concurrent unsaved fetches. New fetches over this limit fall back to Transient (`c_unsaved_transient`); chunked/compressed bodies that grow past it mid-fetch fail (`c_unsaved_fail`).
 
+A finished unsaved object has no copy on disk, so Hogan cannot move its body out of RAM and bring it back later. When a fetch needs RAM and no saved body is left to move out, Hogan removes the least recently used finished unsaved object from the cache instead (`c_unsaved_evict`); its next request goes to the origin. An unsaved object that was purged or replaced but not yet freed gives up its body first (`c_unsaved_evict_dead`).
+
 During a clean stop (`c_stop_unsaved`), two extra rules apply:
 
 - Responses without `Content-Length` go straight to Transient so they cannot fail mid-body during shutdown.

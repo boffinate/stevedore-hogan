@@ -1,0 +1,85 @@
+vtest "hogan: with RAM full of objects not saved, a fetch makes room with the least recently used of them"
+
+# RAM 4M. A 56 MiB file stops saves, and test_unsaved=8M puts the budget
+# for objects not saved above the RAM size, so RAM is what runs out. No
+# object here is saved, so hogan has no body on disk to drop, and Vinyl
+# may not nuke for an object that will not be saved.
+#
+# /u1 to /u10 are fetched, 200000 bytes each, and /u1 is then read again,
+# which makes it the most recently used. /u11 to /u25 follow: 25 objects
+# are 5 MB, so the later ones only fit if older ones leave. They leave in
+# order of use, /u2 first: /u1 and /u25 are still hits afterwards, and /u2
+# goes to the origin again. No fetch fails, none goes to Transient storage,
+# and Vinyl's LRU nukes nothing.
+
+server s1 -repeat 26 {
+	rxreq
+	txresp -bodylen 200000
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-p shortlived=120" \
+	-arg "-p lru_interval=0" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,4M,disk=64M,memtable=512K,queue=512K,test_unsaved=8M" \
+	-vcl+backend {
+	sub vcl_backend_fetch {
+		set bereq.http.Connection = "close";
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+		set beresp.http.X-Obj = bereq.url;
+	}
+} -start
+vinyl v1 -cliok "param.set vsl_mask none"
+
+shell {
+	head -c 58720256 /dev/urandom > ${tmpdir}/hogan.db/filler
+	for i in $(seq 100); do
+		b=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes |
+		    awk '{print $2}')
+		test "$b" -gt 60000000 && exit 0
+		sleep 0.1
+	done
+	echo "disk bytes $b"
+	exit 1
+}
+
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} u 1 10 200000 miss
+}
+vinyl v1 -expect HOGAN.hogan.c_unsaved_kept == 10
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} u 1 1 200000 hit
+}
+vinyl v1 -expect HOGAN.hogan.c_unsaved_evict == 0
+
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} u 11 25 200000 miss
+}
+vinyl v1 -expect HOGAN.hogan.c_disk_full == 25
+vinyl v1 -expect HOGAN.hogan.c_unsaved_kept == 25
+vinyl v1 -expect HOGAN.hogan.c_unsaved_evict >= 3
+vinyl v1 -expect HOGAN.hogan.c_unsaved_evict <= 8
+vinyl v1 -expect HOGAN.hogan.c_unsaved_evict_dead == 0
+vinyl v1 -expect HOGAN.hogan.c_unsaved_transient == 0
+vinyl v1 -expect HOGAN.hogan.c_unsaved_fail == 0
+vinyl v1 -expect HOGAN.hogan.c_fail == 0
+vinyl v1 -expect SMA.Transient.c_req == 0
+vinyl v1 -expect MAIN.fetch_failed == 0
+vinyl v1 -expect MAIN.n_lru_nuked == 0
+
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} u 1 1 200000 hit
+}
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} u 25 25 200000 hit
+}
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} u 2 2 200000 miss
+}
+vinyl v1 -expect MAIN.backend_req == 26
+vinyl v1 -expect MAIN.fetch_failed == 0
+vinyl v1 -expect MAIN.n_lru_nuked == 0
+vinyl v1 -expect SMA.Transient.c_req == 0
+shell {sh ${testdir}/hogan_unsaved_check.sh ${v1_name}}

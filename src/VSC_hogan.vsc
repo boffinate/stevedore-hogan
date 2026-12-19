@@ -645,6 +645,23 @@
 	:level:	info
 	:oneliner:	Finished objects not saved, expired when their fetch ended
 
+.. vinyl_vsc:: c_unsaved_evict
+	:type:	counter
+	:level:	info
+	:oneliner:	Finished objects not saved, removed to make room in RAM
+
+	A fetch needed RAM and no saved body was left to drop. An object
+	that was not saved has no copy on disk, so it is gone from the
+	cache and its next request fetches it again.
+
+.. vinyl_vsc:: c_unsaved_evict_dead
+	:type:	counter
+	:level:	info
+	:oneliner:	Purged or replaced objects not saved, body freed early to make room in RAM
+
+	The object was already on its way out of the cache; only its RAM
+	came back sooner than the expiry thread would have freed it.
+
 	Over the keep budget, or already expired when they arrived.
 
 .. vinyl_vsc:: c_unsaved_resumed
