@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
+/* Append-only, fixed-capacity OA_VARY interning dictionary.
+ * IDs are 1..capacity so 0 acts as the uninterned/inline fallback sentinel.
+ * Entries never move or disappear, allowing lock-free reads via hogan_vary_get(). */
 #include <assert.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -36,6 +39,7 @@ struct hogan_vary *hogan_vary_new(uint16_t entries, size_t bytes)
 	v = calloc(1, sizeof *v);
 	if (v == NULL)
 		return NULL;
+	/* Allocate entries + 1 slots because IDs are 1-based (0 means uninterned). */
 	v->entries = calloc((size_t)entries + 1, sizeof *v->entries);
 	v->buckets = calloc((size_t)entries + 1, sizeof *v->buckets);
 	if (v->entries == NULL || v->buckets == NULL || pthread_mutex_init(&v->mutex, NULL) != 0) {

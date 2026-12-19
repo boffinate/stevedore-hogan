@@ -1,4 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
+/* Thin VCL-ABI shim over hogan_api.h so every loaded VCL shares one
+ * stevedore registry inside libhogan.so. */
 #include "config.h"
 #include "vdef.h"
 #include "vrt.h"

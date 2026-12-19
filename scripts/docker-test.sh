@@ -15,11 +15,10 @@
 #                       checks (default: 1)
 #   HOGAN_ASAN          set to 1 to build Vinyl and hogan with
 #                       AddressSanitizer and run the tests under it
-#   HOGAN_EXPERIMENT_SUITE  comma-separated RocksDB tuning options
-#                       (docs/experiments.md), for example
-#                       "flush_threads=1,read_filter=0", to build hogan
-#                       with them as the defaults of every store, into the
-#                       output directory of the other settings with
+#   HOGAN_EXPERIMENT_SUITE  comma-separated RocksDB tuning options,
+#                       for example "flush_threads=1,read_filter=0", to build
+#                       hogan with them as the defaults of every store, into
+#                       the output directory of the other settings with
 #                       -experiments added. A store's own options still
 #                       win. For testing only.
 #   HOGAN_CONTAINER     name for the test container (default: Docker's)

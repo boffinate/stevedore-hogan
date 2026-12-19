@@ -15,28 +15,23 @@ static uint64_t hogan_logsz(uint64_t disk)
 	return l;
 }
 
-/* The size of each write buffer of meta, fixed and tag_gen. */
 static uint64_t hogan_small_memtable(const struct hogan_sc *sc)
 {
 
 	return sc->cfg.memtable / sc->cfg.small_memtable_div;
 }
 
-/* What an empty database takes, measured: the MANIFEST preallocates 4 MiB;
- * the WAL preallocates 1.1 x the largest write buffer, up to
- * max_total_wal_size (4 x memtable), and the default column family keeps
- * RocksDB's 64 MiB write buffer, so this is 64 MiB at a 16M memtable and
- * 256K at 64K; the info LOG, OPTIONS, CURRENT and IDENTITY took about 100K.
- * The WAL is also in HOGAN_FULL_RATIO, which was measured with it, and in
- * the reserve's WAL part, so the minimum counts it more than once. That
- * margin is kept: the ratio was measured with 200K objects, and a cache of
- * small objects has more SST bytes per live byte.
+/* Conservative baseline floor for an empty database directory:
+ *  - 4 MiB for the preallocated MANIFEST;
+ *  - 1.1x max(memtable, 64 MiB), capped at 4x memtable, as a conservative
+ *    preallocation and small-object SST headroom floor (retained even though
+ *    ordinary writes disable the WAL and default CF uses memtable/8, because
+ *    HOGAN_FULL_RATIO was calibrated on 200 KB objects and smaller objects
+ *    produce more SST bytes per live byte);
+ *  - 256 KiB for INFO LOG, OPTIONS, CURRENT, and IDENTITY files.
  *
- * The info LOGs grow later, to the files keep_log_file_num keeps, of
- * hogan_logsz() each. That is left out, since at 4M or more it would
- * refuse small disk= sizes that run. The scans count it once it is there,
- * so it brings saves to a stop sooner; just above the minimum, where there
- * is little room for garbage, it can keep them stopped. */
+ * Growing INFO LOGs (keep_log_file_num x hogan_logsz()) are excluded here so
+ * small disk= targets can start; hogan_disk_scan() counts them once created. */
 static uint64_t hogan_disk_floor(uint64_t memtable)
 {
 	uint64_t wal;
@@ -71,9 +66,9 @@ static uint64_t hogan_wipe_dir_bytes(int pfd, const char *name)
 	return sum;
 }
 
-/* The blocks allocated to the files in the database directory, not their
- * sizes: RocksDB preallocates the WAL, by tens of MB past what it has
- * written. Includes the MANIFEST, the OPTIONS files and the info LOGs. */
+/* Allocated filesystem blocks (not apparent file lengths) across the database
+ * directory, because RocksDB preallocates MANIFEST and WAL files past their
+ * written lengths. Includes MANIFEST, OPTIONS, and INFO LOGs. */
 static int hogan_disk_scan(const struct hogan_sc *sc, uint64_t *sump)
 {
 	DIR	      *dir;
@@ -136,19 +131,14 @@ static uint64_t hogan_reserve_job(uint64_t live_target, double cutoff)
 	return a > b ? a : b;
 }
 
-/* The part of the reserve that depends only on the settings:
+/* Fixed portion of the disk reserve derived from store settings:
  *  - one memtable flush;
- *  - every memtable that could still be flushed: body_memtables= of the
- *    body family, two of meta and two of fixed at their own size. The
- *    default column family holds only the bans and the id mark;
- *  - twice queue=: the queue, and the batch the writer is writing, whose
- *    bytes leave the queue before its write returns;
- *  - the WAL: 10 x memtable. max_total_wal_size is 4 x memtable, but
- *    RocksDB preallocates each WAL file ahead of what it writes, and under
- *    churn at a 16M memtable the WAL's allocated blocks reached 152 to 155
- *    MB while about 68 MB had been written.
- * The WAL already on disk is in the scanned bytes too, so it is counted
- * twice; that is the margin. */
+ *  - every unflushed memtable: body_memtables= of body, plus two each of meta
+ *    and fixed (default CF holds only bans and small boundary keys);
+ *  - 2 x queue=: pending queue plus the active writer batch (whose bytes leave
+ *    the queue before rocksdb_write returns);
+ *  - 10 x memtable safety margin (retained from WAL-era reserve sizing to cover
+ *    preallocated files and flush/compaction bursts even with WAL disabled). */
 static uint64_t hogan_reserve_fixed(const struct hogan_sc *sc)
 {
 
@@ -201,7 +191,10 @@ static int hogan_disk_fits(const struct hogan_sc *sc, uint64_t disk, int cutoff_
 	    disk;
 }
 
-/* The smallest disk= that fits, or 0 if none does. */
+/* Binary search for the smallest valid disk= target (0 if none fits up to
+ * 1 PiB). Safe because hogan_disk_fits() is monotonic in disk: when cutoff is
+ * auto-computed, cutoff * lt = min(4 * memtable, HOGAN_CUTOFF_MAX_DISK * lt),
+ * so reserve_job grows slower than disk and headroom strictly increases. */
 static uint64_t hogan_disk_min(const struct hogan_sc *sc, int cutoff_set)
 {
 	uint64_t lo = 1, hi = (uint64_t)1 << 50, mid;

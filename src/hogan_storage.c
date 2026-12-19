@@ -1,221 +1,69 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * Hogan, configuration A: a Vinyl stevedore that serves objects from RAM
- * through Vinyl's SML object methods and saves every finished object to
- * RocksDB in three primary column families, all keyed by the object's id:
+ * Hogan: a persistent Vinyl Cache stevedore that serves hot objects from RAM
+ * through Vinyl's SML object methods and saves finished objects to RocksDB
+ * across three object column families, all keyed by the 8-byte big-endian
+ * object id:
  *
- *   meta	the timers and ban time, rewritten on every TTL or ban change
- *   fixed	digest, oa_present, VXID, length, flags and Vary, written once
- *   body	headers, ESI data, gzip bits and last-modified, then the body,
- *		written once, with BlobDB enabled
+ *   meta	mutable timers and ban time, rewritten on TTL or ban changes
+ *   fixed	URL digest, oa_present, VXID, length, flags, Vary, and packed
+ *		tag digests, written once
+ *   body	headers, ESI data, gzip bits, last-modified, and response body,
+ *		written once with BlobDB enabled
  *
- * The layouts are struct hogan_meta, struct hogan_fixed and struct
- * hogan_attr below. The default column family holds the bans and the id
- * mark.
+ * The default column family holds Vinyl bans, id_mark, and tag_gen boundary
+ * keys; cf_tag_gen holds the latest purge generation per 16-byte tag digest.
  *
- * When RAM is full, an idle saved object is dropped whole: its body, struct
- * object with its headers, and its ESI data. Only struct hogan_obj (the stub)
- * stays next to the objcore. VXID, Vary, length and flags are served from
- * the stub, so lookup and the expiry thread never wait for disk; any other
- * attribute is read back from RocksDB when it is asked for, and the body on
- * the next delivery.
+ * When RAM is full, an idle saved object is dropped whole (body, headers,
+ * and ESI data), leaving only struct hogan_obj (the stub) next to the
+ * objcore. VXID, Vary, length, and flags are served from the stub so lookup
+ * and expiry never wait on disk; other attributes and bodies reload from
+ * RocksDB on demand.
  *
- * Writes happen behind the request path: finished objects, metadata changes
- * and deletes go into one FIFO queue, and a single writer thread turns them
- * into batches, one rocksdb_write() per batch. Written from worker threads
- * and the expiry thread directly, saves and deletes wait for each other in
- * RocksDB's write group, and many saved objects are deleted again before
- * their memtable is flushed; a delete that finds its save still queued
- * cancels it and nothing is written at all.
+ * Ordinary saves, metadata updates, and deletes run asynchronously through
+ * one FIFO queue and a single background writer thread (one rocksdb_write()
+ * per batch, WAL disabled). Deleting an object whose save is still queued
+ * cancels the save without touching RocksDB. Tag purges use a separate
+ * synchronous writer thread (hogan_purge.inc) so they never wait behind
+ * queued saves.
  *
- * A store is restored only after a clean stop, one that wrote everything
- * the run queued and synced it. After a crash, kill -9, a panic or power
- * loss, a delete or update that was queued or in the kernel may be missing,
- * so the next start empties the store instead (see "The marker"). New bans
- * are written at once; the ban list Vinyl exports goes through the queue.
- * A batch RocksDB refuses is written again, with a growing pause, until it
- * is taken; meanwhile its objects stay in RAM.
+ * A store is restored only after a clean stop that drained the queue and
+ * flushed every column family. After a crash, kill -9, panic, or power loss,
+ * queued deletes or updates may be lost, so the next start empties the store
+ * instead (see hogan_files.inc). New bans write immediately; full ban-list
+ * exports go through the queue. A failed ordinary batch retries with backoff
+ * while its objects stay in RAM.
  *
- * The allocator accounting follows Vinyl's storage_malloc.c.
+ * The allocator accounting follows Vinyl's storage_malloc.c. Storage options
+ * are parsed in hogan_options.inc and documented in README.md.
  *
- * Arguments: -s name=hogan,<directory>,<ram size>[,key=value...]
- *   memtable=<bytes>	body write buffer, up to three of them; meta and
- *			fixed get a quarter of it each, up to two (default
- *			an eighth of the RAM size, at least 16M and at most
- *			256M)
- *   blockcache=<bytes>	RocksDB block cache for metadata (default 16M)
- *   sst_index=binary|fixed|partitioned
- *			SST index layout: binary, two-level for fixed only,
- *			or two-level for every column family (default
- *			partitioned). Two-level indexes also partition Bloom
- *			filters (read_filter=) into ~4 KiB cacheable blocks
- *   min_blob=<bytes>	smallest body column family value stored as a
- *			blob; the value is the attribute block and the
- *			body (default 0). Refused above 0 with disk=
- *   flush_threads=<1-4>
- *			RocksDB threads that flush memtables (default 2)
- *   small_memtable_div=<1-64>
- *			what memtable= is divided by for the write buffers
- *			of meta, fixed and tag_gen (default 4)
- *   read_filter=<0-20>	Bloom filter bits per key in table files above the
- *			last level (and on the last level of tag_gen), 0 for
- *			none (default 10)
- *   tag_filter=<bytes>	RAM budget for the 3-partition tag generation upper-
- *			bound filter when tags= is enabled; 0 disables the
- *			filter and checks tag_gen directly (default 32M,
- *			24 bytes to 4G when nonzero)
- *   direct_reads=0|1	open SST and blob files for reading with O_DIRECT,
- *			bypassing the page cache (default 1). Buffered, the
- *			page cache becomes a second cache outside the RAM
- *			size, which then no longer describes the memory hogan
- *			uses. Fellow reads with direct I/O too
- *   direct_writes=0|1	write SST and blob files from flushes and
- *			compactions with O_DIRECT (default 1); the WAL stays
- *			buffered. Buffered, these writes filled about 12G of
- *			page cache after a 3M-object fill. On a filesystem
- *			without O_DIRECT, RocksDB will not open unless both
- *			direct options are 0
- *   blob_gc=0|1		blob garbage collection (default 1). With 0, the
- *			bodies of deleted and replaced objects are never
- *			reclaimed: for diagnosis only. Refused with disk=
- *   queue=<bytes>	most record bytes of saves waiting for the writer
- *			(body, headers and metadata); a finished
- *			fetch waits for room beyond it (default the smaller
- *			of 64M and an eighth of the RAM size). With disk=,
- *			also the largest object saved
- *   linger=<µs>		how long the writer lets a short batch fill up,
- *			from the arrival of its first record (default
- *			1000; 0 turns it off)
- *   test_read_fail=<n>	HOGAN_DEBUG builds only: the n-th RocksDB read of a
- *			reload, counted from 1, fails as if RocksDB had
- *			returned an error
- *   test_write_fail=<path>
- *			HOGAN_DEBUG builds only: while the file exists, every
- *			batch write fails as if RocksDB had returned an error
- *   test_ban_fail=<path>
- *			HOGAN_DEBUG builds only: while the file exists, the
- *			key of every new ban fails to be written
- *   test_export_delay=<µs>
- *			HOGAN_DEBUG builds only: sleep at the start of every
- *			ban list export, after Vinyl has taken its snapshot
- *   test_meta_delay=<µs>
- *			HOGAN_DEBUG builds only: sleep in a TTL or ban event
- *			that changes the saved metadata, after its first
- *			check and before it checks again and queues
- *   test_save_gate=<path>
- *			HOGAN_DEBUG builds only: while the file exists, the
- *			writer's copy of a new object waits after reading its
- *			ban and before taking its meta stripe; <path>.held is
- *			created when one starts waiting
- *   test_load_gate=<path>
- *			HOGAN_DEBUG builds only: while the file exists, the
- *			loader waits before each saved object after the first;
- *			<path>.held is created when it starts waiting. The
- *			child does not answer the manager meanwhile
- *   test_flush_fail=<path>
- *			HOGAN_DEBUG builds only: while the file exists, the
- *			flushes of a clean stop fail as if RocksDB had
- *			returned an error, without flushing
- *   test_late_free=<path>
- *			HOGAN_DEBUG builds only: while the file exists, up to
- *			16 frees of saved objects hold their deletes back
- *			until the end of the final close, after the marker
- *			has gone, and write them there as a free after the
- *			writer has stopped would
- *   test_restore_unclean=1
- *			HOGAN_DEBUG builds only: a start after a stop that
- *			was not clean restores the store instead of emptying
- *			it, so that tests can still check what reached disk
- *   test_tag_pending_buckets=1
- *			HOGAN_DEBUG builds only: force pending memberships
- *			into one collision chain to exercise unlinking
- *   test_tag_no_restart=1
- *			HOGAN_DEBUG builds only: keep the child running after a
- *			tag history write error so uncertainty-fence tests can
- *			observe the terminal state
- *   test_tag_pending_probe=<path>
- *			HOGAN_DEBUG builds only: while the file exists, record
- *			pending lookup comparisons and completed drop misses
- *   test_nofile=<n>	HOGAN_DEBUG builds only: set the open file limit to
- *			n instead of raising it
- *   objects=<n>		target for the number of objects hogan serves,
- *			in RAM and on disk together (default off)
- *   disk=<bytes>	target for the space the database directory takes
- *			(default off); live bytes are kept to half of it.
- *			Refused if it leaves no room for garbage, if it
- *			does not fit on the filesystem, or with min_blob=
- *			above 0, memtable=0 or blob_gc=0
- *   gc_cutoff=<fraction>
- *			blob garbage collection age cutoff (default 0.25;
- *			with disk=, 4 x memtable over the live target, at
- *			most 0.1)
- *   test_write_gate=<path>
- *			HOGAN_DEBUG builds only: while the file exists, every
- *			batch write waits before it is made; <path>.held is
- *			created when one starts waiting
- *   test_free_delay=<µs>
- *			HOGAN_DEBUG builds only: sleep in every free, which
- *			mostly runs on the expiry thread
- *   test_compact_idle=<s>
- *			HOGAN_DEBUG builds only: seconds with no save before
- *			deletes ask for a compaction (default 30)
- *   test_unsaved=<bytes>
- *			HOGAN_DEBUG builds only: the keep budget for objects
- *			not saved (default an eighth of the RAM size); the
- *			hard limit is twice it
- *   test_esi_nuke=1	HOGAN_DEBUG builds only: ESI data for an object
- *			created while saves are stopped gets no RAM until
- *			nukes are allowed, as if RAM were full
+ * Capacity limits (objects= and disk=): enforced by removing whole objects
+ * through Vinyl's LRU nuke on allocation (hogan_allocobj()), up to nuke_limit
+ * per fetch. An object stops counting when nuked rather than when expiry
+ * frees it (g_nuked_pending), and temporary overshoot (c_cap_over) is cleared
+ * by later fetches.
  *
- * The caps. objects= and disk= are kept by removing whole objects through
- * Vinyl's LRU nuke when a new object is created (hogan_allocobj()), least
- * recently used first, up to nuke_limit per fetch. An object stops counting
- * against them when it is nuked, not when the expiry thread frees it
- * (g_nuked_pending), and a new object is created even when nothing can be
- * nuked (c_cap_over): later new objects remove that overshoot too.
+ * disk= enforces two bounds: live record bytes stay near half of disk= via
+ * LRU nukes (leaving half for obsolete blobs and compaction output), and
+ * physical allocated blocks plus g_disk_reserve pause new saves when they
+ * reach disk= or when the filesystem lacks space for one body compaction
+ * (c_disk_full). Objects larger than min(queue=, live_target / 8) are refused
+ * (c_too_big) and diverted to Transient when Content-Length is known.
  *
- * disk= is two limits. Live bytes, hogan's count of the key and value bytes
- * of its objects' records, are kept at or under half of disk= by nuking;
- * the rest is room for garbage that compaction and blob garbage collection
- * have not reclaimed yet. Physical bytes, the blocks allocated to the files
- * in the directory, are kept under disk= by not saving new objects while
- * they plus a reserve for work RocksDB already has in hand reach it, or
- * while the filesystem is too short of space for one body compaction
- * (c_disk_full). Nothing in RocksDB bounds the output of a single
- * compaction in bytes, so disk= is a target kept with headroom, not a
- * guarantee. An object larger than an eighth of the live target, or than
- * queue=, is not saved at all (c_too_big). One that is too big and has a
- * Content-Length is refused at creation, and Vinyl keeps it in Transient
- * storage for shortlived seconds.
+ * Unsaved objects (created during disk pressure, shutdown, or found unsavable
+ * at fetch end) cannot be demoted to disk stubs. They live in dedicated RAM
+ * sub-budgets (keep budget 1/8 RAM, combined in-flight hard limit 1/4 RAM)
+ * and never trigger Vinyl LRU nukes, because LRU victims are mostly disk-only
+ * stubs that free no body RAM.
  *
- * Objects not saved for any other reason stay in hogan's RAM, within a
- * budget: created while saves are stopped (c_disk_full) or after the
- * warning that the child is stopping (c_stop_unsaved), or found unsaved
- * when the fetch ends. Hogan's eviction cannot drop them, because they are
- * not on disk, so they are counted in real bytes. While the fetch runs,
- * objects created during a stop of saves hold a reservation that grows
- * with the body, and together with finished unsaved objects stay under the
- * hard limit, a quarter of the RAM size: a new object over it goes to
- * Transient, and a body that would grow past it fails its fetch. Their
- * allocations never make Vinyl nuke: what an LRU nuke finds is mostly
- * stubs, so it would delete saved objects for no RAM. When the fetch ends,
- * an unsaved object is kept for shortlived seconds while finished unsaved
- * objects stay within the keep budget, an eighth of the RAM size, and is
- * expired at once otherwise (hogan_allocobj(), hogan_getspace(),
- * hogan_bocdone()).
- *
- * The RAM size covers bodies and object headers only. RocksDB's memtables
- * and block cache come on top: up to 4.25 x memtable + blockcache (1104M
- * at 2G with the defaults, 152M at 256M: three body buffers, two of a
- * quarter memtable each for meta and for fixed, two of an eighth for the
- * default family, which wal=1 does not give it; tag_gen's two of a quarter
- * more with tags), plus the batch being written (up to
- * the queue size in body copies) and Vinyl's own memory. A body reload that
- * cannot get room by dropping objects goes over the RAM size (c_overcommit)
- * by about the bodies being delivered; later allocations drop objects to
- * win it back. Attributes read back for a lookup or a ban also go over it,
- * and the writer thread wins that back.
+ * The configured RAM size covers cached bodies and headers only. Additional
+ * RAM is used by RocksDB memtables and block cache (4.25 x memtable +
+ * blockcache untagged; 4.75 x memtable + blockcache with tags), the active
+ * writer batch, tag_filter=/reaper structures, per-object stubs, and Vinyl
+ * itself. Overcommitted reloads (header-only reads under oh->mtx, or busy
+ * body reloads) are reclaimed back toward the RAM cap by later allocations
+ * and the writer thread.
  */
 
 #include "config.h"
@@ -266,18 +114,16 @@
 #define HOGAN_EVICT_SCAN  64
 #define HOGAN_EVICT_EMPTY 16
 #define HOGAN_BATCH	  256
-/* A batch of nothing but metadata updates may grow to this. At sync=1 a
- * restart is bound by the writer's syncs, one per batch, and the loader
- * queues one update per object it attaches to the newest ban. Any other
- * record kind holds a batch to HOGAN_BATCH, so a save never shares a sync
- * with more than HOGAN_BATCH - 1 other records. */
+/* Metadata-only batches can grow up to HOGAN_META_BATCH so loader ban-update
+ * bursts amortize RocksDB write overhead. Any other record kind caps the
+ * batch at HOGAN_BATCH so saves are not delayed behind a large metadata burst. */
 #define HOGAN_META_BATCH 2048
 /* The loader waits once more records than this are in the queue, unless
  * writes are failing: two metadata batches, at 128 bytes of heap a record,
- * so that one is ready while the writer syncs the other. This holds the
- * queue near the limit, not under it: the loader checks after each record
- * it adds, other producers do not wait here, and the batch the writer has
- * taken is no longer counted. */
+ * so one batch is ready while the writer commits the other. This holds the
+ * queue near the limit, not strictly under it: the loader checks after each
+ * record it adds, other producers do not wait here, and the batch the writer
+ * has taken is no longer counted. */
 #define HOGAN_LOAD_QUEUE (2 * HOGAN_META_BATCH)
 /* New bans remembered for finding the bound of an export (struct
  * hogan_bannew). */
@@ -2276,6 +2122,8 @@ static inline uint64_t hogan_mix(uint64_t h)
 	return h;
 }
 
+/* Shift past the low 8 bits already used to select one of the 256 shards so
+ * entries within a shard spread uniformly instead of clustering on slot 0. */
 static size_t hogan_reg_slot(uint64_t id, size_t capacity)
 {
 	return (hogan_mix(id) >> 8) & (capacity - 1);
@@ -2357,6 +2205,8 @@ static void hogan_reg_remove(struct hogan_sc *sc, struct objcore *oc, struct hog
 		hole = (hole + 1) & mask;
 	}
 	for (next = (hole + 1) & mask; r->slots[next] != NULL; next = (next + 1) & mask) {
+		/* Pull next back into hole if hole lies closer to next's home
+		 * slot in circular probe distance, preserving linear-probe chains. */
 		home = hogan_reg_slot(hogan_ho(r->slots[next])->id, r->capacity);
 		if (((hole - home) & mask) < ((next - home) & mask)) {
 			r->slots[hole] = r->slots[next];
@@ -2639,8 +2489,10 @@ static enum hogan_tag_verdict hogan_tag_digests_check(struct hogan_sc *sc, uint6
 }
 
 /* Obtain 304 source digests strictly outside tags.order_mtx / tags.view_mtx /
- * oh->mtx / q.mtx. Returns 0 on success (*out_n == 0 if no check needed), 1 to
- * reject/fail closed (dying, missing/corrupt cf_fixed, or OOM). */
+ * oh->mtx / q.mtx. Lookup order is resident slice (when stale_oc is pinned) ->
+ * pending uncommitted save -> RocksDB cf_fixed. Returns 0 on success (*out_n == 0
+ * if no check needed), 1 to reject/fail closed (dying, missing/corrupt cf_fixed,
+ * or OOM). */
 static int hogan_tag_304_src_prepare(struct hogan_sc *sc, const struct hogan_304_src *src,
     const struct objcore *stale_oc, struct hg_digest *stack_buf, unsigned stack_cap,
     const struct hg_digest **out_digests, struct hg_digest **heap_out, unsigned *out_n)
@@ -2746,9 +2598,11 @@ static enum hogan_tag_verdict hogan_tag_304_src_check(struct hogan_sc *sc,
 }
 
 /* Caller holds tags.view_mtx. Revalidates a 304 source after an unlocked
- * hogan_tag_304_src_check() returned HTG_FRESH. Returns 0 if clean, 1 if
- * stale, or -1 to retry (a purge crossed the gen_high shortcut or the commit
- * ring wrapped). */
+ * hogan_tag_304_src_check() returned HTG_FRESH. src_n == 0 signals that the
+ * check took the gen_high fast path without reading digests, so revalidation
+ * checks src->id > gen_high instead of scanning the commit ring. Returns 0 if
+ * clean, 1 if stale, or -1 to retry (a purge crossed the shortcut or the ring
+ * wrapped). */
 static int hogan_tag_304_revalidate_locked(const struct hogan_sc *sc,
     const struct hogan_304_src *src, uint64_t src_cseq, const struct hg_digest *src_d,
     unsigned src_n)
@@ -2861,6 +2715,9 @@ static int hogan_tag_register(
 	p->bytes = bytes;
 	p->set = set;
 
+	/* Retry up to 5 times if a concurrent purge wraps the commit ring or
+	 * invalidates the 304 gen_high fast path; a verified stale verdict (1)
+	 * breaks immediately to reject publication. */
 	for (unsigned attempt = 0; attempt < 5; attempt++) {
 		enum hogan_tag_verdict sv;
 		int		       r_set, r_src = 0;
@@ -2879,6 +2736,9 @@ static int hogan_tag_register(
 		hogan_order_lock(sc);
 		fs = hogan_tag_fetch_locked(sc, bo);
 		PTOK(pthread_mutex_lock(&sc->tags.view_mtx));
+		/* Re-verify reservation ownership under order_mtx + view_mtx:
+		 * an unreserved fetch got a fresh next_id in hogan_stub_new()
+		 * and must be rejected here because ho->id != fs->reservation. */
 		if (sc->tags.uncertain || sc->tags.startup_unready || fs == NULL ||
 		    fs->bo->fetch_objcore != oc || fs->reservation == 0 ||
 		    ho->id != fs->reservation ||
@@ -3651,6 +3511,9 @@ static void *hogan_writer(void *priv)
 			case HR_SAVE:
 				ho = hogan_ho(r->u.save.oc);
 				queued_bytes += r->u.save.qbytes;
+				/* Savepoint isolates each object's 3-CF writes so a
+				 * cancelled or failed copy rolls back cleanly without
+				 * discarding the rest of the batch. */
 				rocksdb_writebatch_set_save_point(wb);
 				prior_mark = sc->id_mark;
 				len = hogan_batch_save(sc, wb, r->u.save.oc, &charge);
@@ -3750,9 +3613,9 @@ static void *hogan_writer(void *priv)
 		}
 
 		err = hogan_batch_write(sc, wb);
-		/* The WAL grows by about this much at once, and the flush
-		 * writes it again later; the reserve covers the flush. With
-		 * wal=0 only the flush writes it, so this counts it early. */
+		/* Account written bytes immediately against the disk budget:
+		 * ordinary writes skip the WAL and hit disk on flush, so this
+		 * prevents overshooting disk= between periodic directory scans. */
 		(void)rocksdb_writebatch_data(wb, &wbsize);
 		__atomic_add_fetch(&sc->disk.written, (uint64_t)wbsize, __ATOMIC_RELEASE);
 		rocksdb_writebatch_destroy(wb);
@@ -3788,6 +3651,9 @@ static void *hogan_writer(void *priv)
 			    "stopping");
 			continue;
 		}
+		/* Drop pending tag memberships only after rocksdb_write() commits
+		 * cf_fixed, and before written_seq advances (which allows RAM
+		 * eviction), so stale() never loses its digest source in between. */
 		if (ntag_saved > 0) {
 #ifdef HOGAN_DEBUG
 			ntag_dropped = hogan_tag_pending_drop_batch(sc, tag_saved, ntag_saved);
@@ -4550,7 +4416,10 @@ static void hogan_stub_new(struct objcore *oc)
 	ho->charged = bytes;
 	ho->magic = HOGAN_OBJ_MAGIC;
 	/* A tagged fetch reserved this id before reading the origin. Transfer it
-	 * exactly once so a purge that completed during the fetch still wins. */
+	 * exactly once so a purge that completed during the fetch still wins.
+	 * Unreserved fetches still take a unique next_id for untagged storage;
+	 * if they carry tags, hogan_tag_register() catches ho->id != reservation
+	 * and rejects reusable publication. */
 	fs = NULL;
 	if (sc->cfg.tags_header != NULL) {
 		struct busyobj *bo = THR_GetBusyobj();
@@ -5379,9 +5248,9 @@ static vai_hdl v_matchproto_(vai_init_f) hogan_vai_init(
     struct worker *wrk, struct objcore *oc, struct ws *ws, vai_notify_cb *notify, void *notify_priv)
 {
 
-	/* At this Vinyl commit only SML_iterator() calls vai_init, after
-	 * hogan_iterator() has already loaded the body, so this cannot fail
-	 * there. A NULL return would trip its AN(hdl). */
+	/* SML_iterator() calls vai_init after hogan_iterator() has already
+	 * loaded the body, so this cannot fail on that path; a NULL return
+	 * would trip SML_iterator()'s AN(hdl). */
 	if (hogan_ensure_body(wrk, oc))
 		return NULL;
 	return SML_methods.vai_init(wrk, oc, ws, notify, notify_priv);
@@ -5596,31 +5465,6 @@ static void v_matchproto_(obj_event_f)
  * A request told so restarts, which uses one of its max_restarts, and one
  * that sits through more rejected fetches in a row than that is answered
  * with a 503. The documented VCL therefore passes on its last restart.
- *
- * Vinyl's lookup filter would spare a waiter the restart. While req->vcf
- * is set, hsh_rush_match() refuses the object handed over, and
- * HSH_Lookup() drops it and looks again, skipping the dying one: the
- * waiter fetches or waits anew without a restart. To use it:
- *  - Add a VMOD function, for vcl_recv or vcl_hash, that allocates a
- *    struct vcf on the request's workspace and sets req->vcf, as
- *    vmod_debug's catflap() does. Vinyl clears req->vcf after every
- *    lookup, so the VCL must call it on every pass, restarts included,
- *    and the documented VCL gains a required call.
- *  - Its callback need only return VCF_DEFAULT: a set req->vcf is the
- *    whole effect. It runs under oh->mtx, so it can neither judge an
- *    object nor take hogan_rej_mtx.
- *  - Decide what the requests waiting for a tagged response in Transient
- *    get. That response is killed, not rejected, and they share it. With
- *    the filter each would fetch in turn: the lookup skips a dying object
- *    before it asks the filter.
- *  - Measure it under load. Every woken waiter then takes oh->mtx for a
- *    lookup of its own, the queueing that Vinyl's hand-over avoids.
- *  - Keep the list and stale()'s use of it. The request that made a
- *    rejected fetch, and a lookup that found the object before it was
- *    judged, do not come through the hand-over.
- * cache_int.h calls the filter "deliberately undocumented, use at your
- * peril", and setting req->vcf writes a field of Vinyl's request, so it
- * wants agreeing before it is built.
  */
 
 struct hogan_rej {
@@ -5997,6 +5841,9 @@ static void v_matchproto_(obj_event_f)
 	CHECK_OBJ_NOTNULL(oc, OBJCORE_MAGIC);
 	if (sc->cfg.tags_header == NULL)
 		return;
+	/* Register live tagged objects on OEV_INSERT (not hogan_stub_new or
+	 * hogan_objsetstate) so every registered oc is guaranteed to reach
+	 * OEV_EXPIRE for removal and already carries its final HO_F_TAGGED flag. */
 	if (sc->cfg.reaper && !hogan_closing(sc) && oc->stobj->stevedore == sc->stv &&
 	    oc->stobj->priv2 != 0 && (hogan_flags(hogan_ho(oc)) & HO_F_TAGGED))
 		(void)hogan_reg_insert(sc, oc, hogan_ho(oc));
@@ -6243,10 +6090,9 @@ static void v_matchproto_(storage_banexport_f)
 	if (queued)
 		return;
 
-	/* After the final close, which comes after BAN_Shutdown()'s export:
-	 * nothing reaches this today. bans_mtx keeps to the writer's rule
-	 * that an export is written only after every export taken before
-	 * it, so an older list cannot land on a newer one's deletes. */
+	/* Fallback path if Vinyl exports bans after final close (when the writer
+	 * thread has stopped). bans_mtx preserves the writer's ordering rule so
+	 * an older export snapshot cannot overwrite a newer export's deletes. */
 	PTOK(pthread_mutex_lock(&sc->q.bans_mtx));
 	PTOK(pthread_mutex_lock(&sc->q.mtx));
 	take = hogan_bans_take(sc, r);
@@ -6399,9 +6245,8 @@ static int hogan_db_clear(struct hogan_sc *sc, uint64_t lo, uint64_t hi, const c
 	return 1;
 }
 
-/* The loader can find millions of stale records after a broad purge.  It
- * owns this batch, so synchronous durability is unchanged while one WAL
- * write covers a bounded group of rejected ids. */
+/* The loader can find millions of stale records after a broad purge; batch
+ * their deletes in groups of HOGAN_BATCH to amortize rocksdb_write() calls. */
 static int hogan_load_delete_flush(struct hogan_sc *sc, rocksdb_writebatch_t **wbp, unsigned *nids)
 {
 	rocksdb_writebatch_t *wb;
@@ -6436,8 +6281,6 @@ static int hogan_load_delete_add(
 	return 1;
 }
 
-/* Move it to the next entry with an 8-byte key, if any, and return its
- * id. */
 static int hogan_iter_id(rocksdb_iterator_t *it, uint64_t *id)
 {
 	const char *k;
@@ -6453,7 +6296,6 @@ static int hogan_iter_id(rocksdb_iterator_t *it, uint64_t *id)
 	return 0;
 }
 
-/* hogan_iter_id(), backwards. */
 static int hogan_iter_id_prev(rocksdb_iterator_t *it, uint64_t *id)
 {
 	const char *k;
@@ -6983,15 +6825,13 @@ loader_done:
 
 /* Without a bound RocksDB keeps every table and blob file it has opened
  * open, and BlobDB writes a blob file per memtable flush, so a cache keeps
- * about its body bytes divided by memtable= of them: 801 blob files and 256
- * SSTs at 3M objects and 128m. Once the process runs out of descriptors the
- * next file RocksDB opens fails, and when that is a new WAL, RocksDB takes
- * no more writes until it is reopened. max_open_files bounds the table
- * cache, which holds the open blob files too. Hogan raises the soft limit
- * to the hard one and gives RocksDB's table cache half of it, less what
- * RocksDB keeps open outside that cache: the WAL, MANIFEST and LOG, and the
- * files a flush or compaction writes. The other half is Vinyl's, for its
- * sockets.
+ * roughly its body bytes divided by memtable= of them. Once the process runs
+ * out of descriptors the next RocksDB file open (flush, compaction, or read)
+ * fails, which can wedge writes until reopen. max_open_files bounds the table
+ * cache, which holds open blob files too. Hogan raises the soft limit to the
+ * hard limit and gives RocksDB half minus HOGAN_FD_UNCACHED (for MANIFEST,
+ * INFO LOG, and active flush/compaction files), leaving the other half for
+ * Vinyl sockets.
  *
  * Fewer, larger blob files would need a larger memtable, which is RAM
  * outside the cache size, or blob_file_starting_level, which writes every
@@ -7169,11 +7009,10 @@ static void hogan_db_open(struct hogan_sc *sc)
 	}
 
 	/* Metadata gets separate buffers so fixed-record reads and TTL rewrites
-	 * do not need to traverse the body's BlobDB records. */
-	/* RocksDB's own 64M write buffer for the default family, which holds
-	 * a few small keys: without the WAL nothing triggers "WAL Full"
-	 * flushes, and a purge's floor and high-water keys, written each time,
-	 * would fill it to 64M over hours. */
+	 * do not need to traverse the body's BlobDB records. Shrink the default
+	 * CF from RocksDB's 64 MiB default to memtable / 8: because ordinary
+	 * writes skip the WAL, no WAL-size limit forces flushes, so frequent
+	 * tag_gen_high updates would otherwise fill 64 MiB in RAM over hours. */
 	sc->defaultopt = rocksdb_options_create_copy(sc->dbopt);
 	rocksdb_options_set_write_buffer_size(sc->defaultopt, sc->cfg.memtable / 8);
 	rocksdb_options_set_max_write_buffer_number(sc->defaultopt, 2);
@@ -7328,7 +7167,7 @@ static void hogan_db_open(struct hogan_sc *sc)
 		WRONG("hogan: cannot load tag generation history");
 
 	/* Ids carry on from the id mark, or from the newest record if that
-	 * is higher: a database from a build without the mark has none. */
+	 * is higher (an empty or newly migrated store may have no mark yet). */
 	v = rocksdb_get_cf(sc->db, sc->ropt, sc->cf_default, hogan_idmark_key,
 	    sizeof hogan_idmark_key - 1, &vl, &err);
 	if (err != NULL) {
@@ -7637,11 +7476,9 @@ static void *hogan_compactor(void *priv)
 		HSTAT_ADD(sc, c_disk_compact, 1);
 		if (want != HC_IDLE)
 			HSTAT_ADD(sc, c_disk_compact_stopped, 1);
-		/* Every column family: a WAL file goes only once every
-		 * memtable with records in it is flushed. Flushing the body
-		 * alone left the meta, fixed and default memtables holding
-		 * the WAL when no writes came to fill them: 66 MB of it at
-		 * disk=768M, with saves stopped for good. */
+		/* Flush every column family so pending deletes and tombstones in
+		 * meta, fixed, tag_gen, and default reach SSTs and can be compacted
+		 * alongside body, rather than lingering in partially filled memtables. */
 		for (i = 0; i < 5; i++) {
 			rocksdb_flush_cf(sc->db, fo, cfs[i], &err);
 			if (err != NULL) {
@@ -7735,9 +7572,8 @@ static void hogan_compact_maybe(struct hogan_sc *sc, int stopped)
 	}
 	sc->disk.c_del_seen = del;
 	sc->disk.c_stuck_seen = __atomic_load_n(&sc->disk.stuck_bytes, __ATOMIC_RELAXED);
-	/* With the filesystem too short for a compaction, a flush alone:
-	 * it writes little, and it lets RocksDB drop WAL files, which may be
-	 * what brings the free space back. */
+	/* When the filesystem lacks room for a body compaction, request flushes
+	 * only so we do not fill the disk with temporary compaction output. */
 	sc->disk.c_want = !stopped ? HC_IDLE : sc->disk.fs_short ? HC_FLUSH : HC_FORCE;
 	sc->disk.c_forced_from = phys;
 	PTOK(pthread_cond_signal(&sc->disk.c_cond));
@@ -8135,6 +7971,8 @@ static void v_matchproto_(storage_open_f) hogan_open(struct stevedore *st)
 	(void)ObjSubscribeEvents(hogan_oc_expire, sc, OEV_EXPIRE);
 	WRK_BgThread(&sc->load.loader, "hogan-load", hogan_loader, sc);
 	PTOK(pthread_join(sc->load.loader, NULL));
+	/* Start the reaper only after restoration finishes so the object
+	 * registry is populated and no background kills race the loader. */
 	if (sc->cfg.tags_header != NULL && sc->cfg.reaper) {
 		WRK_BgThread(&sc->reaper.thread, "hogan-reaper", hogan_reaper, sc);
 		sc->reaper.started = 1;
@@ -8216,12 +8054,19 @@ static void v_matchproto_(storage_close_f) hogan_close(const struct stevedore *s
 	struct hogan_sc *sc;
 	int		 i;
 
-	/* Vinyl calls this twice: from STV_warn() with warn=1 once it has
-	 * stopped accepting connections and the ban lurker has stopped,
-	 * though requests already running go on, and from STV_close() with
-	 * warn=0 after VCL_Shutdown() has waited for those requests and the
-	 * expiry thread has stopped. Joining on both crashed in
-	 * pthread_join. */
+	/* Two-phase shutdown: Vinyl calls STV_warn() (warn=1) once listening
+	 * sockets close while in-flight requests finish, then STV_close()
+	 * (warn=0) after requests and expiry stop. Joining threads in the wrong
+	 * phase would either double-join or cut off still-running requests.
+	 *
+	 * Teardown dependency order:
+	 *  warn=1: stop new saves, join reaper (stops background HSH_Kill) and
+	 *          wiper (stops background unlinks).
+	 *  warn=0: join purger (last writer to reaper.pending, commit_ring,
+	 *          and tag filter) -> join gauges -> free commit_ring/filter ->
+	 *          abort/join compactor -> drain/join writer (last RocksDB
+	 *          background writer) -> flush all CFs -> write hogan.closed ->
+	 *          remove hogan.open marker. */
 	CAST_OBJ_NOTNULL(sc, st->priv, HOGAN_SC_MAGIC);
 	if (warn) {
 		/* No new saves. Deletes and metadata updates still queue:

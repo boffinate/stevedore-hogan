@@ -28,7 +28,7 @@ The harness is built for a dedicated Linux benchmark host with at least 12 CPUs 
 ## Prerequisites
 
 - Docker, Git, Bash and `sha256sum` on the host. Nothing else is installed on the host; every build and every run happens in containers.
-- The base image `vinyl-cache-ubuntu-build:latest`, built as [docs/building.md](../docs/building.md#prepare-the-docker-environment) describes. `build-image.sh --base` names another.
+- The base image `vinyl-cache-ubuntu-build:latest`, built as [docs/building.md](../docs/building.md#build-from-a-vinyl-source-tree) describes. `build-image.sh --base` names another.
 - For `make-sources.sh`: local checkouts of Vinyl (with its `vtest2` submodule), Slash, libvmod-cachetag and varnish-modules that hold the locked commits. Nothing is fetched.
 - On the benchmark host: a data disk for the stores, an idle machine, and the CPU sets below.
 
@@ -67,7 +67,7 @@ benchmark/build-image.sh --debug                # HOGAN_DEBUG=1, tag ...-debug
 | --- | --- | --- |
 | `--ref REF` | `HEAD` | The Hogan commit to build, from `git archive`. Any commit whose tree builds against unpatched Vinyl; one with `patches/vinyl/` is refused. |
 | `--tag TAG` | `hogan-bench:<12 hex>` | Image tag; `-dirty` and `-debug` are added to the default when they apply. |
-| `--debug` | off | Build Hogan with `HOGAN_DEBUG=1`, which compiles in the test-only options of [docs/testing.md](../docs/testing.md). Only for runs that need them. |
+| `--debug` | off | Build Hogan with `HOGAN_DEBUG=1`, which compiles in the debug-only `test_*` options. Only for runs that need them. |
 | `--allow-dirty` | off | Build although a tracked file has changed or `benchmark/` has untracked files. A dirty build of `HEAD` builds the working tree's tracked files. |
 | `--sources DIR` | `$BENCH_SOURCES` or `.work/benchmark/sources` | The tarballs. |
 | `--base IMAGE` | `vinyl-cache-ubuntu-build:latest` | Base image. |

@@ -209,6 +209,8 @@ static int hogan_stale_finish(const struct vrt_ctx *ctx, struct hogan_sc *sc, st
 		HSTAT_ADD(sc, c_tag_stale_generation, 1);
 	if (stale)
 		HSH_Kill(oc);
+	/* Memoize deterministic fresh/stale verdicts for this request; never
+	 * memoize HTG_UNAVAILABLE so a transient read error can retry cleanly. */
 	if (tv != HTG_UNAVAILABLE && !stale)
 		hogan_stale_memo_put(ctx, oc, counter, 0);
 	else if (tv == HTG_STALE)
@@ -457,6 +459,8 @@ int hogan_tag_stale(const struct vrt_ctx *ctx)
 
 		tv = hogan_tag_digests_check(
 		    sc, id, digests, n, &counter, NULL, &uncertain, &startup, 0);
+		/* Lazily cache parsed tag digests on live resident objects so later hits
+		 * skip cf_fixed reads; skip stubs and dying objects. */
 		if (tv == HTG_FRESH && !hogan_stale_dying(sc, oc, ho) && hogan_ho(oc)->id == id &&
 		    !(hogan_flags(ho) & HO_F_STUB))
 			hogan_res_attach_digests(sc, oc, digests, n);

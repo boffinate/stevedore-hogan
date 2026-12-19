@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* RFC 9110 tchar. c != 0 is required because strchr() matches the NUL terminator. */
 static bool ht_token(unsigned char c)
 {
 	return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
@@ -73,6 +74,7 @@ struct hogan_tagset *hogan_tags_parse(
 		end = i;
 		while (i < l && (p[i] == ' ' || p[i] == '\t'))
 			i++;
+		/* O(n^2) dedup avoids extra allocations; n is bounded by max_tags (<= 512). */
 		for (unsigned u = 0; u < r->n; u++)
 			if (r->tag[u].len == end - start &&
 			    memcmp(r->tag[u].ptr, p + start, end - start) == 0) {

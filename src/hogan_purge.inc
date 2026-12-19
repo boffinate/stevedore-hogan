@@ -1,9 +1,11 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
+/* Synchronous tag-purge writer and VMOD invalidate path, included from
+ * hogan_storage.c. */
 
 /* Persist each purged tag's latest generation in cf_tag_gen (keyed by 16-byte
- * digest, value 8-byte big-endian generation) without trimming or advancing a
- * history floor; tag_gen_floor stays 0 alongside tag_gen_high so startup and
- * offline audits still verify paired boundary records.
+ * digest, value 8-byte big-endian generation). tag_gen_floor is always written
+ * as 0 alongside tag_gen_high so startup and offline audits verify paired
+ * boundary records.
  *
  * Ordering and linearizability across unlocked readers:
  *  1. Under tags.order_mtx, draw monotonic generations from next_id (shared
@@ -91,12 +93,12 @@ static int hogan_tag_generation_write(
 #endif
 	if (injected)
 		goto done;
-	/* Make the complete invalidation visible before its synchronous write.
-	 * That makes matching content unavailable a little before acknowledgement,
-	 * which is conservative. More importantly, it lets unrelated work and
-	 * fetches with later reservations proceed while storage acknowledges the
-	 * purge. A write outcome after this point can be ambiguous, so errors
-	 * fence serving instead of rolling the view back. */
+	/* Publish the invalidation view before calling rocksdb_write(). That
+	 * makes matching content stale slightly before acknowledgement, which
+	 * is conservative, and lets concurrent fetches and unrelated hits run
+	 * unlocked while RocksDB accepts the batch. Because a write failure
+	 * after publication can be ambiguous, errors fence serving instead of
+	 * rolling the view back. */
 	PTOK(pthread_mutex_lock(&sc->tags.view_mtx));
 	memcpy(sc->tags.in_flight.entries, updates, nupdates * sizeof updates[0]);
 	sc->tags.in_flight.n = nupdates;
@@ -215,6 +217,7 @@ static void *hogan_tag_gen_writer(struct worker *wrk, void *priv)
 		sc->stats->g_tag_purge_jobs = sc->tags.purge_count;
 		PTOK(pthread_cond_broadcast(&sc->tags.purge_cond));
 		PTOK(pthread_mutex_unlock(&sc->tags.purge_mtx));
+		/* Sweep rejected non-Hogan objects even during quiet hit periods. */
 		hogan_reject_sweep(wrk);
 		PTOK(pthread_mutex_lock(&sc->tags.purge_mtx));
 	}
@@ -233,11 +236,11 @@ static int hogan_tag_invalidate_inner(const struct vrt_ctx *ctx, const char *sto
 		return -1;
 	hogan_reject_sweep(ctx->req->wrk);
 	sc = hogan_tag_store(store);
-	/* History is loaded synchronously at open. Object restoration cannot
-	 * hide a dependency from generation checks, so it is not an admission gate. */
-	/* Startup quarantine blocks cached service and publication, but the
-	 * controller must still replay invalidations before it can reconcile.
-	 * The purger itself serializes an ambiguous outcome behind tags.order_mtx. */
+	/* History is loaded synchronously at open, so object restoration cannot
+	 * hide a dependency from generation checks. Startup quarantine blocks
+	 * cached service and publication, but purges remain open so a controller
+	 * can replay missed invalidations before reconciling; an ambiguous write
+	 * outcome is serialized behind tags.order_mtx by the purger. */
 	if (sc == NULL || sc->cfg.tags_header == NULL || !sc->tags.purge_started)
 		return -1;
 	set = hogan_tags_parse(tag, strlen(tag), 1, sc->cfg.tag_max_bytes, NULL);
@@ -251,6 +254,8 @@ static int hogan_tag_invalidate_inner(const struct vrt_ctx *ctx, const char *sto
 	if (job.tag == NULL)
 		return -1;
 	PTOK(pthread_mutex_lock(&sc->tags.purge_mtx));
+	/* Cap queued + in-flight purges at 16 so every batch fits in a fixed-size
+	 * commit_ring slot and purge storms fail fast instead of growing RAM. */
 	if (sc->tags.purge_stop || sc->tags.purge_count >= 16) {
 		PTOK(pthread_mutex_unlock(&sc->tags.purge_mtx));
 		HSTAT_ADD(sc, c_tag_purge_refused, 1);

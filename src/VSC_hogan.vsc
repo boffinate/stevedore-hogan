@@ -137,8 +137,8 @@
 
 	Every try counts. The writer writes the same batch again, after a
 	pause that doubles from 1 ms to a second, until RocksDB takes it.
-	Some errors, such as a failed WAL creation, RocksDB keeps returning
-	until the database is reopened, which takes a restart of the child.
+	Some RocksDB errors remain latched until the database is reopened,
+	which takes a restart of the child.
 
 .. vinyl_vsc:: c_write_recover
 	:type:	counter
@@ -202,8 +202,7 @@
 	is reopened, which takes a restart of the child; c_write_fail then
 	rises while saves are queued. Each rise is also logged, to stderr and as an
 	Error record with no VXID. RocksDB's LOG says what failed. A batch write that
-	fails in the writer, a failed WAL write among them, is not counted
-	here; it shows in c_write_fail.
+	fails in the writer is not counted here; it shows in c_write_fail.
 
 .. vinyl_vsc:: c_meta_update
 	:type:	counter

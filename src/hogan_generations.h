@@ -14,14 +14,14 @@ struct hg_digest {
 	uint8_t bytes[HG_DIGEST_LEN];
 };
 
-/* A digest and its recorded purge generation. */
 struct hg_entry {
 	struct hg_digest digest;
 	uint64_t	 generation;
 };
 
-/* Stable 128-bit digest for a parsed tag. The two independent streams make
- * accidental collisions impractical for the bounded cache namespace. */
+/* Stable 128-bit digest for a parsed tag. Persisted verbatim in cf_tag_gen
+ * keys and cf_fixed packed suffixes, so the algorithm is format-frozen.
+ * The two independent streams make accidental collisions impractical. */
 void hg_digest_tag(const void *, size_t, struct hg_digest *);
 int  hg_digest_cmp(const struct hg_digest *, const struct hg_digest *);
 

@@ -5,7 +5,12 @@
 
 struct vrt_ctx;
 
-/* State lives in the extension, shared by every VCL and VMOD instance. */
+/* State lives in the extension, shared by every VCL and VMOD instance.
+ * Return conventions:
+ *  - begin_fetch: 0 on success, 1 on failure.
+ *  - invalidate, reconcile: 0 on success, -1 on failure.
+ *  - ready, stale: boolean 0 or 1.
+ *  - stopping: 1 if stopping, 0 if running, -1 if store is unknown. */
 int	    hogan_tag_begin_fetch(const struct vrt_ctx *, const char *);
 int	    hogan_tag_invalidate(const struct vrt_ctx *, const char *, const char *);
 int	    hogan_tag_stale(const struct vrt_ctx *);

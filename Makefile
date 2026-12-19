@@ -80,9 +80,8 @@ DEBUG_DEFS	:= -DHOGAN_DEBUG
 endif
 
 # HOGAN_EXPERIMENT_SUITE=<options> builds hogan for running the test suite
-# with those RocksDB tuning options (docs/experiments.md), comma-separated,
-# as the defaults of every store. For testing only; see
-# scripts/docker-test.sh.
+# with those RocksDB tuning options, comma-separated, as the defaults of
+# every store. For testing only; see scripts/docker-test.sh.
 ifneq ($(HOGAN_EXPERIMENT_SUITE),)
 DEBUG_DEFS	+= -DHOGAN_EXPERIMENT_SUITE='"$(HOGAN_EXPERIMENT_SUITE)"'
 endif

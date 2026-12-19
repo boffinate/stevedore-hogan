@@ -1,6 +1,6 @@
 # Additional test tools
 
-The main regression, fault-injection, model and mutation suites live in `scripts/`; see [building](../docs/building.md) and [testing](../docs/testing.md). The tools here provide additional gzip, capacity-pressure and safe-empty recovery checks. They do not establish production capacity or latency guarantees.
+The main regression, fault-injection, model and mutation suites live in `scripts/`; see [building](../docs/building.md). The tools here provide additional gzip, capacity-pressure and safe-empty recovery checks. They do not establish production capacity or latency guarantees.
 
 Run these tools inside Docker on Linux or through OrbStack. Build the tree first with `HOGAN_DEBUG=0 scripts/docker-test.sh`. This prepares `.work/vinyl-prefix`, `.work/hogan-production` and the pinned RocksDB library used by the stopped-store verifier. Use the build image named by `scripts/docker-image.sh`.
 

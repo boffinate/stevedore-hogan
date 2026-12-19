@@ -9,11 +9,10 @@ static int hogan_isdigit(char c)
 	return c >= '0' && c <= '9';
 }
 
-/* The options that tune RocksDB: four whose defaults were chosen by
- * measurement, and the experimental body_memtables= and read_pin_l0=
- * (docs/experiments.md). Returns 0 when arg is not one of them. Otherwise
- * 1, with *ep set to what is wrong with the value, or to NULL once the
- * value is stored. */
+/* Parse RocksDB tuning options (flush_threads, small_memtable_div,
+ * read_filter) plus internal measurement switches (body_memtables,
+ * read_pin_l0). Returns 1 if arg matched one of these options (with *ep set
+ * to an error message on invalid values, or NULL on success), 0 otherwise. */
 static int hogan_tuning_arg(struct hogan_sc *sc, const char *arg, const char **ep)
 {
 	const char   *v, *e;
@@ -132,6 +131,8 @@ static void hogan_parse_args(struct hogan_sc *sc, const char *name, int ac, char
 				e = NULL;
 			}
 		} else if (!strncmp(arg, "sst_index=", 10)) {
+			/* 0 = binary (monolithic), 1 = partitioned fixed CF only,
+			 * 2 = partitioned across all CFs. */
 			e = NULL;
 			if (!strcmp(arg + 10, "binary"))
 				sc->cfg.sst_index = 0;

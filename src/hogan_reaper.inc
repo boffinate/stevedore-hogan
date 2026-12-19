@@ -1,12 +1,31 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
-/* Background tag reaper, included from hogan_storage.c before hogan_purge.inc. */
+/* Best-effort background tag reaper, included from hogan_storage.c before
+ * hogan_purge.inc.
+ *
+ * Freshness never depends on the reaper (cf_tag_gen on disk is authoritative
+ * and never trimmed); the reaper exists to evict cold purged objects before
+ * they waste stub RAM or force capacity LRU to drop valid objects.
+ *
+ * Two scan paths:
+ *  - Dirty-tag table: normal purges are recorded in an open-addressed table
+ *    capped at HOGAN_REAPER_PENDING_MAX (65,536 entries in 131,072 slots for
+ *    <= 50% load factor). A pass scans cf_fixed in short chunks (closing the
+ *    iterator between chunks so RocksDB snapshots do not pin SSTs/blobs) and
+ *    kills objects matching the dirty table.
+ *  - Overflow scan: if more than HOGAN_REAPER_PENDING_MAX distinct tags are
+ *    purged before a pass starts, the table is dropped and the pass falls back
+ *    to scanning cf_fixed against the 3-partition RAM tag filter with exact
+ *    cf_tag_gen point lookups on filter misses.
+ *
+ * Passes coalesce purges for 5 s, pace chunks to <= 25% duty cycle, and wait
+ * at least 60 s (or 16x pass work time, ~6% long-term duty) between passes. */
 
-#define HOGAN_REAPER_PENDING_SLOTS  131072
-#define HOGAN_REAPER_CHUNK	    1024
-#define HOGAN_REAPER_OVF_RECORDS    256
+#define HOGAN_REAPER_PENDING_SLOTS  131072 /* 2x max entries for <= 50% load */
+#define HOGAN_REAPER_CHUNK	    1024 /* max cf_fixed records per iterator */
+#define HOGAN_REAPER_OVF_RECORDS    256 /* smaller chunks when doing tag_gen I/O */
 #define HOGAN_REAPER_OVF_CANDS	    256
 #define HOGAN_REAPER_OVF_DIGESTS    2048
-#define HOGAN_REAPER_BACKLOG	    4096
+#define HOGAN_REAPER_BACKLOG	    4096 /* pause kills if delete queue backs up */
 #define HOGAN_REAPER_NAP_S	    0.010
 #define HOGAN_REAPER_COALESCE_S	    5.0
 #define HOGAN_REAPER_COOLDOWN_MIN_S 60.0
@@ -250,7 +269,7 @@ static int hogan_reaper_advance_bad_key(const char *k, size_t kl, uint64_t work_
 	return 0;
 }
 
-/* Exact cf_tag_gen point lookup for Mode B overflow fallback. Uses sc->ropt
+/* Exact cf_tag_gen point lookup for the overflow scan fallback. Uses sc->ropt
  * (caching enabled) so RocksDB keeps tag_gen Bloom filters cached. Returns 1
  * on a verified id < gen, 0 on miss or fresh, and -1 on read/decode failure. */
 static int hogan_reaper_tag_gen_lookup(
@@ -348,6 +367,12 @@ static void hogan_reaper_scan_dirty(struct hogan_sc *sc, rocksdb_readoptions_t *
 	}
 }
 
+/* Overflow scan chunk: walks cf_fixed from (*cursor_id, *cursor_tag), collects
+ * digests that do not pass the RAM tag filter, closes the cf_fixed iterator so
+ * no RocksDB snapshot stays open across cf_tag_gen reads, and then runs exact
+ * lookups. Tracking *cursor_tag lets a chunk stop mid-object without skipping
+ * or re-checking digests, and have_skip/last_skip_id skips the rest of an
+ * object as soon as one digest proves stale or fails to read. */
 static void hogan_reaper_scan_overflow(struct hogan_sc *sc, rocksdb_readoptions_t *ropt_scan,
     uint64_t work_gen_high, uint64_t *cursor_id, unsigned *cursor_tag, uint64_t *stale_ids,
     unsigned *nstale, int *done, int *iter_err)
@@ -461,6 +486,8 @@ static void *hogan_reaper(struct worker *wrk, void *priv)
 #endif
 	ropt_scan = rocksdb_readoptions_create();
 	AN(ropt_scan);
+	/* Bypass the block cache for cf_fixed scans so background sweeps do not
+	 * evict hot foreground lookup blocks; cf_tag_gen lookups still use sc->ropt. */
 	rocksdb_readoptions_set_fill_cache(ropt_scan, 0);
 
 	for (;;) {
@@ -551,6 +578,7 @@ static void *hogan_reaper(struct worker *wrk, void *priv)
 					work_s += kill_s;
 			}
 			pass_work_s += work_s;
+			/* Sleep 3x work_s between chunks to cap active scan duty at <= 25%. */
 			if (!done && !hogan_closing(sc) && cursor_id < work_gen_high &&
 			    work_s > 0.0) {
 				if (hogan_reaper_sleep_until(sc, VTIM_mono() + 3.0 * work_s))
@@ -565,6 +593,7 @@ static void *hogan_reaper(struct worker *wrk, void *priv)
 			HSTAT_ADD(sc, c_reaper_pass, 1);
 		Pool_Sumstat(wrk);
 
+		/* Sleep at least 16x pass work (~6% long-term duty) and >= cooldown_floor. */
 		cooldown_s = 16.0 * pass_work_s;
 		if (cooldown_s < cooldown_floor)
 			cooldown_s = cooldown_floor;

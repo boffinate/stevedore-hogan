@@ -11,13 +11,13 @@
 #   `max_restarts` (4 by default). Repeated purges that cross a fetch force
 #   restarts; passing on the final attempt falls back to the origin instead of
 #   returning 503.
-# - 304 replacements (`3ea39da`): do NOT simultaneously store a 304 copy
-#   outside Hogan (for example in Transient or malloc) AND strip its tag
-#   header before publication. Either keep the replacement in Hogan or keep
-#   its tag header intact.
+# - 304 replacements: do NOT simultaneously store a 304 copy outside Hogan
+#   (for example in Transient or malloc) AND strip its tag header before
+#   publication. Either keep the replacement in Hogan or keep its tag header
+#   intact.
 # - Production recovery: for `readiness=required` stores, add `hogan.ready()`
 #   guards and controller reconciliation as documented in
-#   `docs/production-readiness.md`.
+#   `docs/tag-recovery.md`.
 
 acl purge_clients {
 	"127.0.0.1";

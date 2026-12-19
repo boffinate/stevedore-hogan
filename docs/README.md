@@ -1,26 +1,22 @@
 # Hogan documentation
 
-Start with the [project README](../README.md) for an introduction, a launch example and the storage options.
+Start with the [project README](../README.md) for a quick overview, launch command, and full option table.
 
-## Use and operate Hogan
+## Learn
 
-- [Building and testing](building.md): prepare the Docker environment, build, install and run tests.
-- [Memory sizing and disk reads](memory.md): allow for RocksDB and object overhead, understand eviction, and refetch after read failures.
-- [Object and disk limits](storage-limits.md): set capacity targets and understand what happens when saves stop.
-- [Persistence and restart](persistence.md): understand queued writes, crash recovery, bans and storage errors.
-- [Tag invalidation](disk-tags.md): label origin responses and invalidate them by tag.
-- [Deployment and recovery](production-readiness.md): keep a restarting or uncertain tagged cache out of service until it is safe to reuse its content.
-- [Monitoring](monitoring.md): find counters for memory, save queues, disk pressure and recovery.
+- [How Hogan works](how-hogan-works.md): visual walkthrough of RAM stubs, disk reloads, clean stops, disk limits, and tag invalidation.
+- [Hogan compared to alternatives](comparison.md): feature table and benchmark charts comparing Vinyl `malloc`, Fellow, and Hogan.
 
-## Develop and investigate
+## Operate
 
-- [Storage format](storage-format.md): records, object IDs, restoration and format compatibility.
-- [Testing and fault injection](testing.md): debug switches and WAL error fixtures.
-- [Experimental switches](experiments.md): unsupported storage options and environment variables for measuring write-path and read-path changes, and guidance on the write and read defaults.
-- [Checking a stopped database](cleanup-verifier.md): compare stored objects and purge history with an independent record of expected contents.
+- [Building and installing](building.md): build with Docker, test against packaged Vinyl, and install the libraries.
+- [Memory sizing and disk reads](memory.md): budget RAM beyond the body limit, tune RocksDB buffers, and handle disk read failures.
+- [Object and disk limits](storage-limits.md): configure `objects=` and `disk=`, understand unsaved-object budgets, and tune blob garbage collection.
+- [Persistence and restart](persistence.md): keep cached objects across clean stops, size `startup_timeout`, and check format compatibility.
+- [Tag invalidation](disk-tags.md): configure `tags=`, purge related objects, size the tag filter, and run the background reaper.
+- [Tag recovery and production rollout](tag-recovery.md): replay missed purges with `readiness=required` and recover from storage write errors.
 
-## Additional test tools
+## Reference
 
-The [qualification tools](../qualification/README.md) provide a gzip probe and container runners for the pressure and safe-empty recovery fixtures.
-
-The [benchmark harness](../benchmark/README.md) measures RAM, store size, latency, CPU, purge cost and restart time for a Hogan commit, beside malloc and Fellow storage, with the evidence needed to check each figure.
+- [VMOD reference](vmod-reference.md): all eight `hogan.*` VCL functions.
+- [Monitoring](monitoring.md): `HOGAN.<store-name>.*` counters and gauges for memory, queues, disk pressure, tags, and restarts.

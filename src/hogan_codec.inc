@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
 /* Record key and binary codec helpers, included from hogan_storage.c. */
 
-/* The key and value bytes of one object's three records: what it counts in
- * g_live_bytes once its save is queued. */
+/* Key and value bytes of one object's three records (3 x 8-byte keys plus
+ * meta, fixed, untagged 4-byte packed-tag header, attr prefix, attrs, and body):
+ * what an object counts in g_live_bytes once its save is queued. */
 static inline uint64_t hogan_rec_bytes(uint64_t body_len, unsigned vary_len, uint64_t attr_len)
 {
 
@@ -52,7 +53,7 @@ enum hogan_rec_check {
 static enum hogan_rec_check hogan_meta_check(const char *val, size_t len, struct hogan_meta *m)
 {
 
-	/* Format 1 kept magic and version at the same offsets. Only a
+	/* Earlier format versions kept magic and version at the same offsets. Only a
 	 * recognisable "HGMn" record clears the database: a damaged record
 	 * that merely fails the magic would otherwise take every later
 	 * object with it. */
@@ -68,8 +69,9 @@ static enum hogan_rec_check hogan_meta_check(const char *val, size_t len, struct
 	return HRC_OK;
 }
 
-/* Returns the Vary bytes inside val, or NULL if the record is unusable, and
- * the tag digests in *digests and *n. */
+/* Validate a cf_fixed value and return its Vary bytes (NULL if corrupt).
+ * Bit 0 of f->flags must match whether packed tags are present, and all
+ * higher flag bits are reserved (must be 0). */
 static const uint8_t *hogan_fixed_parse(const char *val, size_t len, struct hogan_fixed *f,
     const struct hg_digest **digests, unsigned *n)
 {
@@ -94,8 +96,9 @@ static int hogan_fixed_tags(const char *val, size_t len, struct hogan_fixed *f,
 }
 
 /* What a saved object counts in g_live_bytes and against disk=, from its
- * fixed record of len bytes: the restore and the capacity scan must agree
- * on it. */
+ * fixed record of len bytes: restore and the capacity scan must agree.
+ * Subtract 4 because hogan_rec_bytes() already includes the 4-byte packed-tag
+ * suffix header, leaving only the extra digest payload. */
 static uint64_t hogan_fixed_charge(const struct hogan_fixed *f, size_t len)
 {
 

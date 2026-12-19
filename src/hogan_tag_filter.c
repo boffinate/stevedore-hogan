@@ -86,6 +86,10 @@ size_t hogan_tag_filter_bytes(const struct hogan_tag_filter *f)
 	return f->total_buckets * sizeof(uint64_t);
 }
 
+/* Monotonic single-writer update across all three partitions. Because readers
+ * inspect partitions sequentially without a lock, an overlapping query can
+ * still observe the pre-purge minimum until all three stores complete; the
+ * caller's view_mtx recheck supplies linearizability. */
 void hogan_tag_filter_observe_purge(
     struct hogan_tag_filter *f, const struct hg_digest *d, uint64_t generation)
 {

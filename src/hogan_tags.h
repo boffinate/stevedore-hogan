@@ -14,8 +14,9 @@ struct hogan_tag {
 };
 
 struct hogan_tagset {
-	unsigned	 n;
-	size_t		 bytes;
+	unsigned n;
+	size_t	 bytes;
+	/* Pre-dedup heap allocation size, retained for pending-memory accounting. */
 	size_t		 allocated_bytes;
 	struct hogan_tag tag[];
 };

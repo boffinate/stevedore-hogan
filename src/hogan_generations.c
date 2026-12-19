@@ -15,6 +15,10 @@ static uint64_t hg_mix(uint64_t x)
 	return x ^ (x >> 31);
 }
 
+/* Persisted 128-bit tag digest: 64-bit FNV-1a paired with a position-weighted
+ * SplitMix64 stream, encoded big-endian for lexical key ordering.
+ * FORMAT-FROZEN: changing any constant invalidates persisted cf_tag_gen keys
+ * and cf_fixed packed tag suffixes. */
 void hg_digest_tag(const void *v, size_t len, struct hg_digest *out)
 {
 	const uint8_t *p = v;
@@ -61,6 +65,9 @@ int hg_packed_encode(const struct hogan_tagset *tags, void **out, size_t *len)
 	for (unsigned i = 0; i < tags->n; i++)
 		hg_digest_tag(tags->tag[i].ptr, tags->tag[i].len, &d[i]);
 	qsort(d, tags->n, sizeof *d, hg_digest_qsort);
+	/* hogan_tags_parse() already deduplicates tag strings; a duplicate
+	 * digest here means an unparsed input or a 128-bit hash collision, so
+	 * fail closed rather than silently dropping a tag. */
 	for (unsigned i = 1; i < tags->n; i++)
 		if (hg_digest_cmp(&d[i - 1], &d[i]) == 0) {
 			free(p);
@@ -71,6 +78,7 @@ int hg_packed_encode(const struct hogan_tagset *tags, void **out, size_t *len)
 	return 0;
 }
 
+/* Wire layout: [version:1][state:1][count:2 BE][strictly sorted 16B digests]. */
 int hg_packed_decode(const void *v, size_t len, const struct hg_digest **out, unsigned *n)
 {
 	const uint8_t *p = v;

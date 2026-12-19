@@ -110,6 +110,8 @@ static void hogan_id_promise_locked(struct hogan_sc *sc, uint64_t n)
 	if (!sc->load.marker_gone)
 		e = hogan_marker_write(sc, want);
 	PTOK(pthread_mutex_unlock(&sc->load.marker_mtx));
+	/* Advance id_promised even on write error so a failing disk does not
+	 * trigger a blocking marker rewrite and fsync on every ID allocation. */
 	sc->load.id_promised = want;
 	if (e != 0)
 		fprintf(stderr,
@@ -147,8 +149,8 @@ static void hogan_unclean(struct hogan_sc *sc, const char *why)
 		    sc->cfg.path, HOGAN_MARKER, strerror(e));
 }
 
-/* hogan_close(), once nothing is left to write but what Vinyl frees
- * later. */
+/* Called during final close once all writer flushes finish and only late
+ * Vinyl object frees remain. */
 static void hogan_marker_remove(struct hogan_sc *sc)
 {
 	int e = 0, unclean;
@@ -200,7 +202,6 @@ static void hogan_marker_remove(struct hogan_sc *sc)
 #define HOGAN_CLOSED_NEW "hogan.closed.new"
 #define HOGAN_CLOSED_FMT "hogan store stopped cleanly; sequence %ju; objects %ju; bytes %ju\n"
 
-/* Reads one number and the text after it, which must follow at once. */
 static int hogan_closed_num(const char **pp, uint64_t *u, const char *after)
 {
 	const char *p = *pp;
@@ -218,7 +219,7 @@ static int hogan_closed_num(const char **pp, uint64_t *u, const char *after)
 	return 1;
 }
 
-/* In hogan_store_open(), when the marker was not there. */
+/* Parse HOGAN_CLOSED after confirming the unclean marker is absent. */
 static void hogan_closed_read(struct hogan_sc *sc)
 {
 	static const char head[] = "hogan store stopped cleanly; sequence ";
@@ -375,7 +376,6 @@ static unsigned hogan_wipe_move(struct hogan_sc *sc)
 	return n;
 }
 
-/* Calls f for each directory of moved files, with its descriptor. */
 static void hogan_wipe_each(struct hogan_sc *sc, void (*f)(struct hogan_sc *, int, const char *))
 {
 	struct dirent *de;
@@ -437,6 +437,8 @@ static void hogan_wipe_dir(struct hogan_sc *sc, int fd, const char *name)
 			    de->d_name, strerror(errno));
 			continue;
 		}
+		/* Unlocked decrement is safe: only the single hogan-wipe thread
+		 * mutates wipe_files after startup counting finishes. */
 		if (sc->load.wipe_files > 0)
 			sc->stats->g_wipe_files = --sc->load.wipe_files;
 	}
@@ -465,7 +467,8 @@ static void *hogan_wiper(void *priv)
 	return NULL;
 }
 
-/* In hogan_open(), before RocksDB opens the directory. */
+/* Acquire the directory lock and handle unclean-stop wiping before RocksDB
+ * opens the store directory. */
 static void hogan_store_open(struct hogan_sc *sc)
 {
 	vtim_mono t0;
@@ -491,6 +494,9 @@ static void hogan_store_open(struct hogan_sc *sc)
 		sc->load.closed_state = HOGAN_CLOSED_UNCLEAN;
 	else
 		hogan_closed_read(sc);
+	/* Unlink HOGAN_CLOSED unconditionally before opening RocksDB so the
+	 * snapshot is consumed at most once, even if this start crashes before
+	 * writing a new sequence number. */
 	if (unlinkat(sc->load.dir_fd, HOGAN_CLOSED, 0) != 0 && errno != ENOENT)
 		fprintf(stderr, "hogan: removing %s/%s: %s\n", sc->cfg.path, HOGAN_CLOSED,
 		    strerror(errno));

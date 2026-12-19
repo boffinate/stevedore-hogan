@@ -1,100 +1,89 @@
 # Memory sizing and disk reads
 
-The RAM size in `-s hogan=hogan,/var/lib/hogan,2G` covers cached bodies and object headers. It is not a limit on process memory. Allow separately for RocksDB, one small in-memory record per saved object, pending writes, tag history and Vinyl itself. Use [`objects=`](storage-limits.md#limiting-object-count) to control the object population.
+The RAM size in `-s hogan=hogan,/var/lib/hogan,2G` limits **cached bodies and headers in RAM**. It is not a process memory cap. Budget additional RAM for RocksDB buffers, per-object metadata in Vinyl and Hogan, pending writes, and (when enabled) tag invalidation structures.
 
-## RocksDB buffers
+For a visual overview of how RAM stubs and disk reloads work, see [How Hogan works](how-hogan-works.md#ram-stubs-and-disk).
 
-RocksDB can use up to three body write buffers of `memtable=` bytes, plus two buffers of a quarter of that size for each of `meta` and `fixed` (`small_memtable_div=4`), plus two of one eighth for the default column family, which holds ban keys and the purge history's boundary keys. Add the shared `blockcache=` budget:
+## Process memory budget
 
-```text
-3 × memtable + 2 × memtable/4 + 2 × memtable/4 + 2 × memtable/8 + blockcache
-= 4.25 × memtable + blockcache
+```mermaid
+flowchart LR
+    subgraph Process["Total vinyld process RAM"]
+        BODY["Hogan RAM cap (bodies + headers)"]
+        PEROBJ["Per-object overhead (~460-520 B × objects)"]
+        RDB["RocksDB buffers (4.25× memtable + blockcache)"]
+        TAGS["Tags (if enabled: tag_filter + reaper + tag_gen buffers)"]
+        QUEUE["Save queue + active writer batch (up to ~2× queue=)"]
+    end
 ```
 
-Without a write-ahead log on ordinary writes, no flush is forced by the log's size, so each family tends to fill its buffer before it flushes.
+### Per-object overhead
 
-With default settings and tags disabled, those budgets add up to 1,104 MiB beside a `2G` RAM size, 152 MiB beside `256M`, and 84 MiB beside `128M` or less. They exclude the writer’s current batch, Vinyl’s memory and allocator overhead.
+Even after Hogan evicts an object's body and headers to disk, Vinyl keeps its hash-table entry and Hogan keeps a small in-RAM stub (holding `Vary`, body length, flags, and VXID). Use [`objects=`](storage-limits.md#limiting-object-count-objects) to bound this cost.
 
-`small_memtable_div=<d>` changes the buffers of `meta` and `fixed`, and of `tag_gen` with tags, to `memtable/d` each; the default family's stay at one eighth. `small_memtable_div=8` gives `3.75 × memtable + blockcache`. Bloom filter blocks (`read_filter=`) are held in the `blockcache=` budget and add nothing to these figures.
-
-The default memtable is one eighth of the RAM size, with a minimum of `16M` and maximum of `256M`. For example, a `256M` RAM size gets `memtable=32M`. An explicit setting overrides that calculation. Smaller buffers reduce memory but cause more flushes and can increase compaction work.
-
-With tags enabled, the `tag_gen` buffers add up to another half of `memtable=`, two buffers of a quarter each. The tag filter (`tag_filter=`, `32M` by default) and pending tag sets also use memory outside the RAM size. Pending tags have a fixed 4,096-bucket directory, 32 KiB on 64-bit builds, plus live allocations counted by `g_tag_pending_bytes`. The directory stays allocated when that gauge returns to zero. See [tag storage and memory](disk-tags.md#storage-and-memory).
-
-The writer’s batch can hold up to `queue=` bytes of copied save records in addition to the queued objects. Without `disk=`, a single save larger than `queue=` is allowed into an empty queue and can also make the batch exceed that size. Budget for both queued objects and copied records, including this exception.
-
-## Tag filter memory
-
-Purge generations live on disk in RocksDB's `tag_gen` column family rather than in a full RAM hash table. In front of `tag_gen`, a tagged store allocates one fixed-size 3-partition 64-bit tag filter of `tag_filter=` bytes (`32M`, or 33,554,432 bytes, by default; `0` disables it; maximum `4G`). That allocation never resizes or triggers rebuild pauses during purges, and is reported by `g_tag_filter_bytes`.
-
-Alongside the filter, budget about 17 bytes per live tagged object for the reaper registry, including objects reduced to stubs. This estimate depends on the workload. Each shard doubles at 75% occupancy and releases its allocation only when empty, so peak allocations can persist after broad purges. Watch `g_tag_registry_bytes` for actual registry memory outside the RAM size. Budget up to 6 MiB more per active store for the pending and work digest tables, which Hogan allocates on demand and excludes from this gauge. Setting `reaper=off` removes both costs.
-
-`tag_gen` also keeps Bloom filters on its bottommost level (`read_filter=`, 10 bits/key by default), which share the `blockcache=` budget (`16M` default). When `tag_gen` retains millions of distinct purged tags, consider raising `blockcache=` as well as `tag_filter=`; see [purge history and the tag filter](disk-tags.md#purge-history-and-the-tag-filter).
-
-## Memory per object
-
-Hogan keeps a small *stub* for an object whose body and headers have left RAM. Vinyl also keeps its own object structures. The following measurements use jemalloc allocation classes; they are not a portable total-memory formula.
-
-| Allocation | Size | Lifetime | Charged to the RAM size? |
+| Component | Typical size | Lifetime | Counted in RAM cap? |
 |---|---|---|---|
-| Object structure and stored headers | About 304 bytes charged, 320 bytes allocated with typical headers | While headers are resident | Yes |
-| `hogan_st` allocation wrapper | 80 bytes per allocation | One for headers and one per resident body chunk | No |
-| `hogan_obj` stub | 48 bytes; 80 bytes with an inline 27-byte Vary value | Until the object is freed | No |
-| `hogan_res` resident state | 64 bytes | While the object is resident | No |
-| Reaper registry (`reaper=on`) | About 17 bytes per tagged object | Until the shard empties | No |
-| Resident tag-digest slice (`tags=` only) | 16 bytes per distinct tag | While saved or post-purge checked and resident | Yes |
-| `hogan_rec` save record | 72 bytes requested, 80 bytes allocated | While a save is queued | No |
-| Vinyl objcore, objhead and related structures | About 408 bytes in the measured workload | Until the object is freed | No |
+| Object headers and body | Depends on response | While resident in RAM | Yes |
+| Resident tag digests (`tags=` only) | 16 B per distinct tag | While resident after save/check | Yes |
+| Vinyl hash entry (`objcore`/`objhead`) | ~408 B | Until object is freed | No |
+| Hogan stub | 48–80 B | Until object is freed | No |
+| Resident wrapper state | ~64 B + 80 B per body chunk | While resident in RAM | No |
+| Queued save record | ~80 B | While waiting in save queue | No |
+| Reaper registry (`reaper=on`) | ~17 B per tagged object | Until shard empties | No |
 
-Exact Vary strings share a store dictionary bounded to 4,096 strings and 1 MiB, including table allocations. When it fills, stubs store Vary bytes inline. Disk records always retain the raw Vary encoding. Dictionary entries live until process exit because object destruction can follow storage close. Tagged stores also attach an eviction-safe copy of the object's sorted 128-bit tag digests to `hogan_res` once saved or checked after a purge; those digest bytes are charged to the configured RAM size and freed when the object is evicted or destroyed.
+Common `Vary` strings are deduplicated in a fixed store dictionary (up to 4,096 strings / 1 MiB); overflow values are stored inline in the stub.
+
+### RocksDB buffers
+
+RocksDB holds write buffers (memtables) for each column family plus one shared `blockcache=` for data, index, and Bloom filter blocks:
+
+- **Untagged store:** `3 × memtable` (`body`) + `2 × memtable/4` (`meta`) + `2 × memtable/4` (`fixed`) + `2 × memtable/8` (`default`) + `blockcache` = **`4.25 × memtable + blockcache`**.
+- **Tagged store:** adds `2 × memtable/4` for `tag_gen` = **`4.75 × memtable + blockcache`**.
+
+Because ordinary writes skip the WAL, each column family tends to fill its memtable before flushing. With defaults (`memtable` = RAM ÷ 8 clamped to `16M`–`256M`, `blockcache=16M`, untagged):
+
+| Configured RAM cap | Default `memtable=` | RocksDB buffer budget (`4.25× + 16M`) |
+|---|---|---|
+| `128M` or less | `16M` | 84 MiB |
+| `256M` | `32M` | 152 MiB |
+| `2G` or more | `256M` | 1,104 MiB |
+
+Also budget up to `2 × queue=` for queued save records and the writer's active batch. Without `disk=`, a single object larger than `queue=` can still enter an empty queue.
+
+Monitor actual RocksDB memory with `g_rocksdb_memtable_bytes`, `g_rocksdb_cache_bytes`, `g_rocksdb_cache_pinned_bytes`, and `g_rocksdb_table_reader_bytes` (see [Monitoring](monitoring.md)).
+
+### Tag memory (when `tags=` is enabled)
+
+A tagged store adds three items outside the RAM cap:
+
+- **Tag filter (`tag_filter=`):** Fixed 32 MiB allocation by default (`0` to disable, up to `4G`), reported by `g_tag_filter_bytes`. Never resizes at runtime.
+- **Reaper registry (`reaper=on`):** About 17 bytes per live tagged object (`g_tag_registry_bytes`), plus up to 6 MiB for active purge digest tables. Set `reaper=off` to remove both.
+- **Pending tag sets:** 32 KiB hash directory plus live in-flight allocations (`g_tag_pending_bytes`, capped at 16 MiB).
+
+See [Tag filter sizing](disk-tags.md#purge-history-and-the-tag-filter).
 
 ## Eviction and reloading
 
-When RAM fills, Hogan evicts idle objects that have already been saved. It drops their bodies, headers and ESI data, leaving the stub and Vinyl’s bookkeeping. A later request reads the object from RocksDB. This keeps the object cached, unlike a capacity eviction, which [removes it entirely](storage-limits.md#how-objects-are-removed).
+When the body RAM cap fills, Hogan evicts idle objects that are already saved in RocksDB. Eviction drops bodies, headers, and ESI data, leaving only the stub and Vinyl's hash entry. The next request reloads the object from disk. Private and hit-for-miss objects (and objects with a `Vary` value over 65,535 bytes) stay in Vinyl's simple storage and are never saved to RocksDB.
 
-The stub contains VXID, Vary, body length and object flags. Vinyl can match Vary, expire or free an object without reading its body. Private and hit-for-miss objects use Vinyl’s simple storage methods and are not saved. The same fallback applies when a Vary value exceeds 65,535 bytes or a stub cannot be allocated.
-
-A delivery normally reads headers, ESI data and body together in one RocksDB `Get`, evicting other saved objects if necessary. A header-only access, such as `obj.http` in VCL or a ban check, reads just the headers and ESI data. A later delivery then reads the body separately.
-
-Header-only accesses can hold Vinyl’s object-head lock, and their callers cannot handle allocation failure. They therefore allocate beyond the RAM target instead of evicting objects. Hogan puts these objects at the front of its eviction list; the writer reclaims the excess even if no new fetch follows. `c_overcommit`, `g_overcommit_bytes` and `c_reclaim` show this work.
-
-An `obj.http` ban can make the ban lurker read every evicted object’s headers. A ban using `req.*` must be checked at lookup, which can block other lookups of the same URL for one disk read.
-
-Body reloads also exceed the RAM target when everything else is being saved or delivered, or concurrent allocations take the space just freed. Hogan completes the reload because refusing after response headers have gone out would truncate the response. Ordinary fetch allocations can still fail when RAM is full, causing Vinyl to remove objects through its LRU.
+- **Full delivery reload:** Reads headers, ESI data, and body in one RocksDB `Get`, evicting other idle resident objects to make room.
+- **Header-only reload** (such as `obj.http` in VCL or a ban check): Reads only headers and ESI data. Because Vinyl may hold an object-head lock during this call, Hogan temporarily allocates above the RAM cap instead of evicting, and the background writer reclaims the excess (`c_overcommit`, `g_overcommit_bytes`, `c_reclaim`).
+- **Ban lurker warning:** An `obj.http` ban forces the ban lurker to reload headers for evicted objects. A `req.*` ban runs at lookup time and can block concurrent requests for the same URL for one disk read.
+- **Reloads under pressure:** If every other resident object is busy being saved or delivered, a body reload temporarily exceeds the RAM cap rather than truncating an active response. Normal fetch allocations can still fail under heavy pressure, triggering Vinyl's LRU.
 
 ## Read failures
 
-Import the companion VMOD and add these checks, even if tags are disabled:
+Because Hogan restores stubs without reading bodies at startup, a corrupt or unreadable disk body is discovered when requested. Add `hogan.stale()` in `vcl_deliver` and `vcl_backend_refresh` (shown in the [README](../README.md#run)) even when tags are disabled:
 
-```vcl
-import hogan from "/opt/hogan/lib/libvmod_hogan.so";
+- In `vcl_deliver` (after any edits to `resp.status`, `ETag`, or `Last-Modified`), `hogan.stale()` removes failed-header placeholders and pre-reads disk bodies before response headers go to the client. On failure it kills the object and returns `true` so `return (restart)` fetches a clean copy from the origin. It skips body reads for `HEAD`, bodyless statuses, zero-length objects, and `304` responses.
+- In `vcl_backend_refresh`, after an origin `304`, `hogan.stale()` verifies the old disk body before Vinyl copies it. On failure it kills the old object so `return (retry)` requests a full response from the origin.
 
-sub vcl_deliver {
-    if (hogan.stale()) { return (restart); }
-}
+Without these calls, a failed header read serves an empty 503 placeholder (`c_placeholder`), and a failed body read cuts the client response short or silently drops an ESI include (`c_body_read_fail`).
 
-sub vcl_backend_refresh {
-    if (hogan.stale()) { return (retry); }
-}
-```
+## RocksDB tuning and direct I/O
 
-In `vcl_deliver`, `hogan.stale()` removes a placeholder left by a failed header read. It also reads any body still on disk before headers are sent. If that read fails, it kills the object and returns true; the restart fetches a fresh copy from the origin. ESI includes run this check too, so an unreadable include can be fetched again.
-
-Call it after changes to `resp.status`, `ETag` or `Last-Modified`: it skips the body read for HEAD, a status without a body, an empty object or a response that will be 304. A check in `vcl_hit` alone cannot catch failures during the later delivery reload.
-
-In `vcl_backend_refresh`, after an origin 304, the check reads the old body before Vinyl copies it to the replacement. A failure kills the old object; the retry drops the conditional request headers and fetches the complete response. This call checks body readability only, not tags.
-
-Without these calls:
-
-- A failed header reload produces an empty 503 placeholder, expires it immediately and increments `c_placeholder`.
-- A failed body-only reload kills the object and increments `c_body_read_fail`. A response already started ends short; a conditional fetch without streaming gets a 503. An ESI page can arrive without the failed include and without an error visible to the client.
-
-In both cases, a later request misses and fetches again. Repeated failures can exhaust VCL restart or retry limits.
-
-At startup, Hogan restores stubs from metadata without reading bodies. A damaged or unreadable body is therefore discovered on access, not necessarily during restoration. See [persistence and restart](persistence.md).
-
-## RocksDB indexes and direct I/O
-
-`sst_index=partitioned` is the default. `sst_index=partitioned` uses two-level indexes and ~4 KiB partitioned Bloom filters (`read_filter=`) for all column families so large tombstone flushes and bottom-level `tag_gen` filters cannot overflow individual `blockcache=` LRU shards; `sst_index=fixed` applies two-level indexes and partitioned filters to fixed object metadata only; `sst_index=binary` uses binary search and monolithic filters for every column family. Index and filter blocks share `blockcache=` with data blocks. Changing the setting leaves existing files readable; newly written SST files use the selected layout until compaction rewrites older files. Measure CPU, I/O and block-cache use with your workload when choosing an index layout.
-
-Direct reads and writes are enabled by default to avoid an additional operating-system page cache outside the configured budgets. The WAL remains buffered. On a filesystem without direct I/O support, set `direct_reads=0,direct_writes=0`; otherwise opening RocksDB fails and the child cannot start.
+- **`sst_index=` (`partitioned` default):** `partitioned` uses two-level indexes and ~4 KiB partitioned Bloom filters across all column families so large tombstone flushes or bottom-level `tag_gen` filters do not overflow individual `blockcache=` shards. `fixed` applies partitioning only to `fixed`; `binary` uses monolithic indexes and filters. Changing this affects new SST files; old files remain readable until compacted.
+- **`flush_threads=` (`2` default, `1`–`4`):** With `1` thread, small `meta`/`fixed`/`tag_gen` flushes can stall behind a large body flush and block all writes. Two threads let small buffers flush immediately.
+- **`small_memtable_div=` (`4` default, `1`–`64`):** Sets `meta`, `fixed`, and `tag_gen` write buffers to `memtable ÷ small_memtable_div`. Raising it (for example to `8`) saves RAM (`3.75 × memtable + blockcache` untagged) at the cost of more frequent small flushes.
+- **`read_filter=` (`10` bits/key default, `0`–`20`):** Bloom filter bits per key for new SST files (held inside `blockcache=`). Object families omit filters on the bottom level because most lookups hit existing keys; `tag_gen` keeps filters on the bottom level too because exact checks often miss for never-purged tags.
+- **`direct_reads=1` and `direct_writes=1` (defaults):** Bypass the OS page cache for SST and blob files so memory stays inside configured budgets (the WAL stays buffered). On filesystems without direct I/O support (such as some tmpfs setups), set `direct_reads=0,direct_writes=0` or RocksDB will fail to open.
