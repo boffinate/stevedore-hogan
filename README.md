@@ -83,7 +83,7 @@ You then invalidate tags through the authorised `PURGE` route in `vcl/hogan_tags
 curl -X PURGE -H 'X-Purge-Tag: product-123' http://127.0.0.1/
 ```
 
-See [Tag invalidation](docs/disk-tags.md) for the full setup and [Tag recovery](docs/tag-recovery.md) for startup quarantine, purge replay, and deliberate recovery from an uncertain purge write.
+See [Tag invalidation](docs/disk-tags.md) for the full setup, purge behavior, and recovery from an uncertain purge write.
 
 ## Common options
 
@@ -98,16 +98,15 @@ Append comma-separated options after the RAM size, for example:
 | `objects=<count>` | No cap | Sets the target number of cached objects across RAM and disk, which bounds per-object RAM overhead. |
 | `disk=<size>` | No cap | Sets the target disk space for the database directory. Half is used for live data and half leaves room for compaction and garbage collection. |
 | `tags=<header>` | Disabled | Reads comma-separated invalidation tags from this response header, such as `tags=X-Cache-Tags`. |
-| `readiness=legacy\|required` | `legacy` | When set to `required`, holds a restarting tagged child out of cached service until your controller replays missed purges. |
 | `memtable=<size>` | RAM ÷ 8 (`16M`–`256M`) | Sets the size of each RocksDB body write buffer, using memory outside the configured RAM size. |
 | `blockcache=<size>` | `16M` | Sets the shared RocksDB cache for metadata, indexes, and Bloom filters. |
 
-See [Storage options](docs/options.md) for all 19 options, defaults, and tuning details.
+See [Storage options](docs/options.md) for all 18 options, defaults, and tuning details.
 
 ## Documentation
 
 - **Learn:** [How Hogan works](docs/how-hogan-works.md) · [Hogan compared to alternatives](docs/comparison.md)
-- **Operate:** [Building and installing](docs/building.md) · [Memory sizing and disk reads](docs/memory.md) · [Object and disk limits](docs/storage-limits.md) · [Persistence and restart](docs/persistence.md) · [Tag invalidation](docs/disk-tags.md) · [Tag recovery](docs/tag-recovery.md)
+- **Operate:** [Building and installing](docs/building.md) · [Memory sizing and disk reads](docs/memory.md) · [Object and disk limits](docs/storage-limits.md) · [Persistence and restart](docs/persistence.md) · [Tag invalidation](docs/disk-tags.md)
 - **Reference:** [Storage options](docs/options.md) · [VMOD reference](docs/vmod-reference.md) · [Monitoring (`vinylstat` `HOGAN.*`)](docs/monitoring.md) · [Documentation index](docs/README.md)
 
 ## Contributing and help

@@ -69,11 +69,11 @@ See [Object and disk limits](storage-limits.md).
 |---|---|
 | `c_tag_save`, `c_tag_reject`, `g_tag_reject_held` | Tagged objects saved, rejected at publication, and rejected non-Hogan objects still held for active requests. |
 | `c_tag_purge_complete`, `c_tag_purge_fail`, `c_tag_purge_refused`, `g_tag_purge_jobs` | Completed, failed, refused, and currently queued/active tag purges. Any rise in fail/refused means the caller must retry. |
-| `g_tag_uncertain`, `g_tag_startup_unready` | `1` if this store is fenced by an ambiguous purge write, or waiting in `readiness=required` startup quarantine. These are per-store signals, not whole-child health. |
+| `g_tag_uncertain` | `1` if this store is fenced by an ambiguous purge write error. This is a per-store signal, not whole-child health. |
 | `g_tag_history_high`, `g_tag_history_entries` | Highest recorded purge generation and estimated distinct purged tags retained in `tag_gen`. |
 | `g_tag_filter_bytes`, `c_tag_digests_checked`, `c_tag_filter_skip` | Fixed RAM filter size, tag digests checked, and checks resolved in RAM without touching RocksDB. |
 | `c_tag_gen_lookup`, `c_tag_gen_match`, `c_tag_gen_read_fail` | Exact `tag_gen` lookups after a filter miss, lookups that found a newer purge, and failed `tag_gen` reads (fails closed). |
-| `c_tag_stale_generation`, `c_tag_stale_read_fail`, `c_tag_stale_missing`, `c_tag_stale_bad_record`, `c_tag_stale_uncertain`, `c_tag_stale_startup` | Breakdown of why `hogan.stale()` rejected an object. |
+| `c_tag_stale_generation`, `c_tag_stale_read_fail`, `c_tag_stale_missing`, `c_tag_stale_bad_record`, `c_tag_stale_uncertain` | Breakdown of why `hogan.stale()` rejected an object. |
 | `c_tag_stale_block_read`, `c_tag_stale_read_io` | RocksDB block reads and I/O calls triggered by tag freshness checks. |
 | `g_tag_pending_bytes` | Live RAM used by uncommitted pending tag sets (excludes the fixed 32 KiB bucket directory). |
 | `g_tag_registry_bytes`, `c_reaper_pass`, `c_reaper_killed`, `c_reaper_overflow` | Background reaper registry RAM, completed scan passes, stale objects killed, and overflow scans triggered when the pending dirty-tag table filled up. |
@@ -89,4 +89,4 @@ With the pinned Vinyl tool, `vinylstat` can exit successfully and print retained
 
 Ensure the existing collector includes the `HOGAN.<store>.*` namespace. A collector limited to `MAIN.*` or `MGT.*` misses this store-level fence. Do not wire uncertainty or `hogan.ready()` to a liveness-triggered restart: a fenced child is deliberately live, and a restart loop can repeatedly wipe it.
 
-The uncertainty gauge remains set for the lifetime of a fenced child. If it clears without deliberate recovery, check the child identity, `MGT.child_start`, and `g_unclean_wipe`: a crash can cause Vinyl's ordinary supervision to replace the child and empty the store. `g_unclean=1` alone means that the next start will wipe; it does not mean the current store is fenced or unready. See [Tag recovery and production rollout](tag-recovery.md).
+The uncertainty gauge remains set for the lifetime of a fenced child. If it clears without deliberate recovery, check the child identity, `MGT.child_start`, and `g_unclean_wipe`: a crash can cause Vinyl's ordinary supervision to replace the child and empty the store. `g_unclean=1` alone means that the next start will wipe; it does not mean the current store is fenced or unready. See [Recovering from a purge write error](disk-tags.md#recovering-from-a-purge-write-error).

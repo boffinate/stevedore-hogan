@@ -194,15 +194,13 @@ static inline int hogan_stale_dying(
 
 static int hogan_stale_finish(const struct vrt_ctx *ctx, struct hogan_sc *sc, struct objcore *oc,
     const struct hogan_obj *ho, struct objcore **held, uint64_t id, uint64_t counter,
-    enum hogan_tag_verdict tv, int uncertain, int startup)
+    enum hogan_tag_verdict tv, int uncertain)
 {
 	int stale;
 
 	stale = (tv != HTG_FRESH) || hogan_stale_dying(sc, oc, ho) || hogan_ho(oc)->id != id;
 	if (uncertain)
 		HSTAT_ADD(sc, c_tag_stale_uncertain, 1);
-	else if (startup)
-		HSTAT_ADD(sc, c_tag_stale_startup, 1);
 	else if (tv == HTG_UNAVAILABLE)
 		HSTAT_ADD(sc, c_tag_stale_read_fail, 1);
 	else if (tv == HTG_STALE)
@@ -235,7 +233,7 @@ int hogan_tag_stale(const struct vrt_ctx *ctx)
 	size_t			  len;
 	char			 *value, *err = NULL;
 	unsigned		  n, res_n = 0, want_n = 0;
-	int			  result, uncertain, startup;
+	int			  result, uncertain;
 	char			  key[8];
 
 	if (ctx == NULL)
@@ -293,13 +291,9 @@ int hogan_tag_stale(const struct vrt_ctx *ctx)
 
 	PTOK(pthread_mutex_lock(&sc->tags.view_mtx));
 	uncertain = sc->tags.uncertain;
-	startup = sc->tags.startup_unready;
-	if (uncertain || startup) {
+	if (uncertain) {
 		PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));
-		if (uncertain)
-			HSTAT_ADD(sc, c_tag_stale_uncertain, 1);
-		else
-			HSTAT_ADD(sc, c_tag_stale_startup, 1);
+		HSTAT_ADD(sc, c_tag_stale_uncertain, 1);
 		HSH_Kill(oc);
 		hogan_stale_unref(ctx, &held);
 		return 1;
@@ -378,10 +372,10 @@ int hogan_tag_stale(const struct vrt_ctx *ctx)
 
 			HSTAT_ADD(sc, c_tag_stale_queued, 1);
 			tv = hogan_tag_digests_check(
-			    sc, id, digests, res_n, &counter, NULL, &uncertain, &startup, 0);
+			    sc, id, digests, res_n, &counter, NULL, &uncertain);
 			free(res_heap);
 			return hogan_stale_finish(
-			    ctx, sc, oc, ho, &held, id, counter, tv, uncertain, startup);
+			    ctx, sc, oc, ho, &held, id, counter, tv, uncertain);
 		}
 		want_n = 0;
 	} else {
@@ -392,11 +386,9 @@ int hogan_tag_stale(const struct vrt_ctx *ctx)
 		enum hogan_tag_verdict tv;
 
 		HSTAT_ADD(sc, c_tag_stale_resident, 1);
-		tv = hogan_tag_digests_check(
-		    sc, id, digests, res_n, &counter, NULL, &uncertain, &startup, 0);
+		tv = hogan_tag_digests_check(sc, id, digests, res_n, &counter, NULL, &uncertain);
 		free(res_heap);
-		return hogan_stale_finish(
-		    ctx, sc, oc, ho, &held, id, counter, tv, uncertain, startup);
+		return hogan_stale_finish(ctx, sc, oc, ho, &held, id, counter, tv, uncertain);
 	}
 
 	hogan_key(id, key);
@@ -457,15 +449,13 @@ int hogan_tag_stale(const struct vrt_ctx *ctx)
 	{
 		enum hogan_tag_verdict tv;
 
-		tv = hogan_tag_digests_check(
-		    sc, id, digests, n, &counter, NULL, &uncertain, &startup, 0);
+		tv = hogan_tag_digests_check(sc, id, digests, n, &counter, NULL, &uncertain);
 		/* Lazily cache parsed tag digests on live resident objects so later hits
 		 * skip cf_fixed reads; skip stubs and dying objects. */
 		if (tv == HTG_FRESH && !hogan_stale_dying(sc, oc, ho) && hogan_ho(oc)->id == id &&
 		    !(hogan_flags(ho) & HO_F_STUB))
 			hogan_res_attach_digests(sc, oc, digests, n);
 		rocksdb_free(value);
-		return hogan_stale_finish(
-		    ctx, sc, oc, ho, &held, id, counter, tv, uncertain, startup);
+		return hogan_stale_finish(ctx, sc, oc, ho, &held, id, counter, tv, uncertain);
 	}
 }

@@ -42,7 +42,7 @@ See [Stopping a cache that is in use](persistence.md#stopping-a-cache-that-is-in
 VOID hogan.begin_fetch(STRING store)
 ```
 
-Reserves a unique monotonic object ID from `store` before Vinyl contacts the origin. Call in `vcl_backend_fetch` for every backend attempt on a tagged store. Fails the VCL operation if the reservation cannot be made (for example when the store is quarantined or uncertain).
+Reserves a unique monotonic object ID from `store` before Vinyl contacts the origin. Call in `vcl_backend_fetch` for every backend attempt on a tagged store. Fails the VCL operation if the reservation cannot be made (for example when the store is uncertain).
 
 A tagged response cached without a valid `begin_fetch()` reservation cannot be reused.
 
@@ -58,11 +58,11 @@ Synchronously invalidates one exact, case-sensitive `tag` in `store`.
 
 - Returns `true` once the new generation is written to RocksDB's `tag_gen` memtable and published to all readers.
 - Returns `false` on invalid arguments, a full purge queue, exhausted IDs, or a pre-write error.
-- If RocksDB returns a write error, Hogan fences cached service and later purges, and marks the next start unclean without acknowledging the purge. The fence remains until the database reopens; repair storage and deliberately restart before returning the store to service. `hogan.reconcile()` does not clear it.
+- If RocksDB returns a write error, Hogan fences cached service and later purges, and marks the next start unclean without acknowledging the purge. The fence remains until the database reopens; repair storage and deliberately restart before returning the store to service.
 
 Only acknowledge a purge to callers when `hogan.invalidate()` returns `true`.
 
-See [What a successful purge means](disk-tags.md#what-a-successful-purge-means).
+See [What a successful purge means](disk-tags.md#what-a-successful-purge-means) and [Recovering from a purge write error](disk-tags.md#recovering-from-a-purge-write-error).
 
 ## `hogan.ready()`
 
@@ -70,39 +70,11 @@ See [What a successful purge means](disk-tags.md#what-a-successful-purge-means).
 BOOL hogan.ready(STRING store)
 ```
 
-Returns `false` when cached service for this tagged store is fenced (during `readiness=required` startup quarantine or after an uncertain write error), and `true` otherwise. It does not report aggregate child health.
+Returns `false` when the named tagged store is fenced after an ambiguous purge write error (or is not an active tagged store), and `true` otherwise. It reports local child state only, not aggregate child health.
 
-Use in `vcl_recv` (after your purge route) and `vcl_deliver` to return an explicit `503` or route to an authoritative origin. Reports local child state only.
+You can optionally call `hogan.ready()` in VCL for a load-balancer readiness endpoint or as a `vcl_recv` / `vcl_deliver` guard (after your purge route). Readiness does not include `hogan.stopping()`; monitoring during drain must check stopping separately.
 
-See [Serving VCL guards for `readiness=required`](tag-recovery.md#serving-vcl-guards-for-readinessrequired).
-
-Readiness does not include `hogan.stopping()`; monitoring during drain must check stopping separately.
-
-## `hogan.incarnation()`
-
-```vcl
-STRING hogan.incarnation(STRING store)
-```
-
-*Restricted to `vcl_init`.*
-
-Returns the current child's unique 128-bit incarnation string for a `readiness=required` store. Load a read-only probe VCL to log this value, replay missed purges, and pass the captured literal to `hogan.reconcile()` in a separate control VCL.
-
-Never pass `hogan.incarnation()` directly to `hogan.reconcile()` in the same VCL.
-
-See [Startup quarantine and replay](tag-recovery.md#startup-quarantine-and-replay-readinessrequired).
-
-## `hogan.reconcile()`
-
-```vcl
-BOOL hogan.reconcile(STRING store, STRING incarnation)
-```
-
-*Restricted to `vcl_init`.*
-
-Clears startup quarantine on a `readiness=required` store if and only if `incarnation` matches the current child's incarnation ID. Returns `true` on success and `false` on mismatch or if the store is fenced by an ambiguous write error (which `reconcile()` never clears).
-
-See [Controller handoff steps](tag-recovery.md#controller-handoff-steps).
+See [Recovering from a purge write error](disk-tags.md#recovering-from-a-purge-write-error).
 
 ## `hogan.object_id()`
 

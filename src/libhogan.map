@@ -13,11 +13,9 @@
 global:
 	hogan_stopping;
 	hogan_tag_begin_fetch;
-	hogan_tag_incarnation;
 	hogan_tag_invalidate;
 	hogan_tag_object_id;
 	hogan_tag_ready;
-	hogan_tag_reconcile;
 	hogan_tag_stale;
 local:
 	*;

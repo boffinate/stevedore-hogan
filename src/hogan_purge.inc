@@ -234,10 +234,8 @@ static int hogan_tag_invalidate_inner(const struct vrt_ctx *ctx, const char *sto
 	hogan_reject_sweep(ctx->req->wrk);
 	sc = hogan_tag_store(store);
 	/* History is loaded synchronously at open, so object restoration cannot
-	 * hide a dependency from generation checks. Startup quarantine blocks
-	 * cached service and publication, but purges remain open so a controller
-	 * can replay missed invalidations before reconciling; an ambiguous write
-	 * outcome is serialized behind tags.order_mtx by the purger. */
+	 * hide a dependency from generation checks. An ambiguous write outcome
+	 * is serialized behind tags.order_mtx by the purger. */
 	if (sc == NULL || sc->cfg.tags_header == NULL || !sc->tags.purge_started)
 		return -1;
 	set = hogan_tags_parse(tag, strlen(tag), 1, sc->cfg.tag_max_bytes, NULL);

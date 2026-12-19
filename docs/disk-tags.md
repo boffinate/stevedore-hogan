@@ -6,13 +6,12 @@ Tags are disabled by default. To understand how Hogan's shared generation counte
 
 ## Requirements
 
-To enable tags on a store, you need all five pieces:
+To enable tags on a store, you need all four pieces:
 
 1. `libhogan.so` and `libvmod_hogan.so` built for the exact Vinyl version loading them (see [Building and installing](building.md)).
 2. `tags=<header>` in `-s hogan=...`, with your origin returning that header and your VCL preserving it in cached responses.
 3. The VCL calls below (`hogan.begin_fetch()`, `hogan.stale()` in `vcl_hit`, `vcl_deliver`, and `vcl_backend_refresh`, `hogan.stopping()`, and the final-restart `pass` guard). Setting `tags=` alone is not enough: responses without a `begin_fetch()` reservation cannot be reused.
 4. An authenticated purge route calling `hogan.invalidate(store, tag)`. Treat a `false` return or dropped connection as an incomplete purge and retry it.
-5. For production deployments that must stay consistent across restarts or missed purges, enable `readiness=required` and follow [Tag recovery and production rollout](tag-recovery.md).
 
 Enabling tags on an existing database, changing the tag header name, or re-enabling tags clears existing cached objects at startup. Plan for an origin refill and for the extra [tag memory](memory.md#tag-memory-when-tags-is-enabled).
 
@@ -109,7 +108,7 @@ Tagged responses without a valid `begin_fetch()` reservation, or diverted to `Tr
 - Every `hogan.stale()` check after `invalidate()` returns `true` rejects older matching objects. A response already streaming to a client can finish.
 - Like all ordinary writes, `tag_gen` skips the WAL and flushes to disk on memtable flush or clean stop. Any crash or unclean stop empties the whole store at next start, so invalidated objects never come back.
 - `invalidate()` returns `false` on invalid arguments, a full purge queue, exhausted IDs, or a pre-write error. Do not acknowledge that purge to callers.
-- If RocksDB returns a write error during `invalidate()`, Hogan fences cached service and further purges, and marks the next start unclean. It keeps the child running so the fault remains visible. Retain and retry the unacknowledged purge only after repairing storage and deliberately stopping and starting the store; see [Recovering from a purge write error](tag-recovery.md#recovering-from-a-purge-write-error).
+- If RocksDB returns a write error during `invalidate()`, Hogan fences cached service and further purges, and marks the next start unclean. It keeps the child running so the fault remains visible. Retain and retry the unacknowledged purge only after repairing storage and deliberately stopping and starting the store; see [Recovering from a purge write error](#recovering-from-a-purge-write-error).
 
 ## Purge history and the tag filter
 
@@ -139,5 +138,18 @@ With `tags=` enabled, Hogan runs a background tag reaper (`reaper=on` by default
 - It uses an in-RAM object registry costing ~17 bytes per live tagged object (`g_tag_registry_bytes`), plus up to 6 MiB for active purge digest tables.
 - Cleanup is best effort: `hogan.stale()` remains authoritative for freshness even if an object is still in flight or not yet reaped.
 - Set `reaper=off` to disable background cleanup and remove the registry memory overhead. Both `reaper=on` and `reaper=off` are rejected unless `tags=` is set.
+
+## Recovering from a purge write error
+
+Tag purges differ from URL purges and bans because they must update persistent state. URL purges and bans take effect immediately in Vinyl's RAM hash table and ban list, while `hogan.invalidate()` updates the in-RAM tag filter and writes synchronously to RocksDB's `tag_gen` column family.
+
+If RocksDB returns an error during `hogan.invalidate()`, Hogan cannot tell whether the batch committed. Rather than risk serving stale content, it sets `g_tag_uncertain=1`, blocks cached service (`hogan.ready()` returns `false`, `hogan.stale()` rejects objects, and `hogan.begin_fetch()` fails), refuses further purges in the same child, keeps `hogan.open` on disk so the next start empties the store, and leaves the child running so the fault stays visible instead of looping restarts. Repairing the underlying storage fault does not unlock the live store.
+
+1. **Confirm and drain:** Check `vinylstat -n INSTANCE -1 -f 'HOGAN.*'` alongside `vinyladm -n INSTANCE status` to confirm `g_tag_uncertain=1` on the affected store. Drain traffic that depends on the store and retain every purge that returned `false` or lost its connection.
+2. **Fix storage without bypassing the fence:** Preserve the Vinyl logs and RocksDB `LOG`, then fix the storage fault. Do not remove `hogan.open`, bypass the directory lock, or restore a pre-purge snapshot.
+3. **Stop and start cleanly:** Run `vinyladm -n INSTANCE stop`, confirm the child is stopped with `vinyladm -n INSTANCE status`, and then run `vinyladm -n INSTANCE start`. Because `hogan.open` remains on disk, the store starts empty with `g_unclean_wipe=1`.
+4. **Verify and return traffic:** Verify `MGT.child_start` and `g_unclean_wipe=1`, retry the retained purges, and confirm a fresh origin fetch followed by a cache hit before returning traffic.
+
+You can optionally use `hogan.ready("hogan")` in VCL for a `/ready` health check or a `vcl_recv` fast-fail or origin bypass when a store is fenced. Remember two limits: ordinary crashes and OOM kills still trigger Vinyl's normal child restart and wipe the store, and fencing handles returned RocksDB write errors rather than an indefinitely hung disk.
 
 For all VMOD function signatures and details, see [VMOD reference](vmod-reference.md).

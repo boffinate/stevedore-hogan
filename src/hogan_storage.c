@@ -101,7 +101,6 @@
 #include "vend.h"
 #include "vnum.h"
 #include "vtim.h"
-#include "vrnd.h"
 
 #include "VSC_hogan.h"
 #include "hogan_api.h"
@@ -555,7 +554,6 @@ struct hogan_sc {
 		size_t	 tag_filter_bytes;
 		int	 tag_filter_set;
 		unsigned tag_fetch_limit;
-		int	 tag_readiness_required;
 	} cfg;
 
 	/* Write-behind queue. A leaf lock: nothing else is taken while it is
@@ -733,10 +731,10 @@ struct hogan_sc {
 		/* The lock order is tags.order_mtx, then tags.view_mtx.
 		 *
 		 * tags.order_mtx serializes ID/generation reservations, fetch
-		 * tracking, readiness transitions, and pending membership updates.
+		 * tracking, and pending membership updates.
 		 * tags.view_mtx protects gen_high, epoch, in_flight, commit_ring,
-		 * commit_seq, uncertain, startup_unready, and the pending hash
-		 * buckets, and serializes updates to tags.filter (single writer).
+		 * commit_seq, uncertain, and the pending hash buckets, and
+		 * serializes updates to tags.filter (single writer).
 		 *
 		 * RocksDB reads and writes never run under tags.order_mtx or
 		 * tags.view_mtx; unlocked lookups validate against in_flight and
@@ -746,11 +744,9 @@ struct hogan_sc {
 		uint64_t	epoch;
 		uint64_t	gen_high;
 		/* Raised before an ambiguous history write is reported. This is a
-		 * process-local fence; a new child still needs external replay before
-		 * deployment can put its restored store back into cache service. */
+		 * process-local fence that remains until the store is stopped and
+		 * restarted. */
 		int			uncertain;
-		int			startup_unready;
-		char			incarnation[33];
 		struct hogan_tag_batch	in_flight;
 		struct hogan_tag_batch *commit_ring;
 		struct hogan_tag_filter filter;
@@ -938,8 +934,8 @@ static int		  hogan_tag_begin_fetch_inner(const struct vrt_ctx *, const char *);
 static int hogan_tag_invalidate_inner(const struct vrt_ctx *, const char *, const char *);
 static int hogan_res_copy_digests(struct hogan_sc *, const struct objcore *, struct hg_digest *,
     unsigned, const struct hg_digest **, struct hg_digest **, unsigned *);
-static enum hogan_tag_verdict hogan_tag_digests_check(struct hogan_sc *, uint64_t,
-    const struct hg_digest *, unsigned, uint64_t *, uint64_t *, int *, int *, int);
+static enum hogan_tag_verdict hogan_tag_digests_check(
+    struct hogan_sc *, uint64_t, const struct hg_digest *, unsigned, uint64_t *, uint64_t *, int *);
 
 /* VMOD entry points live in the extension so every VMOD instance observes
  * one store registry and one purge order. The VMOD wrapper turns failures
@@ -964,44 +960,9 @@ int hogan_tag_ready(const char *store)
 	if (sc == NULL || sc->cfg.tags_header == NULL || !sc->tags.purge_started)
 		return 0;
 	PTOK(pthread_mutex_lock(&sc->tags.view_mtx));
-	ready = !sc->tags.uncertain && !sc->tags.startup_unready;
+	ready = !sc->tags.uncertain;
 	PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));
 	return ready;
-}
-
-const char *hogan_tag_incarnation(const char *store)
-{
-	struct hogan_sc *sc;
-
-	sc = hogan_tag_store(store);
-	if (sc == NULL || !sc->cfg.tag_readiness_required)
-		return NULL;
-	return sc->tags.incarnation;
-}
-
-int hogan_tag_reconcile(const char *store, const char *incarnation)
-{
-	struct hogan_sc *sc;
-	int		 result = -1;
-
-	sc = hogan_tag_store(store);
-	if (sc == NULL || incarnation == NULL || !sc->cfg.tag_readiness_required)
-		return -1;
-	/* Publication and admission hold tags.order_mtx before tags.view_mtx. The
-	 * reconciliation transition uses the same order so a fetch cannot slip
-	 * between the external assertion and the new readiness epoch. */
-	hogan_order_lock(sc);
-	PTOK(pthread_mutex_lock(&sc->tags.view_mtx));
-	if (!sc->tags.uncertain && sc->tags.startup_unready && sc->tags.epoch != UINT64_MAX &&
-	    !strcmp(sc->tags.incarnation, incarnation)) {
-		sc->tags.startup_unready = 0;
-		sc->stats->g_tag_startup_unready = 0;
-		sc->tags.epoch++;
-		result = 0;
-	}
-	PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));
-	PTOK(pthread_mutex_unlock(&sc->tags.order_mtx));
-	return result;
 }
 
 static inline struct hogan_obj *hogan_ho(const struct objcore *oc)
@@ -1188,8 +1149,7 @@ static int hogan_tag_begin_fetch_inner(const struct vrt_ctx *ctx, const char *st
 	fs->sc = sc;
 	fs->bo = ctx->bo;
 	hogan_order_lock(sc);
-	if (sc->tags.uncertain || sc->tags.startup_unready ||
-	    sc->tags.fetch_count == sc->cfg.tag_fetch_limit) {
+	if (sc->tags.uncertain || sc->tags.fetch_count == sc->cfg.tag_fetch_limit) {
 		PTOK(pthread_mutex_unlock(&sc->tags.order_mtx));
 		free(fs);
 		return 1;
@@ -2322,7 +2282,7 @@ static void hogan_304_src_copy(struct hogan_304_src *src, const struct objcore *
  * tags.view_mtx across RocksDB lookups.
  *
  * Linearizability protocol across concurrent hogan_tag_generation_write():
- *  1. Phase 1 (tags.view_mtx): check uncertain/startup_unready, fast-path
+ *  1. Phase 1 (tags.view_mtx): check uncertain, fast-path
  *     id > gen_high (no purge newer than id exists), capture commit_seq as
  *     cseq0, and check tags.in_flight (purges published before rocksdb_write()).
  *     Because the purger updates all 3 partitions of tags.filter before
@@ -2333,7 +2293,7 @@ static void hogan_304_src_copy(struct hogan_304_src *src, const struct objcore *
  *     min across 3 partitions). If est <= id, no purge before Phase 1 can have
  *     invalidated that tag, so skip RocksDB. Otherwise run an exact point Get
  *     in cf_tag_gen; any read/decode error fails closed with HTG_UNAVAILABLE.
- *  3. Phase 3 (tags.view_mtx): recheck uncertain/startup_unready and scan
+ *  3. Phase 3 (tags.view_mtx): recheck uncertain and scan
  *     tags.in_flight plus commit_ring[cseq0..commit_seq) for any purge that
  *     started or committed after Phase 1. If more than HOGAN_TAG_COMMIT_RING
  *     batches committed during Phase 2, retry (up to 5 attempts) before
@@ -2344,10 +2304,9 @@ static void hogan_304_src_copy(struct hogan_304_src *src, const struct objcore *
  * commit_ring under tags.order_mtx + tags.view_mtx (hogan_tag_register,
  * hogan_pub_judge). */
 static enum hogan_tag_verdict hogan_tag_digests_check(struct hogan_sc *sc, uint64_t id,
-    const struct hg_digest *digests, unsigned n, uint64_t *epochp, uint64_t *cseqp, int *uncertainp,
-    int *startupp, int allow_unready)
+    const struct hg_digest *digests, unsigned n, uint64_t *epochp, uint64_t *cseqp, int *uncertainp)
 {
-	int uncertain = 0, startup = 0;
+	int uncertain = 0;
 
 	if (epochp != NULL)
 		*epochp = 0;
@@ -2355,8 +2314,6 @@ static enum hogan_tag_verdict hogan_tag_digests_check(struct hogan_sc *sc, uint6
 		*cseqp = 0;
 	if (uncertainp != NULL)
 		*uncertainp = 0;
-	if (startupp != NULL)
-		*startupp = 0;
 
 	for (unsigned attempt = 0; attempt < 5; attempt++) {
 		uint64_t cseq0;
@@ -2364,13 +2321,10 @@ static enum hogan_tag_verdict hogan_tag_digests_check(struct hogan_sc *sc, uint6
 
 		PTOK(pthread_mutex_lock(&sc->tags.view_mtx));
 		uncertain = sc->tags.uncertain;
-		startup = !allow_unready && sc->tags.startup_unready;
-		if (uncertain || startup) {
+		if (uncertain) {
 			PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));
 			if (uncertainp != NULL)
 				*uncertainp = uncertain;
-			if (startupp != NULL)
-				*startupp = startup;
 			return HTG_UNAVAILABLE;
 		}
 		if (id == 0) {
@@ -2458,13 +2412,10 @@ static enum hogan_tag_verdict hogan_tag_digests_check(struct hogan_sc *sc, uint6
 #endif
 		PTOK(pthread_mutex_lock(&sc->tags.view_mtx));
 		uncertain = sc->tags.uncertain;
-		startup = !allow_unready && sc->tags.startup_unready;
-		if (uncertain || startup) {
+		if (uncertain) {
 			PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));
 			if (uncertainp != NULL)
 				*uncertainp = uncertain;
-			if (startupp != NULL)
-				*startupp = startup;
 			return HTG_UNAVAILABLE;
 		}
 		r = hogan_tag_ring_stale_locked(sc, cseq0, id, digests, n);
@@ -2576,7 +2527,7 @@ static enum hogan_tag_verdict hogan_tag_304_src_check(struct hogan_sc *sc,
 	 * reading cf_fixed; callers revalidate src->id > gen_high under
 	 * tags.order_mtx + tags.view_mtx and retry if a purge arrived meanwhile. */
 	PTOK(pthread_mutex_lock(&sc->tags.view_mtx));
-	if (sc->tags.uncertain || sc->tags.startup_unready) {
+	if (sc->tags.uncertain) {
 		PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));
 		return HTG_UNAVAILABLE;
 	}
@@ -2592,8 +2543,7 @@ static enum hogan_tag_verdict hogan_tag_304_src_check(struct hogan_sc *sc,
 		return HTG_STALE;
 	if (*out_n == 0)
 		return HTG_FRESH;
-	return hogan_tag_digests_check(
-	    sc, src->id, *out_digests, *out_n, NULL, cseqp, NULL, NULL, 0);
+	return hogan_tag_digests_check(sc, src->id, *out_digests, *out_n, NULL, cseqp, NULL);
 }
 
 /* Caller holds tags.view_mtx. Revalidates a 304 source after an unlocked
@@ -2660,7 +2610,7 @@ static int hogan_tag_register(
 			}
 			hogan_order_lock(sc);
 			PTOK(pthread_mutex_lock(&sc->tags.view_mtx));
-			if (sc->tags.uncertain || sc->tags.startup_unready || src.dying ||
+			if (sc->tags.uncertain || src.dying ||
 			    (bo->stale_oc != NULL && (bo->stale_oc->flags & OC_F_DYING))) {
 				PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));
 				PTOK(pthread_mutex_unlock(&sc->tags.order_mtx));
@@ -2721,8 +2671,8 @@ static int hogan_tag_register(
 		enum hogan_tag_verdict sv;
 		int		       r_set, r_src = 0;
 
-		if (hogan_tag_digests_check(
-			sc, ho->id, set_d, set_n, NULL, &set_cseq, NULL, NULL, 0) != HTG_FRESH)
+		if (hogan_tag_digests_check(sc, ho->id, set_d, set_n, NULL, &set_cseq, NULL) !=
+		    HTG_FRESH)
 			break;
 		if (has_src) {
 			free(src_heap);
@@ -2738,9 +2688,8 @@ static int hogan_tag_register(
 		/* Re-verify reservation ownership under order_mtx + view_mtx:
 		 * an unreserved fetch got a fresh next_id in hogan_stub_new()
 		 * and must be rejected here because ho->id != fs->reservation. */
-		if (sc->tags.uncertain || sc->tags.startup_unready || fs == NULL ||
-		    fs->bo->fetch_objcore != oc || fs->reservation == 0 ||
-		    ho->id != fs->reservation ||
+		if (sc->tags.uncertain || fs == NULL || fs->bo->fetch_objcore != oc ||
+		    fs->reservation == 0 || ho->id != fs->reservation ||
 		    (has_src &&
 			(src.dying ||
 			    (bo->stale_oc != NULL && (bo->stale_oc->flags & OC_F_DYING)))) ||
@@ -5688,7 +5637,7 @@ static int hogan_pub_tags_apply(const struct hogan_sc *sc, const struct objcore 
  *    cannot be checked later, so it is killed: the requests holding it
  *    deliver it, and no later lookup finds it. If a purge of one of its
  *    tags crossed its fetch, or if a reserved fetch cannot validate its
- *    tags (store unready/uncertain, read error, or digest allocation
+ *    tags (store uncertain, read error, or digest allocation
  *    failure), it is rejected so holders refetch under a new reservation.
  *    A header that does not parse or an unreserved fetch remains killed so
  *    waiters do not loop on restarts. */
@@ -5704,7 +5653,7 @@ static enum hogan_pub hogan_pub_judge(
 	unsigned		set_n = 0, src_n = 0;
 	uint64_t		set_cseq = 0, src_cseq = 0;
 	enum hogan_pub		v = HOGAN_PUB_KEEP;
-	int			multiple = 0, tags, unready;
+	int			multiple = 0, tags, uncertain;
 	int			check_src, check_set, set_oom = 0;
 
 	AN(sc->cfg.tags_header);
@@ -5738,18 +5687,18 @@ static enum hogan_pub hogan_pub_judge(
 		}
 		if (!src_stale && check_set) {
 			if (hogan_tag_digests_check(sc, pf->reservation, set_d, set_n, NULL,
-				&set_cseq, NULL, NULL, 0) != HTG_FRESH)
+				&set_cseq, NULL) != HTG_FRESH)
 				set_stale = 1;
 		}
 
 		hogan_order_lock(sc);
 		PTOK(pthread_mutex_lock(&sc->tags.view_mtx));
-		unready = sc->tags.uncertain || sc->tags.startup_unready;
+		uncertain = sc->tags.uncertain;
 		if (src_stale)
 			v = HOGAN_PUB_REJECT;
 		else if (check_src && pf->src.dying)
 			v = HOGAN_PUB_REJECT;
-		else if (check_src && unready)
+		else if (check_src && uncertain)
 			v = HOGAN_PUB_REJECT;
 		else if (check_src &&
 		    (r_src = hogan_tag_304_revalidate_locked(
@@ -5761,13 +5710,13 @@ static enum hogan_pub hogan_pub_judge(
 			if (set_oom && pf->reservation != 0) {
 				v = HOGAN_PUB_REJECT;
 			} else if (check_set) {
-				if (set_stale || unready)
+				if (set_stale || uncertain)
 					v = HOGAN_PUB_REJECT;
 				else if ((r_set = hogan_tag_ring_stale_locked(
 					      sc, set_cseq, pf->reservation, set_d, set_n)) == 1)
 					v = HOGAN_PUB_REJECT;
 			}
-		} else if (unready && oc->stobj->stevedore == sc->stv) {
+		} else if (uncertain && oc->stobj->stevedore == sc->stv) {
 			v = HOGAN_PUB_KILL;
 		} else {
 			v = HOGAN_PUB_KEEP;
@@ -6355,8 +6304,7 @@ static const uint8_t *hogan_load_usable(struct hogan_sc *sc, uint64_t id,
 	if (vary == NULL)
 		return NULL;
 	if (sc->cfg.tags_header != NULL && *ntags > 0 &&
-	    hogan_tag_digests_check(sc, id, digests, *ntags, NULL, NULL, NULL, NULL, 1) !=
-		HTG_FRESH)
+	    hogan_tag_digests_check(sc, id, digests, *ntags, NULL, NULL, NULL) != HTG_FRESH)
 		return NULL;
 	*ban = BAN_FindBan(m->ban_t);
 	if (*ban == NULL)
@@ -7769,8 +7717,6 @@ static void v_matchproto_(storage_init_f)
 	}
 	if (gc_cutoff_set && !sc->cfg.blob_gc)
 		ARGV_ERR("(-s%s) gc_cutoff= needs blob_gc=1\n", parent->name);
-	if (sc->cfg.tag_readiness_required && sc->cfg.tags_header == NULL)
-		ARGV_ERR("(-s%s) readiness=required needs tags=\n", parent->name);
 	if (sc->cfg.tag_filter_set && sc->cfg.tags_header == NULL)
 		ARGV_ERR("(-s%s) tag_filter= needs tags=\n", parent->name);
 	if (sc->cfg.cap_disk > 0) {
@@ -7862,7 +7808,6 @@ static void v_matchproto_(storage_open_f) hogan_open(struct stevedore *st)
 {
 	struct hogan_sc	  *sc;
 	pthread_condattr_t ca;
-	unsigned char	   nonce[16];
 	vtim_mono	   t0;
 	vtim_dur	   took, limit;
 	int		   i;
@@ -7914,17 +7859,6 @@ static void v_matchproto_(storage_open_f) hogan_open(struct stevedore *st)
 	sc->stats = VSC_hogan_New(NULL, NULL, "%s", st->ident);
 	sc->stats->g_space = sc->cfg.mem_max;
 	sc->stats->g_gc_cutoff = sc->cfg.blob_gc ? (uint64_t)(sc->cfg.gc_cutoff * 1000.0 + 0.5) : 0;
-	if (sc->cfg.tag_readiness_required) {
-		static const char hex[] = "0123456789abcdef";
-
-		AZ(VRND_RandomCrypto(nonce, sizeof nonce));
-		for (i = 0; i < (int)sizeof nonce; i++) {
-			sc->tags.incarnation[2 * i] = hex[nonce[i] >> 4];
-			sc->tags.incarnation[2 * i + 1] = hex[nonce[i] & 15];
-		}
-		sc->tags.startup_unready = 1;
-		sc->stats->g_tag_startup_unready = 1;
-	}
 	/* Indices are process-local. Saturation keeps new values inline. */
 	sc->vary = hogan_vary_new(4096, 1024 * 1024);
 

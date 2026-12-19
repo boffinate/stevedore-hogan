@@ -14,10 +14,9 @@ Start with the [project README](../README.md) for a quick overview and launch ex
 - [Object and disk limits](storage-limits.md): configure `objects=` and `disk=`, understand unsaved-object budgets, and tune blob garbage collection.
 - [Persistence and restart](persistence.md): keep cached objects across clean stops, size `startup_timeout`, and check format compatibility.
 - [Tag invalidation](disk-tags.md): configure `tags=`, purge related objects, size the tag filter, and run the background reaper.
-- [Tag recovery and production rollout](tag-recovery.md): replay missed purges with `readiness=required` and recover from storage write errors.
 
 ## Reference
 
-- [Storage options](options.md): all 19 `-s hogan=...` options, defaults, and compatibility notes.
-- [VMOD reference](vmod-reference.md): all eight `hogan.*` VCL functions.
+- [Storage options](options.md): all 18 `-s hogan=...` options, defaults, and compatibility notes.
+- [VMOD reference](vmod-reference.md): all six `hogan.*` VCL functions.
 - [Monitoring](monitoring.md): `HOGAN.<store-name>.*` counters and gauges for memory, queues, disk pressure, tags, and restarts.

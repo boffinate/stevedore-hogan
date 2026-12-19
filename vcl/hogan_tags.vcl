@@ -15,9 +15,6 @@
 #   (for example in Transient or malloc) AND strip its tag header before
 #   publication. Either keep the replacement in Hogan or keep its tag header
 #   intact.
-# - Production recovery: for `readiness=required` stores, add `hogan.ready()`
-#   guards and controller reconciliation as documented in
-#   `docs/tag-recovery.md`.
 
 acl purge_clients {
 	"127.0.0.1";

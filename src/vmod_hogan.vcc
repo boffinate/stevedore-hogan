@@ -22,33 +22,14 @@ refusal, exhausted IDs or failure. An ambiguous
 RocksDB error fences cached service and further purges until the database
 reopens. The caller must retain and retry the failed invalidation. Repair
 the storage fault and deliberately recover the store before returning it to
-service. reconcile() does not clear this fence.
+service. This fence remains until the store is stopped and restarted.
 
 $Function BOOL ready(STRING store)
 
-Return false when cached service for this tagged store is fenced. Use it in
-vcl_recv to select authoritative-origin bypass or an explicit failure; a false
-result must not fall through to another cache. This only reports local state
-and never clears an external invalidation-replay requirement.
-
-$Function STRING incarnation(STRING store)
-
-$Restrict vcl_init
-
-Return the current child incarnation for a `readiness=required` store. An
-external controller must finish its durable outbox replay or empty-store
-rebuild before loading a separate VCL that calls reconcile() with this value.
-Use a read-only probe VCL to log this value. Do not call reconcile() with
-incarnation() in the same VCL: that would automatically trust every child.
-
-$Function BOOL reconcile(STRING store, STRING incarnation)
-
-$Restrict vcl_init
-
-Mark this `readiness=required` store ready only when `incarnation` matches
-the current child. This only clears startup quarantine. It never clears an
-ambiguous-write fence, and it is intended for a controller-loaded VCL rather
-than request processing.
+Return false when the store is not a running tagged store or when cached
+service is fenced by an ambiguous purge write error. Use it in vcl_recv to
+select authoritative-origin bypass or an explicit failure; a false result must
+not fall through to another cache.
 
 $Function BOOL stale()
 

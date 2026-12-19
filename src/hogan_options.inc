@@ -152,12 +152,6 @@ static void hogan_parse_args(struct hogan_sc *sc, const char *name, int ac, char
 				sc->cfg.tag_filter_bytes = (size_t)u;
 				sc->cfg.tag_filter_set = 1;
 			}
-		} else if (!strcmp(arg, "readiness=required")) {
-			sc->cfg.tag_readiness_required = 1;
-			e = NULL;
-		} else if (!strcmp(arg, "readiness=legacy")) {
-			sc->cfg.tag_readiness_required = 0;
-			e = NULL;
 		} else if (!strncmp(arg, "queue=", 6)) {
 			e = VNUM_2bytes(arg + 6, &u, 0);
 			sc->cfg.q_cap = u;

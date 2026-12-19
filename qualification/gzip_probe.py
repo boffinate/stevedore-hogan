@@ -97,7 +97,7 @@ sub vcl_backend_response { set beresp.ttl = 1h; }
 sub vcl_hit { if (hogan.stale()) { return (restart); } }
 sub vcl_deliver { if (!hogan.ready("hogan") || hogan.stale()) { return (restart); } set resp.http.X-Hogan-ID = hogan.object_id(); }
 ''' % a.lib_dir)
-cmd = [str(a.prefix / "sbin/vinyld"), "-F", "-jnone", "-n", str(instance), "-a", "127.0.0.1:18080", "-f", str(vcl), "-E", str(a.lib_dir / "libhogan.so"), "-s", "hogan=hogan,%s,%s,disk=%s,tags=X-Cache-Tags,sst_index=fixed,readiness=required" % (db, a.ram, a.disk)]
+cmd = [str(a.prefix / "sbin/vinyld"), "-F", "-jnone", "-n", str(instance), "-a", "127.0.0.1:18080", "-f", str(vcl), "-E", str(a.lib_dir / "libhogan.so"), "-s", "hogan=hogan,%s,%s,disk=%s,tags=X-Cache-Tags,sst_index=fixed" % (db, a.ram, a.disk)]
 manifest = dict(command=cmd, payload_sha256=hashlib.sha256((HERE / "payload.py").read_bytes()).hexdigest(), origin_sha256=hashlib.sha256((HERE / "origin.py").read_bytes()).hexdigest(), probe_sha256=hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest(), libhogan_sha256=hashlib.sha256((a.lib_dir / "libhogan.so").read_bytes()).hexdigest(), vinyld_sha256=hashlib.sha256((a.prefix / "sbin/vinyld").read_bytes()).hexdigest(), vmod_sha256=hashlib.sha256((a.lib_dir / "libvmod_hogan.so").read_bytes()).hexdigest())
 (a.out / "manifest.json").write_text(json.dumps(manifest, indent=2))
 (a.out / "effective-options.txt").write_text(cmd[cmd.index("-s") + 1] + "\n")
@@ -112,31 +112,12 @@ try:
         except subprocess.CalledProcessError:
             time.sleep(.25)
             continue
-        if initial.get("HOGAN.hogan.g_objects", -1) == 0 and initial.get("HOGAN.hogan.g_tag_history_high", -1) == 0 and initial.get("HOGAN.hogan.g_tag_startup_unready", 0) == 1 and initial.get("HOGAN.hogan.g_loaded", 0) == 1:
+        if initial.get("HOGAN.hogan.g_objects", -1) == 0 and initial.get("HOGAN.hogan.g_tag_history_high", -1) == 0 and initial.get("HOGAN.hogan.g_loaded", 0) == 1:
             break
         time.sleep(.25)
     else:
-        raise RuntimeError("empty required-readiness store did not reach its initial witness")
+        raise RuntimeError("empty store did not reach its initial witness")
     (a.out / "initial-stats.json").write_text(json.dumps(initial, indent=2))
-    probe = a.out / "probe.vcl"
-    probe.write_text('''vcl 4.1;
-import std;
-import hogan from "%s/libvmod_hogan.so";
-backend none none;
-sub vcl_init { std.log("HoganIncarnation:" + hogan.incarnation("hogan")); }
-''' % a.lib_dir)
-    cli("vcl.load", "probe", str(probe))
-    vsl = subprocess.run([str(a.prefix / "bin/vinyllog"), "-n", str(instance), "-d", "-g", "raw", "-i", "VCL_Log"], text=True, capture_output=True, timeout=60, check=True).stdout
-    nonces = [line.split("HoganIncarnation:", 1)[1].strip() for line in vsl.splitlines() if "HoganIncarnation:" in line]
-    if not nonces or len(nonces[-1]) != 32:
-        raise RuntimeError("read-only readiness nonce missing")
-    nonce = nonces[-1]
-    (a.out / "readiness-vsl.log").write_text(vsl)
-    ready = a.out / "ready.vcl"
-    ready.write_text(vcl.read_text().replace('import hogan', 'import std;\nimport hogan').replace("sub vcl_recv", 'sub vcl_init { if (hogan.reconcile("hogan", "%s")) { std.log("HoganReconciled"); } }\nsub vcl_recv' % nonce))
-    cli("vcl.load", "ready", str(ready)); cli("vcl.use", "ready")
-    if stats().get("HOGAN.hogan.g_tag_startup_unready", 1) != 0:
-        raise RuntimeError("literal readiness assertion did not release empty store")
     rows = []
     for key in range(8):
         raw, encoded = payload.payload(key, 0)

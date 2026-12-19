@@ -915,11 +915,6 @@
 	:level:	info
 	:oneliner:	Objects rejected while tag history is uncertain
 
-.. vinyl_vsc:: c_tag_stale_startup
-	:type:	counter
-	:level:	info
-	:oneliner:	Objects rejected before required startup reconciliation
-
 .. vinyl_vsc:: c_tag_purge_complete
 	:type:	counter
 	:level:	info
@@ -944,11 +939,6 @@
 	:type:	gauge
 	:level:	info
 	:oneliner:	1 while cached service is fenced after an ambiguous tag history write
-
-.. vinyl_vsc:: g_tag_startup_unready
-	:type:	gauge
-	:level:	info
-	:oneliner:	1 while readiness=required awaits reconciliation for this child
 
 .. vinyl_vsc:: g_rocksdb_cache_bytes
 	:type:	gauge
