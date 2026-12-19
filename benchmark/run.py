@@ -48,6 +48,7 @@ p.add_argument('--hot', type=int, default=20000)
 p.add_argument('--seed', type=int, default=20261211)
 p.add_argument('--fill-workers', type=int, default=64)
 p.add_argument('--fill-rate', type=float, default=0, help='fills started per second in every fill; 0 fills as fast as --fill-workers clients go')
+p.add_argument('--count-failed-fetches', action='store_true', help='fill-loss: a fill request that fails (transport error, cut-off response or a status other than 200) is counted and reported instead of failing the run; for a cache whose RAM is smaller than the bodies in transfer')
 p.add_argument('--read-workers', type=int, default=256, help='paced read workers at start, each with its own keep-alive connection; the driver adds workers while all are busy')
 p.add_argument('--side-workers', type=int, default=64)
 p.add_argument('--refill-workers', type=int, default=64)
@@ -86,6 +87,8 @@ if a.type == 'restart' and a.config != 'hogan':
     p.error('restart runs measure Hogan\'s restore; use --config hogan')
 if a.type == 'fill-loss' and a.config != 'hogan':
     p.error('fill-loss runs read Hogan\'s counters; use --config hogan')
+if a.count_failed_fetches and a.type != 'fill-loss':
+    p.error('--count-failed-fetches applies to --type fill-loss')
 if a.second_restart_objects and a.type != 'restart':
     p.error('--second-restart-objects belongs to restart runs')
 if a.restart_purge_tag and a.restart_purge_tag not in ('c00', 'c05', 'c10', 'c25', 'c50'):
@@ -604,9 +607,9 @@ def classes_present(n):
 
 # ---------------------------------------------------------------- steps
 
-def fill(label, to, frm):
+def fill(label, to, frm, count_failed=False):
     t0 = time.time()
-    s = drv(label, 'fill', **{'from': frm, 'to': to, 'workers': a.fill_workers, 'fill_rate': a.fill_rate or None,
+    s = drv(label, 'fill', **{'from': frm, 'to': to, 'workers': a.fill_workers, 'fill_rate': a.fill_rate or None, 'fill_count_failed': count_failed,
                                'guard_mem_gib': a.guard_mem_gib, 'guard_disk_gib': a.guard_disk_gib})
     t1 = time.time()
     end = capture(label+'-end', vsc=False, with_rollup=False)
@@ -1796,14 +1799,16 @@ def t_fill_loss():
     if not h['ok']:
         fail('fill', 'headroom', **h); return
     before = capture('fill-loss-before', with_rollup=False)
-    s = fill('fill', n, 0)
+    s = fill('fill', n, 0, count_failed=a.count_failed_fetches)
     if s.get('guard_stopped'):
         fail('fill', 'guard-stopped', reason=s.get('guard_reason'), filled_to=s.get('filled_to')); return
     if failures: return
     # A key fetched twice was lost while its own request was being served,
-    # which is part of the measurement; a key never fetched is a fault.
+    # which is part of the measurement; a key never fetched is a fault. With
+    # failed fetches counted, a request can fail before the cache reaches the
+    # origin, so a key the origin never saw is reported instead.
     fs = fetchstats()
-    if fs['distinct'] != n:
+    if fs['distinct'] != n and not a.count_failed_fetches:
         fail('fill', 'keys-not-fetched', total=fs['total'], distinct=fs['distinct'])
     at_end = capture('fill-loss-fill-end', with_rollup=False)
     dr = drain('fill-drain')
@@ -1832,6 +1837,14 @@ def t_fill_loss():
                n_expired=v.get('MAIN.n_expired'), n_lru_nuked=v.get('MAIN.n_lru_nuked'), drained=dr.get('drained'),
                # Every counter that moved, so one the engine adds or renames shows without a change here.
                counters={k[len('HOGAN.hogan.'):]: x for k, x in sorted(v.items()) if k.startswith('HOGAN.hogan.c_') and x})
+    if a.count_failed_fetches:
+        # The drained snapshot precedes the read-back, whose refused fetches
+        # also count as failed fetches.
+        out.update(fill_failed=s.get('fill_failed'), fill_failed_transport=s.get('fill_failed_transport'),
+                   fill_failed_truncated=s.get('fill_failed_truncated'), fill_failed_status=s.get('fill_failed_status'),
+                   fill_failed_status_codes=s.get('fill_failed_status_codes'), fill_ok=s.get('ok'),
+                   keys_not_fetched=n-fs['distinct'],
+                   fetch_failed=v.get('MAIN.fetch_failed'), n_lru_limited=v.get('MAIN.n_lru_limited'))
     wjson('fill-loss.json', out)
     log('fill-loss', {k: out[k] for k in ('fill_rate_per_s', 'origin_fetches', 'waited_for_queue_room', 'saved', 'not_saved')}, out['readback'])
 

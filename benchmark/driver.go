@@ -97,6 +97,7 @@ var (
 	allowXkey     = flag.Bool("allow-xkey", false, "accept an xkey response header (requests sent straight to the origin)")
 	expectPurged  = flag.Bool("expect-purged", false, "require the cache's X-Purged count to equal the number of keys carrying the tag")
 	fillRate      = flag.Float64("fill-rate", 0, "fill: fills started per second, 0 for as fast as the workers go")
+	fillCountFailed = flag.Bool("fill-count-failed", false, "fill: count a request that ends in a transport error, a cut-off response or a non-200 status as a failed fetch instead of an error")
 	guardMemGiB   = flag.Float64("guard-mem-gib", 0, "fill: stop issuing when host MemAvailable falls below this")
 	guardDiskGiB  = flag.Float64("guard-disk-gib", 0, "fill: stop issuing when free space under -guard-path falls below this")
 	guardPath     = flag.String("guard-path", "/store", "")
@@ -752,6 +753,32 @@ type counters struct {
 
 var C counters
 
+// Failed fetches of a fill run with -fill-count-failed.
+var failedFetch struct {
+	total, transport, truncated, status atomic.Int64
+	mu                                  sync.Mutex
+	codes                               map[int]int64
+}
+
+func failedStatus(code int) {
+	failedFetch.total.Add(1)
+	failedFetch.status.Add(1)
+	failedFetch.mu.Lock()
+	if failedFetch.codes == nil {
+		failedFetch.codes = map[int]int64{}
+	}
+	failedFetch.codes[code]++
+	failedFetch.mu.Unlock()
+}
+
+// cutOff reports an error that ended a response after its status line: the
+// cache gave up on the body, which is how a fetch that fails while it is
+// being streamed to the client looks. A timeout is a stuck cache, not a
+// failed fetch, and stays a transport error.
+func cutOff(rp reply, err error) bool {
+	return rp.status != 0 && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET))
+}
+
 func note(what string, n int64, format string, a ...any) {
 	if n <= 10 {
 		fmt.Fprintf(os.Stderr, what+": "+format+"\n", a...)
@@ -772,7 +799,21 @@ func (h *hconn) getID(id int, r *rec) {
 	rp, err := h.do(h.get, *reqTimeout)
 	r.done = time.Now().UnixNano()
 	r.status = int16(rp.status)
+	// Only a fill expects fetches to fail; every other action treats them as
+	// errors. The connection needs no care here: do() closes it on an error
+	// and dials again for the next request.
+	count := *fillCountFailed && *action == "fill"
 	if err != nil {
+		if count {
+			failedFetch.total.Add(1)
+			if cutOff(rp, err) {
+				failedFetch.truncated.Add(1)
+			} else {
+				failedFetch.transport.Add(1)
+			}
+			note("failed fetch", failedFetch.total.Load(), "id=%d status=%d err=%v", id, rp.status, err)
+			return
+		}
 		note("request error", C.errs.Add(1), "id=%d err=%v", id, err)
 		return
 	}
@@ -781,7 +822,20 @@ func (h *hconn) getID(id int, r *rec) {
 		note("xkey header delivered", C.leak.Add(1), "id=%d", id)
 	}
 	if rp.status != 200 {
+		if count {
+			failedStatus(rp.status)
+			note("failed fetch", failedFetch.total.Load(), "id=%d status=%d", id, rp.status)
+			return
+		}
 		note("bad status", C.errs.Add(1), "id=%d status=%d", id, rp.status)
+		return
+	}
+	// A chunked body that ended cleanly but short is a cut-off response too;
+	// a body of the right length with wrong content stays a hard error.
+	if count && len(rp.body) < bodySize {
+		failedFetch.total.Add(1)
+		failedFetch.truncated.Add(1)
+		note("failed fetch", failedFetch.total.Load(), "id=%d short body len=%d", id, len(rp.body))
 		return
 	}
 	got, ok := validate(id, rp.body)
@@ -2066,6 +2120,17 @@ func main() {
 		"bad_bodies": &C.badBody, "missed": &C.missed, "late": &C.late, "purge_failures": &C.purgeFail,
 		"purge_retries": &C.purgeRetries, "purge_count_mismatches": &C.purgeCount, "reconnects": &C.reconnects} {
 		sum[k] = v.Load()
+	}
+	if *fillCountFailed && *action == "fill" {
+		sum["fill_failed"] = failedFetch.total.Load()
+		sum["fill_failed_transport"] = failedFetch.transport.Load()
+		sum["fill_failed_truncated"] = failedFetch.truncated.Load()
+		sum["fill_failed_status"] = failedFetch.status.Load()
+		codes := map[string]int64{}
+		for c, n := range failedFetch.codes {
+			codes[strconv.Itoa(c)] = n
+		}
+		sum["fill_failed_status_codes"] = codes
 	}
 	json.NewEncoder(os.Stdout).Encode(sum)
 	if C.errs.Load() != 0 || C.stale.Load() != 0 || C.leak.Load() != 0 || C.purgeFail.Load() != 0 {
