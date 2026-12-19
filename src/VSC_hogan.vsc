@@ -633,9 +633,10 @@
 	:level:	info
 	:oneliner:	Finished objects not saved, removed to make room in RAM
 
-	A fetch needed RAM and no saved body was left to drop. An object
-	that was not saved has no copy on disk, so it is gone from the
-	cache and its next request fetches it again.
+	A fetch needed RAM, and an object not saved had been used longer
+	ago than any saved body in RAM, or no saved body was left to drop.
+	An object that was not saved has no copy on disk, so it is gone
+	from the cache and its next request fetches it again.
 
 .. vinyl_vsc:: c_unsaved_evict_dead
 	:type:	counter

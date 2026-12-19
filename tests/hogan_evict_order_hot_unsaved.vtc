@@ -1,0 +1,91 @@
+vtest "hogan: an object not saved that keeps being read stays in RAM while colder objects of both kinds leave"
+
+# RAM 4M, lru_interval=0 so that every hit counts as a use. A 56 MiB file
+# stops saves, and /h and /u1 to /u3 are fetched, 200000 bytes each, none
+# saved. The file is removed, saves resume, and /s1 to /s4 are saved. Then
+# /h is read before each of /p1 to /p16, 3.2 MB more, so older objects
+# must leave RAM. /u1 to /u3 leave the cache (c_unsaved_evict) and
+# saved bodies leave RAM (c_evict), but /h, used last each time, stays: it
+# is a hit to the end and never goes to the origin again.
+
+server s1 -repeat 27 {
+	rxreq
+	txresp -bodylen 200000
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,4M,disk=64M,memtable=512K,queue=512K" \
+	-arg "-p lru_interval=0" \
+	-vcl+backend {
+	sub vcl_backend_fetch {
+		set bereq.http.Connection = "close";
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+		set beresp.http.X-Obj = bereq.url;
+	}
+} -start
+vinyl v1 -cliok "param.set vsl_mask none"
+
+shell {
+	head -c 58720256 /dev/urandom > ${tmpdir}/hogan.db/filler
+	for i in $(seq 100); do
+		b=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes |
+		    awk '{print $2}')
+		test "$b" -gt 60000000 && exit 0
+		sleep 0.1
+	done
+	echo "disk bytes $b"
+	exit 1
+}
+
+shell -exit 0 -expect " 0 errors" {
+	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} h 0 0 200000 miss
+	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} u 1 3 200000 miss
+}
+vinyl v1 -expect HOGAN.hogan.c_unsaved_kept == 4
+
+shell {
+	rm ${tmpdir}/hogan.db/filler
+	for i in $(seq 50); do
+		b=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes |
+		    awk '{print $2}')
+		test "$b" -lt 20000000 && exit 0
+		sleep 0.1
+	done
+	echo "disk bytes $b"
+	exit 1
+}
+
+shell -exit 0 -expect " 0 errors" {
+	HOGAN_SETTLE="${v1_name} 1" python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} s 1 4 200000 miss
+}
+vinyl v1 -expect HOGAN.hogan.c_persist == 4
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+
+shell {
+	for i in $(seq 1 16); do
+		python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} h 0 0 200000 hit |
+		    grep -q "1 hits, 0 errors" || { echo "/h before /p$i"; exit 1; }
+		HOGAN_SETTLE="${v1_name} 1" python3 -I ${testdir}/hogan_get.py \
+		    ${v1_addr} ${v1_port} p $i $i 200000 miss |
+		    grep -q " 0 errors" || { echo "/p$i"; exit 1; }
+	done
+}
+vinyl v1 -expect HOGAN.hogan.c_unsaved_evict == 3
+vinyl v1 -expect HOGAN.hogan.c_evict >= 1
+shell -exit 0 -expect "1 hits, 0 errors" {
+	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} h 0 0 200000 hit
+}
+vinyl v1 -expect MAIN.backend_req == 24
+vinyl v1 -expect MAIN.n_lru_nuked == 0
+vinyl v1 -expect MAIN.fetch_failed == 0
+vinyl v1 -expect HOGAN.hogan.c_fail == 0
+
+# The three colder objects not saved left; the next request for each goes
+# to the origin.
+shell -exit 0 -expect "0 hits, 0 errors" {
+	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} u 1 3 200000 miss
+}
+shell {sh ${testdir}/hogan_unsaved_check.sh ${v1_name}}

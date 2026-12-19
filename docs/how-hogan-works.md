@@ -39,7 +39,7 @@ flowchart LR
 
 Hogan has two different kinds of eviction:
 
-- **RAM eviction (body demotion):** When the body RAM cap fills, Hogan drops idle bodies and headers that are already saved to RocksDB. The Vinyl entry and Hogan stub stay in RAM, and the object stays cached on disk. When no saved body is left to drop, Hogan removes the least recently used object that was never saved; it has no copy on disk, so it leaves the cache.
+- **RAM eviction (body demotion):** When the body RAM cap fills, Hogan drops idle bodies and headers that are already saved to RocksDB. The Vinyl entry and Hogan stub stay in RAM, and the object stays cached on disk. Objects that were never saved compete for the same RAM: when a fetch needs room, the idle object used longest ago goes, whichever kind it is. One that was never saved has no copy on disk, so it leaves the cache.
 - **Capacity eviction (`objects=` or `disk=`):** When a capacity limit is reached, Vinyl's LRU removes the whole object from the hash table, RAM, and RocksDB. The next request must fetch from the origin.
 
 See [Memory sizing and disk reads](memory.md) and [Object and disk limits](storage-limits.md).
@@ -154,7 +154,7 @@ flowchart LR
 
 `gc_cutoff=` controls what fraction of the oldest blob files RocksDB considers during a body compaction. Keeping it small avoids rewriting gigabytes of live bodies onto an already tight disk.
 
-If physical disk use reaches `disk=`, Hogan pauses saving new objects while forced flushes and compactions free space. New misses stay in body RAM unsaved, and when RAM is full Hogan makes room by removing the least recently used of them that nobody is reading. Their allocations never make Vinyl's LRU remove objects: it would evict old disk-only stubs that occupy zero bytes of body RAM, destroying saved cache entries without freeing memory.
+If physical disk use reaches `disk=`, Hogan pauses saving new objects while forced flushes and compactions free space. New misses stay in body RAM unsaved, and when RAM is full Hogan makes room by removing whichever idle object was used longest ago: an unsaved one leaves the cache, and a saved one keeps only its copy on disk. Their allocations never make Vinyl's LRU remove objects: it would evict old disk-only stubs that occupy zero bytes of body RAM, destroying saved cache entries without freeing memory.
 
 See [Object and disk limits](storage-limits.md).
 

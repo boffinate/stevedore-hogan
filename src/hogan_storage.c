@@ -52,12 +52,13 @@
  * (c_too_big) and diverted to Transient when Content-Length is known.
  *
  * Unsaved objects (created during disk pressure, shutdown, or found unsavable
- * at fetch end) cannot be demoted to disk stubs. They keep their own TTL and
- * are served from RAM. Those created while saves are stopped never trigger
+ * at fetch end, the queue full among the reasons) cannot be demoted to disk
+ * stubs, and none is ever written later. They keep their own TTL and are
+ * served from RAM. Those created while saves are stopped never trigger
  * Vinyl LRU nukes, because LRU victims are mostly disk-only stubs that free
- * no body RAM. When a fetch needs RAM and no saved object is left to drop,
- * the least recently used finished unsaved object is removed from the cache
- * instead.
+ * no body RAM. When a fetch needs RAM, the idle object used longest ago
+ * goes, of either kind: a saved body is dropped to its disk stub, and a
+ * finished unsaved object is removed from the cache.
  *
  * The configured RAM size covers cached bodies and headers only. Additional
  * RAM is used by RocksDB memtables and block cache (4.25 x memtable +
@@ -368,6 +369,9 @@ struct hogan_obj {
 struct hogan_res {
 	struct objcore *oc;
 	VTAILQ_ENTRY(hogan_res) list; /* res_list or unsaved_list, under res_mtx */
+	/* Last use: set when the object is listed and by a hit, at most once
+	 * per lru_interval (hogan_touch()). An allocation compares the heads
+	 * of the two lists by it. */
 	vtim_real touched;
 	/* The batch this object was saved in. Its body may only be dropped
 	 * once RocksDB has that batch (written_seq). */
@@ -1472,8 +1476,24 @@ static inline struct object *hogan_priv(const struct objcore *oc)
  * RAM allocator
  */
 
-static size_t	hogan_evict(struct hogan_sc *sc, size_t want, int *more);
-static size_t	hogan_evict_unsaved(struct hogan_sc *sc, size_t want, int *more);
+static size_t hogan_evict(struct hogan_sc *sc, size_t want, int *more);
+static size_t hogan_evict_unsaved(struct hogan_sc *sc, size_t want, int *more);
+
+/* Whether the object not saved used longest ago was used before the saved
+ * body used longest ago, judged by the heads of the two lists. On a tie the
+ * saved body goes first, since it can be read back. */
+static int hogan_unsaved_older(struct hogan_sc *sc)
+{
+	struct hogan_res *s, *u;
+	int		  r;
+
+	PTOK(pthread_mutex_lock(&sc->res_mtx));
+	u = VTAILQ_FIRST(&sc->unsaved_list);
+	s = VTAILQ_FIRST(&sc->res_list);
+	r = u != NULL && (s == NULL || u->touched < s->touched);
+	PTOK(pthread_mutex_unlock(&sc->res_mtx));
+	return r;
+}
 static uint64_t hogan_obj_ram(const struct object *o);
 
 /* Call with sc->mtx held. Set rather than adjusted: a forced reload takes
@@ -1524,7 +1544,7 @@ static struct storage *hogan_alloc_ram(
 	struct hogan_st *hs;
 	unsigned	 attempt, tries = 0, empty = 0, uempty = 0;
 	size_t		 want, freed = 0, f;
-	int		 ok = 0, last = 0, nofree = 0, wentover = 0, more, umore = 0;
+	int		 ok = 0, last = 0, nofree = 0, wentover = 0, more, umore = 0, ufirst;
 	void		*p;
 
 	assert(size <= UINT_MAX);
@@ -1579,22 +1599,38 @@ static struct storage *hogan_alloc_ram(
 		 * HOGAN_EVICT_EMPTY such passes, 1024 entries, are made
 		 * before giving up.
 		 *
-		 * Objects not saved come last: dropping a saved body costs a
-		 * read from disk, dropping one of those costs the copy. Their
-		 * list gets its own HOGAN_EVICT_EMPTY passes, for the same
-		 * reason and one more: an object with an empty body is
-		 * removed but frees nothing until its last reference goes, so
-		 * a pass can also meet only those. Each of these passes runs
-		 * after a pass over the saved list that freed nothing, and
-		 * that list's own count stops adding passes once spent. */
+		 * A fetch also removes objects not saved, which needs a worker
+		 * and no hogan lock held; the other modes only drop saved
+		 * bodies. Of the two lists, the one whose head was used
+		 * longer ago goes first, so that a cold object not saved does
+		 * not outlive a saved body in use. This is approximate: a
+		 * pass frees about one allocation from one list, and entries
+		 * a pass found held go back to the tail without a new time.
+		 * The other list is the fallback when the first frees nothing.
+		 * The list of objects not saved gets its own HOGAN_EVICT_EMPTY
+		 * passes, for the same reason as the saved list and one more:
+		 * an object with an empty body is removed but frees nothing
+		 * until its last reference goes, so a pass can also meet only
+		 * those.
+		 *
+		 * Every round that does not end the loop frees something
+		 * (tries), or counts a pass that freed nothing against empty
+		 * or uempty, so after at most 4 + 2 * (HOGAN_EVICT_EMPTY - 1)
+		 * such rounds one sets last, and the next returns: each round
+		 * makes at most two passes. */
+		ufirst = mode == HA_FETCH && hogan_unsaved_older(sc);
 		if (tries >= 4) {
 			last = 1;
+		} else if (ufirst && (f = hogan_evict_unsaved(sc, want, &umore)) > 0) {
+			freed += f;
+			tries++;
 		} else if ((f = hogan_evict(sc, want, &more)) > 0) {
 			freed += f;
 			tries++;
 		} else if (more && ++empty < HOGAN_EVICT_EMPTY) {
 			continue;
-		} else if (mode == HA_FETCH && (f = hogan_evict_unsaved(sc, want, &umore)) > 0) {
+		} else if (mode == HA_FETCH && !ufirst &&
+		    (f = hogan_evict_unsaved(sc, want, &umore)) > 0) {
 			freed += f;
 			tries++;
 		} else if (mode == HA_FETCH && umore && ++uempty < HOGAN_EVICT_EMPTY) {
@@ -3572,8 +3608,9 @@ static void *hogan_writer(void *priv)
 #ifdef HOGAN_DEBUG
 	unsigned ntag_dropped;
 #endif
-	size_t	wbsize;
-	int64_t len;
+	size_t	  wbsize;
+	int64_t	  len;
+	vtim_real now;
 
 	CAST_OBJ_NOTNULL(sc, priv, HOGAN_SC_MAGIC);
 	(void)pthread_setname_np(pthread_self(), "hogan-write");
@@ -3715,6 +3752,7 @@ static void *hogan_writer(void *priv)
 
 		/* List the copied objects for eviction. save_seq keeps their
 		 * bodies in RAM until this batch is on disk. */
+		now = VTIM_real();
 		PTOK(pthread_mutex_lock(&sc->res_mtx));
 		VTAILQ_FOREACH (r, &batch, list) {
 			if (r->kind != HR_SAVE || !r->u.save.copied)
@@ -3722,6 +3760,7 @@ static void *hogan_writer(void *priv)
 			ho = hogan_ho(r->u.save.oc);
 			res = hogan_res_of(r->u.save.oc);
 			res->save_seq = seq;
+			res->touched = now;
 			hogan_flag_set(ho, HO_F_PERSISTED | HO_F_LISTED);
 			VTAILQ_INSERT_TAIL(&sc->res_list, res, list);
 		}
@@ -4138,17 +4177,21 @@ static void hogan_stub_reload(
 	if (mode == HA_NOEVICT)
 		nevict_over |= over;
 
-	/* save_seq stays 0: the save this came from is on disk. */
+	/* save_seq stays 0: the save this came from is on disk. An attribute
+	 * reload keeps the last use it had, or none, so that its object also
+	 * looks old to an allocation choosing between the two lists. */
 	PTOK(pthread_mutex_lock(&sc->res_mtx));
 	if (bst != NULL)
 		VTAILQ_INSERT_HEAD(&o->list, bst, list);
 	if (res != NULL) {
 		res->oc = oc;
 		hogan_res_set_object(o, res);
-		if (bst != NULL)
+		if (bst != NULL) {
+			res->touched = VTIM_real();
 			VTAILQ_INSERT_TAIL(&sc->res_list, res, list);
-		else
+		} else {
 			VTAILQ_INSERT_HEAD(&sc->res_list, res, list);
+		}
 		hogan_flag_set(ho, HO_F_LISTED);
 	}
 	__atomic_store_n(&oc->stobj->priv, o, __ATOMIC_RELEASE);
@@ -4267,6 +4310,7 @@ static int hogan_ensure_body(struct worker *wrk, struct objcore *oc)
 	} else if (hogan_flags(ho) & HO_F_LISTED) {
 		VTAILQ_REMOVE(&sc->res_list, res, list);
 	}
+	res->touched = VTIM_real();
 	VTAILQ_INSERT_TAIL(&sc->res_list, res, list);
 	hogan_flag_set(ho, HO_F_LISTED);
 	hogan_flag_clear(ho, HO_F_EVICTED);
@@ -5004,6 +5048,7 @@ nosave:
 	AN(res);
 	AZ(hogan_flags(ho) & HO_F_LISTED);
 	res->unsaved = 1;
+	res->touched = VTIM_real();
 	VTAILQ_INSERT_TAIL(&sc->unsaved_list, res, list);
 	hogan_flag_set(ho, HO_F_LISTED);
 	PTOK(pthread_mutex_unlock(&sc->res_mtx));
