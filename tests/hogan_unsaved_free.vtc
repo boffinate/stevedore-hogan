@@ -180,6 +180,10 @@ shell {
 client c2 -connect ${v2_sock} {
 	txreq -url "/s1"
 	rxresp
+	# The nuke for the cap skips an object still in use, and /s1 stays
+	# in use for a moment after its response is complete. Sent at once,
+	# /s2 can find it so and leave the cap one over.
+	delay 0.3
 	txreq -url "/s2"
 	rxresp
 } -start
