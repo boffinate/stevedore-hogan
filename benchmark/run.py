@@ -47,6 +47,7 @@ p.add_argument('--checkpoints', default='5000,100000,250000,500000,750000,100000
 p.add_argument('--hot', type=int, default=20000)
 p.add_argument('--seed', type=int, default=20261211)
 p.add_argument('--fill-workers', type=int, default=64)
+p.add_argument('--fill-rate', type=float, default=0, help='fills started per second in every fill; 0 fills as fast as --fill-workers clients go')
 p.add_argument('--read-workers', type=int, default=256, help='paced read workers at start, each with its own keep-alive connection; the driver adds workers while all are busy')
 p.add_argument('--side-workers', type=int, default=64)
 p.add_argument('--refill-workers', type=int, default=64)
@@ -605,7 +606,7 @@ def classes_present(n):
 
 def fill(label, to, frm):
     t0 = time.time()
-    s = drv(label, 'fill', **{'from': frm, 'to': to, 'workers': a.fill_workers,
+    s = drv(label, 'fill', **{'from': frm, 'to': to, 'workers': a.fill_workers, 'fill_rate': a.fill_rate or None,
                                'guard_mem_gib': a.guard_mem_gib, 'guard_disk_gib': a.guard_disk_gib})
     t1 = time.time()
     end = capture(label+'-end', vsc=False, with_rollup=False)
@@ -1817,7 +1818,8 @@ def t_fill_loss():
     mib_per_s = lambda b: b/secs/2**20 if secs else None
     dev = a.store_dev
     written = lambda c: 512*c['diskstats'][dev]['written_sectors'] if dev in c['diskstats'] else None
-    out = dict(objects=n, body_size=a.body_size, fill_workers=a.fill_workers, fill_seconds=secs, fill_rate_per_s=s.get('rate_per_s'),
+    out = dict(objects=n, body_size=a.body_size, fill_workers=a.fill_workers, fill_rate_limit=a.fill_rate or None, fill_seconds=secs,
+               fill_rate_per_s=s.get('rate_per_s'),
                fill_mib_per_s=mib_per_s(n*a.body_size),
                # Until the fill ended: what the writer took in, against what the fill brought.
                saved_mib_per_s=mib_per_s(hogan('c_persist_bytes', at_end['vsc'])),

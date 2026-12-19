@@ -96,6 +96,7 @@ var (
 	fault         = flag.String("fault", "", "skip-purge: record purges as acknowledged without sending them (negative control)")
 	allowXkey     = flag.Bool("allow-xkey", false, "accept an xkey response header (requests sent straight to the origin)")
 	expectPurged  = flag.Bool("expect-purged", false, "require the cache's X-Purged count to equal the number of keys carrying the tag")
+	fillRate      = flag.Float64("fill-rate", 0, "fill: fills started per second, 0 for as fast as the workers go")
 	guardMemGiB   = flag.Float64("guard-mem-gib", 0, "fill: stop issuing when host MemAvailable falls below this")
 	guardDiskGiB  = flag.Float64("guard-disk-gib", 0, "fill: stop issuing when free space under -guard-path falls below this")
 	guardPath     = flag.String("guard-path", "/store", "")
@@ -1262,6 +1263,12 @@ func runFill(sum map[string]any) [][]rec {
 				id := int(next.Add(1) - 1)
 				if id >= to {
 					return
+				}
+				if *fillRate > 0 {
+					// Each fill has its own start time, so the rate does
+					// not depend on the number of workers. A store that
+					// answers slower than the rate holds the fill back.
+					time.Sleep(time.Until(began.Add(time.Duration(float64(id-from) / *fillRate * float64(time.Second)))))
 				}
 				r := rec{kind: kFill}
 				h.getID(id, &r)

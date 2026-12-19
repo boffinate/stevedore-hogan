@@ -1018,7 +1018,7 @@ def table(S):
         L.append(' | '.join(fmt(x) for x in (f.get('objects'), f.get('body_size'), f.get('fill_workers'), f.get('fill_seconds'), f.get('fill_rate_per_s'),
                  f.get('fill_mib_per_s'), f.get('saved_mib_per_s'), f.get('device_mib_per_s'), f.get('origin_fetches'), f.get('waited_for_queue_room'),
                  f.get('saved'), f.get('not_saved'), rb.get('not_served'))))
-        for k in ('keys_fetched_more_than_once', 'not_kept_counters', 'objects_after_drain', 'unsaved_bytes_after_drain', 'n_expired', 'n_lru_nuked', 'drained', 'counters'):
+        for k in ('fill_rate_limit', 'keys_fetched_more_than_once', 'not_kept_counters', 'objects_after_drain', 'unsaved_bytes_after_drain', 'n_expired', 'n_lru_nuked', 'drained', 'counters'):
             L.append(f"{k}: {json.dumps(f.get(k), default=str)}")
     elif S['type'] == 'purge':
         for k in ('valid', 'invalid_reasons', 'cov_purge', 'ack_seconds', 't50_s', 't95_s', 't100_s', 'refill_rate_per_s', 'refreshed_keys',
