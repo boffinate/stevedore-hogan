@@ -76,7 +76,7 @@ See [Object and disk limits](storage-limits.md).
 | `c_tag_gen_lookup`, `c_tag_gen_match`, `c_tag_gen_read_fail` | Exact `tag_gen` lookups after a filter miss, lookups that found a newer purge, and failed `tag_gen` reads (fails closed). |
 | `c_tag_stale_generation`, `c_tag_stale_read_fail`, `c_tag_stale_missing`, `c_tag_stale_bad_record`, `c_tag_stale_uncertain` | Breakdown of why `hogan.stale()` rejected an object. |
 | `c_tag_stale_block_read`, `c_tag_stale_read_io` | RocksDB block reads and I/O calls triggered by tag freshness checks. |
-| `g_tag_pending_bytes` | Live RAM used by uncommitted pending tag sets (excludes the fixed 32 KiB bucket directory). |
+| `g_tag_pending_bytes` | Live RAM used by the tag sets of objects waiting to be saved (excludes the fixed 32 KiB bucket directory). Tag sets of objects that will not be saved are counted in `g_bytes` instead. |
 | `g_tag_registry_bytes`, `c_reaper_pass`, `c_reaper_killed`, `c_reaper_overflow` | Background reaper registry RAM, completed scan passes, stale objects killed, and overflow scans triggered when the pending dirty-tag table filled up. |
 | `g_loaded`, `g_restore_scan`, `c_restored`, `c_restore_skip`, `c_restore_newest`, `c_restore_capped` | Restoration completion (`1` once startup finishes, including empty starts), whether the capacity scan ran (`0` = no caps, `1` = skipped via `hogan.closed`, `2`/`3`/`4` = ran), and per-object restore outcomes. |
 | `g_unclean_wipe`, `g_wipe_files`, `g_unclean` | Whether this child started empty after an unclean stop, background files still being deleted, and whether this child's next restart will wipe. |

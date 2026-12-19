@@ -70,7 +70,7 @@ Deletes, metadata updates, and bans still run while saves are paused. Saving res
 
 ## Unsaved objects during disk pressure or shutdown
 
-When saves are paused (due to `disk=` pressure, write failures, or a child stop), new objects are not saved. Each stays in Hogan's RAM and is served from there for its own TTL, grace and keep, like any other object (`c_unsaved_kept`). It is not counted against `objects=` or `disk=`. It is lost at a restart.
+When saves are paused (due to `disk=` pressure, write failures, or a child stop), new objects are not saved. Each stays in Hogan's RAM and is served from there for its own TTL, grace and keep, like any other object (`c_unsaved_kept`). It is not counted against `objects=` or `disk=`. In a tagged store its tag list counts against the RAM size. It is lost at a restart.
 
 A finished unsaved object has no copy on disk, so Hogan cannot move its body out of RAM and bring it back later. When a fetch needs RAM and no saved body is left to move out, Hogan removes the least recently used finished unsaved object from the cache instead (`c_unsaved_evict`); its next request goes to the origin. An unsaved object that was purged or replaced but not yet freed gives up its body first (`c_unsaved_evict_dead`). An object that a request is still reading is never removed. So during a long pause, unsaved objects can take all of the RAM size, and saved bodies move out to disk to make room for them.
 

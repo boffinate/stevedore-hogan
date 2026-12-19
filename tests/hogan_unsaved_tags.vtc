@@ -6,6 +6,11 @@ vtest "hogan: in a tagged store, objects not saved reach the request that fetche
 # restart, and each is a hit afterwards. A purge of /1's tag makes /1
 # stale, and a purge of /2's URL removes it: the next request for each
 # fetches it again. Once all are purged, the unsaved gauges return to 0.
+#
+# An object not saved keeps its tag list until it is freed, so the list is
+# counted against the RAM size, not against the limit on tag lists waiting
+# for a save: once the three are fetched, g_tag_pending_bytes is 0. Once
+# they are freed, the RAM they and their tag lists took is all given back.
 
 server s1 {
 	rxreq
@@ -65,6 +70,7 @@ shell {
 	echo "disk bytes $b"
 	exit 1
 }
+vinyl v1 -expect HOGAN.hogan.g_bytes == 0
 
 client c1 {
 	txreq -url "/1"
@@ -104,6 +110,7 @@ client c1 {
 	expect resp.http.X-Restarts == 0
 } -run
 vinyl v1 -expect MAIN.backend_req == 3
+vinyl v1 -expect HOGAN.hogan.g_tag_pending_bytes == 0
 vinyl v1 -expect HOGAN.hogan.c_unsaved_kept == 3
 vinyl v1 -expect HOGAN.hogan.g_unsaved_bytes > 1200000
 
@@ -139,3 +146,5 @@ shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} "" 1 3 0 purge
 }
 shell {sh ${testdir}/hogan_unsaved_check.sh ${v1_name} wait}
+vinyl v1 -expect HOGAN.hogan.g_bytes == 0
+vinyl v1 -expect HOGAN.hogan.g_tag_pending_bytes == 0

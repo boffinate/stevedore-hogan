@@ -760,7 +760,8 @@
 
 	Includes parsed tags and their pending descriptors. A tagged response is
 	not recoverable until this gauge releases its membership after the save
-	batch commits.
+	batch commits. The membership of an object that will not be saved is
+	counted in g_bytes instead, until the object is freed.
 
 .. vinyl_vsc:: c_tag_save
 	:type:	counter

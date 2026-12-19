@@ -25,6 +25,7 @@ Even after Hogan evicts an object's body and headers to disk, Vinyl keeps its ha
 |---|---|---|---|
 | Object headers and body | Depends on response | While resident in RAM | Yes |
 | Resident tag digests (`tags=` only) | 16 B per distinct tag | While resident after save/check | Yes |
+| Tag list of an object that is not saved (`tags=` only) | The parsed tags plus ~16 B per tag | Until object is freed | Yes |
 | Vinyl hash entry (`objcore`/`objhead`) | ~408 B | Until object is freed | No |
 | Hogan stub | 48–80 B | Until object is freed | No |
 | Resident wrapper state | ~64 B + 80 B per body chunk | While resident in RAM | No |
@@ -58,7 +59,7 @@ A tagged store adds three items outside the RAM cap:
 
 - **Tag filter (`tag_filter=`):** Fixed 32 MiB allocation by default (`0` to disable, up to `4G`), reported by `g_tag_filter_bytes`. Never resizes at runtime.
 - **Reaper registry (`reaper=on`):** About 17 bytes per live tagged object (`g_tag_registry_bytes`), plus up to 6 MiB for active purge digest tables. Set `reaper=off` to remove both.
-- **Pending tag sets:** 32 KiB hash directory plus live in-flight allocations (`g_tag_pending_bytes`, capped at 16 MiB).
+- **Pending tag sets:** 32 KiB hash directory plus the tag lists of objects waiting to be saved (`g_tag_pending_bytes`, capped at 16 MiB). An object that will not be saved keeps its tag list until it is freed, so its list counts against the RAM cap instead.
 
 See [Tag filter sizing](disk-tags.md#purge-history-and-the-tag-filter).
 

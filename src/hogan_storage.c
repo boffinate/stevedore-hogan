@@ -199,6 +199,9 @@ struct hogan_tag_pending {
 	size_t			  bytes;
 	struct hogan_tagset	 *set;
 	struct hogan_tag_pending *next;
+	/* bytes are in mem_alloc, not tags.pending_bytes: the object will
+	 * not be saved (hogan_tag_pending_to_ram()). */
+	uint8_t in_ram;
 };
 
 struct hogan_purge_job {
@@ -1251,6 +1254,8 @@ static struct hogan_tag_pending *hogan_tag_pending_find_locked(struct hogan_sc *
 	return link == NULL ? NULL : *link;
 }
 
+static void hogan_space_locked(struct hogan_sc *sc);
+
 /* Final destruction owns the only path that can discard an uncommitted
  * membership; a cancelled save keeps it. The writer removes it only after
  * its batch commits. Returns whether there was one. */
@@ -1263,13 +1268,22 @@ static int hogan_tag_pending_drop(struct hogan_sc *sc, uint64_t id)
 	link = hogan_tag_pending_link_locked(sc, id, 1);
 	if (link != NULL && (p = *link) != NULL) {
 		*link = p->next;
-		sc->tags.pending_bytes -= p->bytes;
-		sc->stats->g_tag_pending_bytes = sc->tags.pending_bytes;
+		if (!p->in_ram) {
+			sc->tags.pending_bytes -= p->bytes;
+			sc->stats->g_tag_pending_bytes = sc->tags.pending_bytes;
+		}
 	}
 	PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));
 	PTOK(pthread_mutex_unlock(&sc->tags.order_mtx));
 	if (p == NULL)
 		return 0;
+	if (p->in_ram) {
+		Lck_Lock(&sc->mtx);
+		assert(sc->mem_alloc >= (VCL_BYTES)p->bytes);
+		sc->mem_alloc -= (VCL_BYTES)p->bytes;
+		hogan_space_locked(sc);
+		Lck_Unlock(&sc->mtx);
+	}
 	hogan_tagset_free(p->set);
 	free(p);
 	return 1;
@@ -1291,6 +1305,8 @@ static unsigned hogan_tag_pending_drop_batch(
 		link = hogan_tag_pending_link_locked(sc, ids[i], 1);
 		if (link == NULL || (p = *link) == NULL)
 			continue;
+		/* Only an object that will not be saved is moved to RAM. */
+		AZ(p->in_ram);
 		*link = p->next;
 		sc->tags.pending_bytes -= p->bytes;
 		p->next = dropped;
@@ -1710,6 +1726,44 @@ static void hogan_res_attach_digests(
 		free(buf);
 		return;
 	}
+	if (over)
+		hogan_reclaim_wake(sc);
+}
+
+/* An object that will not be saved holds its tag membership until it is
+ * freed, which may be its whole TTL. tag_pending_limit bounds what awaits a
+ * save, and enough such objects would fill it and fail every new tagged
+ * fetch, so the membership's bytes are counted against the RAM size
+ * instead. The entry itself stays in tags.pending, where freshness checks
+ * and purges read it; hogan_tag_pending_drop() gives the bytes back.
+ *
+ * The caller holds a reference, so that drop, which runs only at the free,
+ * cannot come between the move and the charge. */
+static void hogan_tag_pending_to_ram(struct hogan_sc *sc, uint64_t id)
+{
+	struct hogan_tag_pending *p;
+	size_t			  bytes = 0;
+	int			  over;
+
+	hogan_order_lock(sc);
+	PTOK(pthread_mutex_lock(&sc->tags.view_mtx));
+	p = hogan_tag_pending_find_locked(sc, id);
+	if (p != NULL && !p->in_ram) {
+		p->in_ram = 1;
+		bytes = p->bytes;
+		assert(sc->tags.pending_bytes >= bytes);
+		sc->tags.pending_bytes -= bytes;
+		sc->stats->g_tag_pending_bytes = sc->tags.pending_bytes;
+	}
+	PTOK(pthread_mutex_unlock(&sc->tags.view_mtx));
+	PTOK(pthread_mutex_unlock(&sc->tags.order_mtx));
+	if (bytes == 0)
+		return;
+	Lck_Lock(&sc->mtx);
+	sc->mem_alloc += (VCL_BYTES)bytes;
+	over = (sc->mem_alloc > sc->cfg.mem_max);
+	hogan_space_locked(sc);
+	Lck_Unlock(&sc->mtx);
 	if (over)
 		hogan_reclaim_wake(sc);
 }
@@ -4953,6 +5007,8 @@ nosave:
 	VTAILQ_INSERT_TAIL(&sc->unsaved_list, res, list);
 	hogan_flag_set(ho, HO_F_LISTED);
 	PTOK(pthread_mutex_unlock(&sc->res_mtx));
+	if (hogan_flags(ho) & HO_F_TAGGED)
+		hogan_tag_pending_to_ram(sc, ho->id);
 	if (!refused)
 		HSTAT_ADD(sc, c_unsaved_at_end, 1);
 	HSTAT_ADD(sc, c_unsaved_kept, 1);
