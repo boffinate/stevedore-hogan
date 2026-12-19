@@ -36,7 +36,7 @@ For example:
 | `direct_writes=0\|1` | `1` | Write SST and blob files during flushes and compactions with direct I/O (the WAL stays buffered). Set to `0` on filesystems without direct I/O support. |
 | `blob_gc=0\|1` | `1` | Reclaim obsolete bodies from old blob files. `0` is for diagnosis only and lets disk usage grow indefinitely. Must remain `1` when `disk=` is set. |
 | `gc_cutoff=<fraction>` | `0.25`; calculated with `disk=` | Fraction of the oldest blob files considered for garbage collection (`0` < value ≤ `1`). Larger values reclaim space sooner but rewrite more live data. See [Tuning `gc_cutoff=`](storage-limits.md#tuning-gc_cutoff). |
-| `queue=<size>` | Smaller of `64M` and RAM size ÷ 8 | Limit on pending save-record bytes waiting for the background writer. Completed fetches wait when full. With `disk=`, also caps the largest savable object. See [Queued writes](persistence.md#queued-writes). |
+| `queue=<size>` | Smaller of `64M` and RAM size ÷ 8 | Limit on pending save-record bytes waiting for the background writer. A finished fetch whose save does not fit is not saved, and its object stays in RAM until it expires or is evicted (`c_queue_full`). A save larger than `queue=` is made only when it finds the queue empty, so with large bodies set it to hold several of them. With `disk=`, also caps the largest savable object. See [Queued writes](persistence.md#queued-writes). |
 | `linger=<microseconds>` | `1000` | Maximum wait before committing a short write batch (`0`–`1000000`; `1000` is 1 ms; `0` disables waiting). See [Queued writes](persistence.md#queued-writes). |
 
 ## Compatibility notes

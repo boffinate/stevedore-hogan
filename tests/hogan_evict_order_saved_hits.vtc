@@ -21,7 +21,7 @@ vinyl v1 -jail "-jnone" \
 vinyl v1 -cliok "param.set vsl_mask none"
 
 shell -exit 0 -expect "20 requests, 0 hits, 0 errors" {
-	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} s 1 20 200000 miss
+	HOGAN_SETTLE="${v1_name} 1" python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} s 1 20 200000 miss
 }
 vinyl v1 -expect HOGAN.hogan.c_persist == 20
 vinyl v1 -expect HOGAN.hogan.g_queue_items == 0

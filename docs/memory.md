@@ -49,7 +49,7 @@ Because ordinary writes skip the WAL, each column family tends to fill its memta
 | `256M` | `32M` | 152 MiB |
 | `2G` or more | `256M` | 1,104 MiB |
 
-Also budget up to `2 × queue=` for queued save records and the writer's active batch. Without `disk=`, a single object larger than `queue=` can still enter an empty queue.
+Also budget up to `2 × queue=` for queued save records and the writer's active batch. Without `disk=`, a single object larger than `queue=` can still enter an empty queue. A finished fetch whose save does not fit is not saved and does not wait for room (`c_queue_full`).
 
 Monitor actual RocksDB memory with `g_rocksdb_memtable_bytes`, `g_rocksdb_cache_bytes`, `g_rocksdb_cache_pinned_bytes`, and `g_rocksdb_table_reader_bytes` (see [Monitoring](monitoring.md)).
 

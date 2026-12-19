@@ -12,10 +12,49 @@ transaction ids in X-Vinyl, a miss one. With "purge", each request is a
 PURGE instead, and only its status is checked, so the VCL must answer
 PURGE with return (purge). Prints a summary and exits 1 on any error, so a
 VTC `shell` step fails.
+
+With HOGAN_SETTLE="NAME COUNT" in the environment, waits after every
+COUNT requests until the save queue of the cache with vinylstat name NAME
+is empty. A finished fetch whose save finds the queue full is not saved,
+and a test client outruns the writer, so a fill whose every object must be
+saved sends at most half a queue= between waits, leaving room for a save
+still on its way.
 """
 
 import http.client
+import os
+import subprocess
 import sys
+import time
+
+
+def settle_wait(name):
+    """Waits until no save bytes are queued; False after 60 s.
+
+    The client can have the whole response before the fetch has offered
+    its save, so the queue must be seen empty twice, 20 ms apart."""
+    empty = 0
+    for _ in range(3000):
+        out = subprocess.run(
+            ["vinylstat", "-n", name, "-1", "-f", "HOGAN.*.g_queue_bytes"],
+            stdout=subprocess.PIPE, universal_newlines=True).stdout
+        if all(line.split()[1] == "0" for line in out.splitlines()
+               if line.strip()):
+            empty += 1
+            if empty == 2:
+                return True
+        else:
+            empty = 0
+        time.sleep(0.02)
+    return False
+
+
+def settle_config():
+    v = os.environ.get("HOGAN_SETTLE")
+    if not v:
+        return None, 0
+    name, count = v.split()
+    return name, int(count)
 
 
 def main():
@@ -24,9 +63,14 @@ def main():
     port, first, last, bodylen = int(port), int(first), int(last), int(bodylen)
     errors = []
     hits = 0
+    settle_name, settle_count = settle_config()
     conn = http.client.HTTPConnection(host, port, timeout=30)
     for i in range(first, last + 1):
         url = "/%s%d" % (prefix, i)
+        if (settle_name and i > first and (i - first) % settle_count == 0
+                and not settle_wait(settle_name)):
+            errors.append("%s: save queue still busy after 60 s" % url)
+            break
         conn.request("PURGE" if want == "purge" else "GET", url,
                      headers={"Host": "127.0.0.1"})
         resp = conn.getresponse()

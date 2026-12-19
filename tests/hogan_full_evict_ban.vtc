@@ -4,7 +4,9 @@ vtest "hogan: bans against stubs, from the lurker and at lookup"
 # Each gets an 8 KiB header in VCL, so that reading their attributes
 # back takes real room: the ten that survive the first ban need more
 # than is left. A 1,000,000 byte object then pushes them all out whole
-# and leaves about 47 KiB of the RAM size free.
+# and leaves about 47 KiB of the RAM size free. queue=256K holds all twenty
+# saves, since a save that finds the queue full is not made; each push is
+# larger than queue= and is saved only into an empty queue.
 #
 # 1. ban obj.http.X-Tag == a, evaluated by the lurker: it reads back the
 #    attributes of all twenty stubs (attributes only, over the RAM size,
@@ -139,7 +141,7 @@ server s2 -repeat 4 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M,queue=256K" \
 	-arg "-pban_lurker_age=0" \
 	-arg "-pban_lurker_sleep=0.01" \
 	-vcl+backend {
@@ -364,6 +366,8 @@ client c2 {
 vinyl v1 -expect HOGAN.hogan.c_attr_reload == 30
 vinyl v1 -expect HOGAN.hogan.c_attr_reload_body == 10
 
+vinyl v1 -expect HOGAN.hogan.c_persist == 32
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
 client cp3 {
 	txreq -url "/push3"
 	rxresp
@@ -435,6 +439,8 @@ client c4 {
 } -run
 vinyl v1 -expect HOGAN.hogan.g_overcommit_bytes == 0
 
+vinyl v1 -expect HOGAN.hogan.c_persist == 39
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
 client cp4 {
 	txreq -url "/push4"
 	rxresp

@@ -54,7 +54,7 @@ vinyl v1 -cliok "vcl.use fill"
 vinyl v1 -cliok "param.set vsl_mask none"
 
 shell -exit 0 -expect " 0 errors" {
-	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} s 0 39 100000 miss
+	HOGAN_SETTLE="${v1_name} 2" python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} s 0 39 100000 miss
 }
 vinyl v1 -expect HOGAN.hogan.c_persist == 40
 vinyl v1 -expect HOGAN.hogan.g_queue_items == 0

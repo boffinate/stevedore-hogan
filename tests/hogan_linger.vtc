@@ -43,8 +43,8 @@ vinyl v1 -cliok "vcl.use churn"
 vinyl v1 -cliok "param.set vsl_mask none"
 
 shell -exit 0 -expect " 0 errors" {
-	python3 -I ${testdir}/hogan_churn.py ${v1_addr} ${v1_port} \
-	    ${tmpdir}/body.bin ${tmpdir}/urls.json churn 8 3
+	HOGAN_SETTLE="${v1_name} 48" python3 -I ${testdir}/hogan_churn.py \
+	    ${v1_addr} ${v1_port} ${tmpdir}/body.bin ${tmpdir}/urls.json churn 8 3
 }
 
 vinyl v1 -expect HOGAN.hogan.g_queue_items == 0

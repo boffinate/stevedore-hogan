@@ -546,7 +546,7 @@ def peak_between(t0, t1):
 # run that must keep what it filled, and the measurement of a fill-loss run.
 HOGAN_FAULTS = ('c_write_fail', 'c_tag_reject', 'c_rocksdb_bg_errors', 'c_body_read_fail', 'c_reload_fail', 'c_ban_fail',
                 'c_tag_purge_fail', 'c_tag_stale_read_fail', 'c_tag_stale_bad_record', 'g_write_failing')
-HOGAN_NOT_KEPT = ('c_persist_fail', 'c_cap_nuke_objects', 'c_cap_nuke_disk', 'c_cap_nuke_stuck', 'c_disk_full', 'c_too_big',
+HOGAN_NOT_KEPT = ('c_persist_fail', 'c_queue_full', 'c_cap_nuke_objects', 'c_cap_nuke_disk', 'c_cap_nuke_stuck', 'c_disk_full', 'c_too_big',
                   'c_unsaved_kept', 'c_unsaved_evict', 'c_unsaved_transient', 'c_unsaved_dropped', 'c_unsaved_fail', 'c_fail',
                   'c_late_disk_full', 'c_late_too_big')
 
@@ -561,6 +561,9 @@ def inventory(label, n, v):
         h = lambda k: v.get(f'HOGAN.hogan.{k}')
         checks.update(hogan_objects=(h('g_objects'), n))
         for k in HOGAN_FAULTS + HOGAN_NOT_KEPT:
+            # The waiting build exposes c_queue_wait instead of c_queue_full.
+            if k == 'c_queue_full' and h(k) is None:
+                continue
             checks[k] = (h(k), 0)
     if CACHETAG:
         # Publish an exact namespace snapshot outside the measured window;

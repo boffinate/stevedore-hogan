@@ -105,7 +105,7 @@ flowchart LR
     PWRITER -->|"no WAL, never waits behind saves"| RDB
 ```
 
-A tag purge never waits behind a queue of body saves. It writes straight to `tag_gen` in RocksDB and publishes the new generation before returning `true`.
+A finished fetch whose save does not fit in `queue=` is not saved; it does not wait for room (`c_queue_full`, see [Queued writes](persistence.md#queued-writes)). A tag purge never waits behind a queue of body saves. It writes straight to `tag_gen` in RocksDB and publishes the new generation before returning `true`.
 
 ## Clean stops, crashes, and restarts
 

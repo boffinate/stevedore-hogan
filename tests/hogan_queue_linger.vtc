@@ -1,60 +1,53 @@
-vtest "hogan: a save waiting for room cuts the writer's linger short"
+vtest "hogan: a save turned away for a full queue cuts the writer's linger short"
 
-# hogan_queue.vtc with linger=500000: the writer would otherwise hold a
-# short batch for half a second, while with queue=1k every second save
-# waits for room. A waiting save must end the linger at once, so throughput
-# stays far above two saves a second and nothing is dropped.
+# linger=1000000 lets the writer hold a short batch for a second, and
+# queue=150K holds one body of 100000 bytes. /a1 is queued and the writer
+# lingers on it. /a2, fetched at once on the same connection, finds the
+# queue full and is turned away (c_queue_full). Only taking the batch makes
+# room, so the turned-away save must end the linger (c_linger_cut) rather
+# than let it run out (c_linger_timeout), and /a1 is saved.
 
-shell {exec 2>/dev/null; yes 01234567 | tr -d '\n' | head -c 65536 > ${tmpdir}/body.bin}
-
-shell {
-	python3 -I ${testdir}/hogan_backend.py ${tmpdir}/origin.port \
-	    ${tmpdir}/body.bin </dev/null >/dev/null 2>&1 &
-	echo $! > ${tmpdir}/origin.pid
-	for i in $(seq 50); do
-		test -f ${tmpdir}/origin.port && break
-		sleep 0.1
-	done
-	cat > ${tmpdir}/queue.vcl <<-EOV
-	vcl 4.1;
-	backend origin {
-		.host = "127.0.0.1";
-		.port = "$(cat ${tmpdir}/origin.port)";
-	}
-	sub vcl_backend_response {
-		set beresp.ttl = 1h;
-	}
-	EOV
-}
+server s0 {
+	rxreq
+	txresp -bodylen 100000
+} -dispatch
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,64M,queue=1k,linger=500000" \
-	-vcl {
-	backend none none;
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,memtable=512K,queue=150K,linger=1000000" \
+	-vcl+backend {
+	sub vcl_backend_fetch {
+		set bereq.http.Connection = "close";
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+		set beresp.http.X-Obj = bereq.url;
+	}
 } -start
-vinyl v1 -cliok "vcl.load queue ${tmpdir}/queue.vcl"
-vinyl v1 -cliok "vcl.use queue"
-vinyl v1 -cliok "param.set vsl_mask none"
-# Workers add their counters to MAIN in batches, so n_object can lag the
-# objects actually inserted once the load stops; flush after every task.
-vinyl v1 -cliok "param.set thread_stats_rate 1"
 
-shell -exit 0 -expect " 0 errors" {
-	python3 -I ${testdir}/hogan_load.py ${v1_addr} ${v1_port} \
-	    ${tmpdir}/body.bin 200 2 8 3
-}
-
+# The start's ban list export goes through the queue too, and may linger.
+vinyl v1 -expect HOGAN.hogan.c_ban_export == 1
 vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.g_queue_bytes == 0
-vinyl v1 -vsc HOGAN.*
-vinyl v1 -expect HOGAN.hogan.c_queue_wait > 0
-vinyl v1 -expect HOGAN.hogan.c_linger_cut > 0
-vinyl v1 -expect HOGAN.hogan.c_persist > 1000
-vinyl v1 -expect HOGAN.hogan.c_persist == MAIN.n_object
-vinyl v1 -expect HOGAN.hogan.c_persist_fail == 0
-vinyl v1 -expect HOGAN.hogan.c_cancel == 0
+
+shell {
+	stat() {
+		vinylstat -n ${v1_name} -1 -f HOGAN.hogan.$1 | awk '{print $2}'
+	}
+	t0=$(stat c_linger_timeout)
+	c0=$(stat c_linger_cut)
+	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} a 1 2 100000 miss
+	for i in $(seq 100); do
+		test "$(stat c_persist)" = 1 && break
+		sleep 0.05
+	done
+	echo "saved $(stat c_persist), turned away $(stat c_queue_full)"
+	echo "linger timeouts $t0 -> $(stat c_linger_timeout), cuts $c0 -> $(stat c_linger_cut)"
+	test "$(stat c_persist)" = 1
+	test "$(stat c_queue_full)" = 1
+	test "$(stat c_linger_timeout)" = "$t0"
+	test "$(stat c_linger_cut)" -gt "$c0"
+}
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
 vinyl v1 -expect HOGAN.hogan.c_fail == 0
 vinyl v1 -expect MAIN.fetch_failed == 0
-
-shell {kill $(cat ${tmpdir}/origin.pid)}
+shell {sh ${testdir}/hogan_unsaved_check.sh ${v1_name}}

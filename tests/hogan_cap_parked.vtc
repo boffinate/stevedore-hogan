@@ -1,16 +1,14 @@
-vtest "hogan: saves waiting behind a slow writer check the disk again"
+vtest "hogan: saves held behind a slow writer when saves stop keep the directory under disk="
 
 # test_write_gate holds every batch write while its file exists, and
 # queue=512K holds two bodies of 200000 bytes. The first of 10 new objects
 # goes into the first batch, which is held; of the other nine, fetched at
-# once, two queue and the rest wait for room in the queue. The thread that
-# drops the last reference to a fetch waits for the room, and that can be
-# the client's before its response is sent (VBF_Fetch()), so the responses
-# are only checked once the gate is open. A 52 MiB file then takes the
-# directory past the point where saves stop. When the writer takes the
-# next batch, the waiting saves get room, find saves stopped, and are not
-# made (c_late_disk_full), rather than all being queued and written past
-# that point. The directory stays under disk=.
+# once, two queue and the other seven find the queue full and are turned
+# away (c_queue_full), so every client gets its response while the writer
+# is still held. A 52 MiB file then takes the directory past the point
+# where saves stop. When the gate opens, the three saves already taken or
+# queued are written, and nothing else: the directory stays under disk=,
+# which the reserve's two queue= are there to ensure.
 
 shell {exec 2>/dev/null; yes 01234567 | tr -d '\n' | head -c 200000 > ${tmpdir}/body.bin}
 
@@ -64,16 +62,19 @@ shell {
 vinyl v1 -expect HOGAN.hogan.g_queue_bytes == 0
 
 # Nothing frees room while the gate is shut, so of the next nine, two
-# queue and seven wait, each counted once. A client whose thread waits
-# gets no response until then, so none is waited for here.
+# queue and seven are turned away. Every response arrives with the gate
+# still shut.
 shell {
 	for i in $(seq 1 9); do
 		python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} p \
 		    $i $i 200000 miss > ${tmpdir}/get.$i 2>&1 </dev/null &
 	done
+	wait
+	cat ${tmpdir}/get.*
+	test $(cat ${tmpdir}/get.* | grep -c " 0 errors") -eq 9
 }
 vinyl v1 -expect HOGAN.hogan.g_queue_items == 3
-vinyl v1 -expect HOGAN.hogan.c_queue_wait == 7
+vinyl v1 -expect HOGAN.hogan.c_queue_full == 7
 vinyl v1 -expect HOGAN.hogan.c_persist == 0
 vinyl v1 -expect HOGAN.hogan.c_disk_full == 0
 
@@ -98,24 +99,10 @@ shell {
 vinyl v1 -expect HOGAN.hogan.c_persist == 0
 shell {rm ${tmpdir}/gate}
 
-shell {
-	for i in $(seq 300); do
-		set -- $(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.c_persist \
-		    -f HOGAN.hogan.c_late_disk_full -f HOGAN.hogan.g_disk_bytes |
-		    awk '{ v[$1] = $2 } END { print v["HOGAN.hogan.c_persist"],
-			v["HOGAN.hogan.c_late_disk_full"],
-			v["HOGAN.hogan.g_disk_bytes"] }')
-		if [ $(($1 + $2)) -eq 10 ]; then
-			echo "saved $1, not saved $2, disk bytes $3"
-			test "$2" -ge 5 && test "$3" -lt 67108864
-			exit
-		fi
-		sleep 0.1
-	done
-	echo "saved $1, not saved $2"
-	exit 1
-}
 vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect HOGAN.hogan.c_persist == 3
+vinyl v1 -expect HOGAN.hogan.c_queue_full == 7
+vinyl v1 -expect HOGAN.hogan.c_late_disk_full == 0
 vinyl v1 -expect HOGAN.hogan.c_write_fail == 0
 vinyl v1 -expect HOGAN.hogan.c_disk_full == 0
 shell {sh ${testdir}/hogan_unsaved_check.sh ${v1_name}}
@@ -124,15 +111,6 @@ shell {
 	    awk '{print $2}')
 	echo "disk bytes $b"
 	test "$b" -lt 67108864
-}
-
-shell {
-	for i in $(seq 300); do
-		test $(cat ${tmpdir}/get.* | grep -c " errors") -eq 9 && break
-		sleep 0.1
-	done
-	cat ${tmpdir}/get.*
-	test $(cat ${tmpdir}/get.* | grep -c " 0 errors") -eq 9
 }
 
 shell {kill $(cat ${tmpdir}/origin.pid)}

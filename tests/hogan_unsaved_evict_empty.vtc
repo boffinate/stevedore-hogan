@@ -58,7 +58,7 @@ shell -exit 0 -expect "70 requests, 0 hits, 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} e 1 70 0 miss
 }
 shell -exit 0 -expect "30 requests, 0 hits, 0 errors" {
-	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} u 1 30 200000 miss
+	HOGAN_SETTLE="${v1_name} 1" python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} u 1 30 200000 miss
 }
 vinyl v1 -expect HOGAN.hogan.c_unsaved_fail == 0
 vinyl v1 -expect HOGAN.hogan.c_unsaved_transient == 0

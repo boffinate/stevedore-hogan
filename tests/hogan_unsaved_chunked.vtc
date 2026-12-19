@@ -66,7 +66,7 @@ vinyl v1 -jail "-jnone" \
 } -start
 
 shell -exit 0 -expect " 0 errors" {
-	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} s 0 9 100000 miss
+	HOGAN_SETTLE="${v1_name} 2" python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} s 0 9 100000 miss
 }
 vinyl v1 -expect HOGAN.hogan.c_persist == 10
 vinyl v1 -expect HOGAN.hogan.g_queue_items == 0

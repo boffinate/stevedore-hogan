@@ -15,6 +15,16 @@ BODYFILE's bytes and a miss. The URLs are written to STATEFILE.
 
 fill: THREADS threads insert COUNT new objects between them, as
 /f<t>-<n>, all kept.
+With HOGAN_SETTLE="NAME COUNT" in the environment, waits after every
+COUNT requests until the save queue of the cache with vinylstat name NAME
+is empty. A finished fetch whose save finds the queue full is not saved,
+and a test client outruns the writer, so a fill whose every object must be
+saved sends at most half a queue= between waits, leaving room for a save
+still on its way.
+With fill, the threads send COUNT objects at a time between waits. With
+churn, the thread whose insert is the COUNTth since the last wait waits,
+and the other threads pause before their next insert; the inserts already
+on their way, one a thread, must also fit.
 
 check: every purged and banned URL must be a miss and every kept URL a hit,
 each with BODYFILE's bytes.
@@ -29,9 +39,40 @@ and exits 1 on any error, so a VTC `shell` step fails.
 
 import http.client
 import json
+import os
+import subprocess
 import sys
 import threading
 import time
+
+
+def settle_wait(name):
+    """Waits until no save bytes are queued; False after 60 s.
+
+    The client can have the whole response before the fetch has offered
+    its save, so the queue must be seen empty twice, 20 ms apart."""
+    empty = 0
+    for _ in range(3000):
+        out = subprocess.run(
+            ["vinylstat", "-n", name, "-1", "-f", "HOGAN.*.g_queue_bytes"],
+            stdout=subprocess.PIPE, universal_newlines=True).stdout
+        if all(line.split()[1] == "0" for line in out.splitlines()
+               if line.strip()):
+            empty += 1
+            if empty == 2:
+                return True
+        else:
+            empty = 0
+        time.sleep(0.02)
+    return False
+
+
+def settle_config():
+    v = os.environ.get("HOGAN_SETTLE")
+    if not v:
+        return None, 0
+    name, count = v.split()
+    return name, int(count)
 
 
 def main():
@@ -81,11 +122,25 @@ def main():
         nthreads, seconds = int(sys.argv[6]), float(sys.argv[7])
         urls = {"purged": [], "kept": [], "banned": []}
         done = [False]
+        settle_name, settle_count = settle_config()
+        gate = threading.Lock()
+        inserts = [0]
+
+        def settle_point():
+            if not settle_name:
+                return
+            with gate:
+                with lock:
+                    inserts[0] += 1
+                    due = inserts[0] % settle_count == 0
+                if due and not settle_wait(settle_name):
+                    error("churn: save queue still busy after 60 s")
 
         def worker(t):
             box = [None]
             n = 0
             while not done[0]:
+                settle_point()
                 kind = n % 3
                 if kind == 0:
                     url = "/p%d-%d" % (t, n)
@@ -122,21 +177,29 @@ def main():
         nthreads, count = int(sys.argv[6]), int(sys.argv[7])
         urls = {"purged": [], "kept": [], "banned": []}
 
-        def filler(t):
-            box = [None]
-            for n in range(t, count, nthreads):
-                url = "/f%d-%d" % (t, n)
-                request(box, "GET", url, want_hit=False)
+        settle_name, settle_count = settle_config()
+        step = settle_count if settle_name else count
+        boxes = [[None] for _ in range(nthreads)]
+
+        def filler(t, lo, hi):
+            for n in range(lo + t, hi, nthreads):
+                url = "/f%d-%d" % (n % nthreads, n)
+                request(boxes[t], "GET", url, want_hit=False)
                 with lock:
                     urls["kept"].append(url)
 
-        threads = [threading.Thread(target=filler, args=(t,))
-                   for t in range(nthreads)]
         t0 = time.time()
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
+        for lo in range(0, count, step):
+            if lo > 0 and settle_name and not settle_wait(settle_name):
+                error("fill: save queue still busy after 60 s")
+                break
+            hi = min(lo + step, count)
+            threads = [threading.Thread(target=filler, args=(t, lo, hi))
+                       for t in range(nthreads)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
         with open(statefile, "w") as f:
             json.dump(urls, f)
         print("fill %.1fs: %d objects; %d errors" % (

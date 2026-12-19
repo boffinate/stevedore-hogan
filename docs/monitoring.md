@@ -26,7 +26,7 @@ See [Memory sizing and disk reads](memory.md).
 | Signal | Meaning |
 |---|---|
 | `g_queue_items`, `g_queue_bytes` | Pending queue records (including active batch) and queued save-record bytes (released once copied into the writer batch). |
-| `c_queue_wait` | Completed fetches that waited for room in `queue=`. |
+| `c_queue_full` | Finished fetches whose save was turned away because `queue=` was full. Each object stays in RAM unsaved and is gone after a restart. A steady rise means the writer cannot keep up: raise `queue=` (it should hold several of the largest bodies) or look at the disk. |
 | `c_persist`, `c_persist_bytes` | Objects saved to RocksDB and body bytes written (excluding attribute prefix). |
 | `c_meta_update`, `c_meta_skip`, `c_delete` | Metadata-only updates written, redundant updates skipped, and object deletes written. |
 | `c_batch`, `c_batch_full`, `c_linger_timeout`, `c_linger_cut` | Writer batches committed and how each linger wait ended. |
@@ -49,7 +49,7 @@ See [Persistence and restart](persistence.md).
 | `c_disk_full`, `c_late_disk_full`, `c_too_big`, `c_late_too_big` | Saves refused for disk pressure or oversize limits (at creation vs at fetch completion). |
 | `c_disk_compact`, `c_disk_compact_stopped`, `g_disk_compact_gap` | Forced flush/compaction requests and current backoff gap (seconds). |
 | `g_unsaved_bytes`, `g_unsaved_peak` | Storage charged to finished unsaved objects, and its peak. Excludes their tag lists; dying bodies freed early remain charged until final destruction. Use `g_bytes` for current RAM-cap usage. |
-| `c_unsaved_kept`, `c_unsaved_resumed`, `c_unsaved_transient`, `c_unsaved_dropped`, `c_unsaved_fail`, `c_unsaved_at_end` | Outcomes for objects created or finished while saves are paused, or whose batch copies fail. Every admission or transition counted in `c_disk_full`, `c_stop_unsaved` or `c_unsaved_at_end` ends in one of `c_unsaved_kept`, `c_unsaved_resumed`, `c_unsaved_transient` and `c_unsaved_dropped`. A resumed object whose batch copy fails starts another transition and kept outcome. |
+| `c_unsaved_kept`, `c_unsaved_resumed`, `c_unsaved_transient`, `c_unsaved_dropped`, `c_unsaved_fail`, `c_unsaved_at_end` | Outcomes for objects created or finished while saves are paused, whose save was refused for a full queue, or whose batch copies fail. Every admission or transition counted in `c_disk_full`, `c_stop_unsaved` or `c_unsaved_at_end` ends in one of `c_unsaved_kept`, `c_unsaved_resumed`, `c_unsaved_transient` and `c_unsaved_dropped`. A resumed object whose batch copy fails starts another transition and kept outcome. |
 | `c_unsaved_evict`, `c_unsaved_evict_dead` | Finished unsaved objects removed from the cache because a fetch or delivery reload needed their RAM, and purged or replaced unsaved objects whose bodies were freed early for the same reason. |
 
 A background sampler reads RocksDB stats roughly once a second without blocking request threads:

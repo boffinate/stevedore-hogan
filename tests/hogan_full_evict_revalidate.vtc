@@ -65,7 +65,7 @@ vinyl v1 -cliok "vcl.load reval ${tmpdir}/reval.vcl"
 vinyl v1 -cliok "vcl.use reval"
 
 shell -exit 0 -expect " 0 errors" {
-	python3 -I ${testdir}/hogan_churn.py ${v1_addr} ${v1_port} \
+	HOGAN_SETTLE="${v1_name} 8" python3 -I ${testdir}/hogan_churn.py ${v1_addr} ${v1_port} \
 	    ${tmpdir}/body.bin ${tmpdir}/urls.json fill 4 80
 }
 vinyl v1 -expect HOGAN.hogan.c_persist == 80

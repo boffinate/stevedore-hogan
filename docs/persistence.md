@@ -8,8 +8,11 @@ For the lifecycle diagram of clean stops vs crashes, see [How Hogan works](how-h
 
 Saves, metadata updates (TTL/ban changes), and deletes share one ordered in-memory queue. A single background writer commits them to RocksDB in batches (up to 256 mixed records, or 2,048 metadata-only records).
 
-- `queue=` caps pending save-record bytes. Completed fetches wait when the queue is full (unless writes are failing). Deletes and metadata updates do not count against `queue=`.
-- `linger=1000` (default 1 ms) lets the writer wait briefly to build a fuller batch. Shutdown or a waiting save ends the wait early.
+- `queue=` caps pending save-record bytes. A finished fetch whose save does not fit in the queue is not saved: the object is served from RAM like any other, but it is gone after a restart, and once evicted its next request goes to the origin (`c_queue_full`). The fetch does not wait for room. This avoids holding a worker and a finished body until the writer makes progress. Capacity removals happen when the new object is admitted; refusing its save does not restore an earlier saved victim.
+- A save larger than `queue=` is made only when it finds the queue empty. A site with large bodies should size `queue=` to hold several of the largest.
+- Deletes, metadata updates and ban lists always queue, and do not count against `queue=`.
+- If `c_queue_full` rises, saves are arriving faster than the writer accepts them. A larger `queue=` can absorb short bursts; sustained overload needs fewer new objects or more writer capacity.
+- `linger=1000` (default 1 ms) lets the writer wait briefly to build a fuller batch. Shutdown or a save turned away for a full queue ends the wait early.
 - If an object is freed before its queued save starts, Hogan cancels the save without writing (`c_cancel`).
 
 ## What survives a stop or crash
@@ -62,7 +65,7 @@ Hogan writes new Vinyl bans right away under their own key. Full ban-list export
 If an ordinary RocksDB batch write fails:
 
 - The writer retries the same batch with exponential backoff from 1 ms to 1 s (`c_write_fail`, `g_write_failing`, `c_write_recover`).
-- While writes are failing, new saves that hit a full queue are refused (`c_persist_fail`), and the objects stay in RAM [unsaved](storage-limits.md#unsaved-objects-during-disk-pressure-or-shutdown).
+- While writes are failing, new saves that find the queue full are refused (`c_persist_fail` rather than `c_queue_full`), and the objects stay in RAM [unsaved](storage-limits.md#unsaved-objects-during-disk-pressure-or-shutdown).
 - Hogan does not reopen RocksDB automatically during a run. At shutdown, each pending batch gets one final attempt before being abandoned (marking the stop unclean).
 - Failed background flushes or compactions increment `c_rocksdb_bg_errors` and log the RocksDB `LOG` path.
 

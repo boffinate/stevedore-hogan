@@ -6,7 +6,9 @@ vtest "hogan: objects not saved held by their fetches do not make a fetch to sav
 # 10000 bytes of each, so their bodies stay in RAM and cannot be dropped. Saves then resume, and a new
 # object of 400000 bytes is fetched to be saved: it gets its RAM by
 # evicting saved bodies, not by Vinyl nuking saved objects. Then the four
-# finish, and are saved since saves have resumed.
+# finish, and are saved since saves have resumed. They finish together, once
+# the save of /big has left the queue, and queue=1M holds all four: a save
+# that finds the queue full is not made.
 
 server s1 -repeat 30 {
 	rxreq
@@ -31,7 +33,7 @@ server s3 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,4M,disk=64M,memtable=512K,queue=512K" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,4M,disk=64M,memtable=512K,queue=1M" \
 	-vcl+backend {
 	sub vcl_recv {
 		if (req.url ~ "^/p") {
@@ -53,7 +55,7 @@ vinyl v1 -jail "-jnone" \
 vinyl v1 -cliok "param.set vsl_mask none"
 
 shell -exit 0 -expect " 0 errors" {
-	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} s 0 29 100000 miss
+	HOGAN_SETTLE="${v1_name} 2" python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} s 0 29 100000 miss
 }
 vinyl v1 -expect HOGAN.hogan.c_persist == 30
 vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
@@ -124,6 +126,8 @@ client c5 {
 } -run
 vinyl v1 -expect MAIN.n_lru_nuked == 0
 vinyl v1 -expect MAIN.fetch_failed == 0
+vinyl v1 -expect HOGAN.hogan.c_persist == 31
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
 
 barrier b1 sync
 client c1 -wait

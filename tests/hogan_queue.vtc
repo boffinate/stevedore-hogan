@@ -1,9 +1,10 @@
-vtest "hogan: a full write-behind queue makes saves wait, never drops them"
+vtest "hogan: under load a full write-behind queue turns saves away, and every response is still correct"
 
-# With queue=1k and 64 KB bodies, a finished fetch finds the queue over its
-# cap whenever another save is waiting, and waits in objbocdone until the
-# writer has copied it. Afterwards every object must have been saved, and
-# every response must still be correct.
+# With queue=1k and 64 KB bodies, each save fits only an empty queue, so a
+# finished fetch that finds another save queued is turned away
+# (c_queue_full) and its object stays in RAM unsaved. No fetch waits or
+# fails, every response is correct, and each object turned away is kept
+# unsaved, counted once.
 
 shell {exec 2>/dev/null; yes 01234567 | tr -d '\n' | head -c 65536 > ${tmpdir}/body.bin}
 
@@ -48,8 +49,9 @@ shell -exit 0 -expect " 0 errors" {
 vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
 vinyl v1 -expect HOGAN.hogan.g_queue_bytes == 0
 vinyl v1 -vsc HOGAN.*
-vinyl v1 -expect HOGAN.hogan.c_queue_wait > 0
-vinyl v1 -expect HOGAN.hogan.c_persist == MAIN.n_object
+vinyl v1 -expect HOGAN.hogan.c_queue_full > 0
+vinyl v1 -expect HOGAN.hogan.c_unsaved_kept == HOGAN.hogan.c_queue_full
+shell {sh ${testdir}/hogan_unsaved_check.sh ${v1_name}}
 vinyl v1 -expect HOGAN.hogan.c_persist_fail == 0
 vinyl v1 -expect HOGAN.hogan.c_cancel == 0
 vinyl v1 -expect HOGAN.hogan.c_fail == 0

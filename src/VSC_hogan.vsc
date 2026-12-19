@@ -285,15 +285,23 @@
 .. vinyl_vsc:: c_linger_cut
 	:type:	counter
 	:level:	info
-	:oneliner:	Lingers cut short by a save waiting for room or by stopping
+	:oneliner:	Lingers cut short by a save turned away for a full queue or by stopping
 
 	Batches without linger (linger=0) count in none of c_batch_full,
 	c_linger_timeout and c_linger_cut.
 
-.. vinyl_vsc:: c_queue_wait
+.. vinyl_vsc:: c_queue_full
 	:type:	counter
 	:level:	info
-	:oneliner:	Saves that waited for room in the write-behind queue
+	:oneliner:	Saves turned away because the write-behind queue was full
+
+	A finished fetch whose save does not fit in queue= is not saved: its
+	object stays in RAM unsaved and is gone after a restart. A save
+	larger than queue= is only made when it finds the queue empty. An
+	object created while saves were stopped is counted in the c_unsaved_*
+	counters instead. If this rises, the writer cannot keep up with new
+	objects: raise queue=, so that it holds several of the largest
+	bodies, or look at why the disk is slow.
 
 .. vinyl_vsc:: g_queue_items
 	:type:	gauge
@@ -688,7 +696,7 @@
 	:oneliner:	Transitions into unsaved storage after object creation
 
 	Saves had stopped (c_late_disk_full), the body was too big
-	(c_late_too_big), the queue was full while writes failed, a batch
+	(c_late_too_big), the queue was full (c_queue_full or c_persist_fail), a batch
 	copy failed, or the warning of a stop came during the fetch. A resumed
 	object whose batch copy fails enters this path again. With c_disk_full
 	and c_stop_unsaved, these transitions are accounted for by c_unsaved_kept,

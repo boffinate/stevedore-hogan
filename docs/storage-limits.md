@@ -70,7 +70,7 @@ Deletes, metadata updates, and bans still run while saves are paused. Saving res
 
 ## Unsaved objects during disk pressure or shutdown
 
-When saves are paused (due to `disk=` pressure, write failures, or a child stop), new objects are not saved. A save whose batch copy fails also becomes evictable RAM-only content (`c_persist_fail`). Each stays in Hogan's RAM and is served from there for its own TTL, grace and keep, like any other object (`c_unsaved_kept`). It is not counted against `objects=` or `disk=`. In a tagged store its tag list counts against the RAM size. It is lost at a restart.
+When saves are paused (due to `disk=` pressure, write failures, or a child stop), new objects are not saved. A finished save refused for a full queue (`c_queue_full`) or whose batch copy fails also becomes evictable RAM-only content (`c_persist_fail`). Each stays in Hogan's RAM and is served from there for its own TTL, grace and keep, like any other object (`c_unsaved_kept`). It is not counted against `objects=` or `disk=`. In a tagged store its tag list counts against the RAM size. It is lost at a restart.
 
 An unsaved object is never written to disk later: not when saves resume, and not when the queue has room again. It stays unsaved until it expires, is purged, or is evicted from RAM. After that, the next request for its URL fetches it from the origin again, and that copy is saved as usual.
 

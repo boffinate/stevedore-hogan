@@ -26,7 +26,9 @@
  * per batch, WAL disabled). Deleting an object whose save is still queued
  * cancels the save without touching RocksDB. Tag purges use a separate
  * synchronous writer thread (hogan_purge.inc) so they never wait behind
- * queued saves.
+ * queued saves. A finished fetch whose save does not fit in the queue is
+ * not saved (c_queue_full); its object stays in RAM unsaved. Metadata
+ * updates, deletes and ban lists always queue.
  *
  * A store is restored only after a clean stop that drained the queue and
  * flushed every column family. After a crash, kill -9, panic, or power loss,
@@ -577,14 +579,16 @@ struct hogan_sc {
 						 * last left 0 */
 		/* Producers signal work only when the writer can be waiting for
 		 * them: idle on an empty queue, or lingering and the batch is full
-		 * or someone waits for room. Every wait clears its flag after. */
+		 * or a save was turned away. Every wait clears its flag after. */
 		int w_idle;
 		int w_linger;
 		/* Pausing before it writes a failed batch again. */
 		int w_backoff;
 		/* The writer's last batch write failed and it is trying again. */
-		int	 failing;
-		unsigned waiters; /* producers waiting for room */
+		int failing;
+		/* A save found no room and was turned away: the writer takes its
+		 * batch without lingering, since only that makes room. */
+		int full;
 		/* An attribute reload went over mem_max: the writer drops the
 		 * overshoot before it waits again. */
 		int	  reclaim;
@@ -3196,8 +3200,8 @@ static int hogan_enqueue_locked(struct hogan_sc *sc, struct hogan_rec *r)
 }
 
 /* Writer, with q_mtx held and records queued: let a short batch fill for
- * up to linger µs after its first record arrived. Does not wait while a
- * producer is blocked on the byte cap, since only taking the batch frees
+ * up to linger µs after its first record arrived. Does not wait once a save
+ * has been turned away for want of room, since only taking the batch makes
  * room, nor once stopping. */
 static void hogan_linger(struct hogan_sc *sc)
 {
@@ -3215,10 +3219,12 @@ static void hogan_linger(struct hogan_sc *sc)
 	}
 	for (;;) {
 		if (sc->q.len >= HOGAN_BATCH) {
+			sc->q.full = 0;
 			sc->stats->c_batch_full++;
 			return;
 		}
-		if (sc->q.stop || sc->q.waiters > 0 || sc->q.len == 0) {
+		if (sc->q.stop || sc->q.full || sc->q.len == 0) {
+			sc->q.full = 0;
 			sc->stats->c_linger_cut++;
 			return;
 		}
@@ -3586,7 +3592,7 @@ static char *hogan_batch_write(struct hogan_sc *sc, rocksdb_writebatch_t *wb)
 			    "hogan: batch write failed, trying "
 			    "again: %s\n",
 			    err);
-			/* Saves waiting for room stop waiting (hogan_bocdone()). */
+			/* The loader stops waiting for room (hogan_load_queue()). */
 			PTOK(pthread_cond_broadcast(&sc->q.done));
 		}
 		rocksdb_free(err);
@@ -4889,8 +4895,7 @@ static uint64_t hogan_obj_ram(const struct object *o)
 
 /* Queue the save; the writer does the I/O. No objcore reference is taken:
  * objfree and slim take the object back out of the queue before its memory
- * goes. Vinyl calls this without oh->mtx (HSH_DerefBoc() unlocks first), so
- * waiting for room here blocks no other lookup.
+ * goes. Vinyl calls this without oh->mtx (HSH_DerefBoc() unlocks first).
  *
  * An object created while saves were stopped keeps its mark until its
  * save is queued, it becomes a finished object not saved, or it is given
@@ -4909,7 +4914,7 @@ static void v_matchproto_(objbocdone_f)
 	struct object	 *o = NULL;
 	struct storage	 *st;
 	uint64_t	  len = 0, bytes, avg;
-	int		  waited = 0, unsaved = 0, refused, wake;
+	int		  unsaved = 0, refused, wake;
 
 	SML_methods.objbocdone(wrk, oc, boc);
 
@@ -5012,46 +5017,29 @@ static void v_matchproto_(objbocdone_f)
 	/* The writer stores the body and the reload checks it against
 	 * OA_LEN, so the two must agree. */
 	assert(len == hogan_body_len(ho));
-	/* Wait rather than drop the save: a dropped save would quietly turn
-	 * into an object that does not survive a restart. One save larger
-	 * than the cap goes in alone. The record bytes are counted, not the
-	 * body alone: with disk= the reserve's two queue= are meant to cover
-	 * every save in flight, and saves of headers only would otherwise
-	 * never wait. */
-	while (sc->q.bytes > 0 && sc->q.bytes + bytes > sc->cfg.q_cap && sc->q.running &&
-	    !sc->q.failing) {
-		if (!waited++)
-			sc->stats->c_queue_wait++;
-		sc->q.waiters++;
-		if (sc->q.w_linger)
-			PTOK(pthread_cond_signal(&sc->q.work));
-		PTOK(pthread_cond_wait(&sc->q.done, &sc->q.mtx));
-		sc->q.waiters--;
-	}
-	if (!sc->q.running || ho->qstate != HQ_NONE || (hogan_flags(ho) & HO_F_TAG_INVALID)) {
+	/* Refusal lets finished bodies become evictable without waiting
+	 * for the disk. Waiting pins both bodies and worker threads until
+	 * the writer makes progress. Capacity removals made at admission
+	 * are not undone if the replacement's save is refused.
+	 *
+	 * One save larger than the cap goes in alone. The record bytes are
+	 * counted, not the body alone: with disk= the reserve's two queue=
+	 * are meant to cover every save in flight, and saves of headers only
+	 * would otherwise always fit. */
+	if (sc->q.bytes > 0 && sc->q.bytes + bytes > sc->cfg.q_cap) {
+		if (sc->q.failing) {
+			if (!refused)
+				HSTAT_ADD(sc, c_persist_fail, 1);
+		} else {
+			/* Only taking the batch makes room. */
+			sc->q.full = 1;
+			if (sc->q.w_linger)
+				PTOK(pthread_cond_signal(&sc->q.work));
+			if (!refused)
+				HSTAT_ADD(sc, c_queue_full, 1);
+		}
 		PTOK(pthread_mutex_unlock(&sc->q.mtx));
 		FREE_OBJ(r);
-		goto nosave;
-	}
-	/* Again after the wait: behind a slow writer many saves can wait
-	 * here, and saves may have stopped meanwhile. */
-	if (waited && hogan_disk_full(sc, bytes)) {
-		PTOK(pthread_mutex_unlock(&sc->q.mtx));
-		FREE_OBJ(r);
-		if (!refused)
-			HSTAT_ADD(sc, c_late_disk_full, 1);
-		__atomic_store_n(&sc->disk.refused, 1, __ATOMIC_RELAXED);
-		unsaved = 1;
-		goto nosave;
-	}
-	/* The writer cannot write. Waiting would hold this thread, and every
-	 * fetch that finishes after it, for as long as RocksDB refuses. The
-	 * object is not saved instead. */
-	if (sc->q.failing && sc->q.bytes > 0 && sc->q.bytes + bytes > sc->cfg.q_cap) {
-		PTOK(pthread_mutex_unlock(&sc->q.mtx));
-		FREE_OBJ(r);
-		if (!refused)
-			HSTAT_ADD(sc, c_persist_fail, 1);
 		unsaved = 1;
 		goto nosave;
 	}
