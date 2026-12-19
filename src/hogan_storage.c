@@ -36,7 +36,7 @@
  * while its objects stay in RAM.
  *
  * The allocator accounting follows Vinyl's storage_malloc.c. Storage options
- * are parsed in hogan_options.inc and documented in README.md.
+ * are parsed in hogan_options.inc and documented in docs/options.md.
  *
  * Capacity limits (objects= and disk=): enforced by removing whole objects
  * through Vinyl's LRU nuke on allocation (hogan_allocobj()), up to nuke_limit

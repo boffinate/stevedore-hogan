@@ -73,7 +73,7 @@ When the body RAM cap fills, Hogan evicts idle objects that are already saved in
 
 ## Read failures
 
-Because Hogan restores stubs without reading bodies at startup, a corrupt or unreadable disk body is discovered when requested. Add `hogan.stale()` in `vcl_deliver` and `vcl_backend_refresh` (shown in the [README](../README.md#run)) even when tags are disabled:
+Because Hogan restores stubs without reading bodies at startup, a corrupt or unreadable disk body is discovered when requested. Add `hogan.stale()` in `vcl_deliver` and `vcl_backend_refresh` (shown in the [README](../README.md#3-add-the-vcl-hooks)) even when tags are disabled:
 
 - In `vcl_deliver` (after any edits to `resp.status`, `ETag`, or `Last-Modified`), `hogan.stale()` removes failed-header placeholders and pre-reads disk bodies before response headers go to the client. On failure it kills the object and returns `true` so `return (restart)` fetches a clean copy from the origin. It skips body reads for `HEAD`, bodyless statuses, zero-length objects, and `304` responses.
 - In `vcl_backend_refresh`, after an origin `304`, `hogan.stale()` verifies the old disk body before Vinyl copies it. On failure it kills the old object so `return (retry)` requests a full response from the origin.

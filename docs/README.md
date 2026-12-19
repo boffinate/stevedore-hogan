@@ -1,6 +1,6 @@
 # Hogan documentation
 
-Start with the [project README](../README.md) for a quick overview, launch command, and full option table.
+Start with the [project README](../README.md) for a quick overview and launch example.
 
 ## Learn
 
@@ -18,5 +18,6 @@ Start with the [project README](../README.md) for a quick overview, launch comma
 
 ## Reference
 
+- [Storage options](options.md): all 19 `-s hogan=...` options, defaults, and compatibility notes.
 - [VMOD reference](vmod-reference.md): all eight `hogan.*` VCL functions.
 - [Monitoring](monitoring.md): `HOGAN.<store-name>.*` counters and gauges for memory, queues, disk pressure, tags, and restarts.

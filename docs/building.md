@@ -91,7 +91,7 @@ make VINYLSRC=/hogan/.work/vinyl-src \
     DESTDIR=/hogan/.work/package install
 ```
 
-This stages `.work/package/opt/hogan/lib/libhogan.so` and `.work/package/opt/hogan/lib/libvmod_hogan.so`, matching the paths in the [README examples](../README.md#run).
+This stages `.work/package/opt/hogan/lib/libhogan.so` and `.work/package/opt/hogan/lib/libvmod_hogan.so`, matching the paths in the [README quick start](../README.md#2-run).
 
 ### Runtime dependencies
 
