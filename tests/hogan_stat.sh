@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: BSD-2-Clause
+# SPDX-License-Identifier: MPL-2.0
 # hogan_stat.sh INSTANCE COUNTER VALUE: wait up to 30 s for
 # HOGAN.hogan.COUNTER to equal VALUE. For values a VTC computes at run
 # time, which `vinyl -expect` cannot take.

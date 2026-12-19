@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause */
+/* SPDX-License-Identifier: MPL-2.0 */
 /* Synchronous tag-purge writer and VMOD invalidate path, included from
  * hogan_storage.c. */
 

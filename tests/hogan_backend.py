@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause
+# SPDX-License-Identifier: MPL-2.0
 """HTTP origin for hogan load VTCs.
 
 Usage: hogan_backend.py PORTFILE BODYFILE [keepalive] [revalidate=SECONDS]

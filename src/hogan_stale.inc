@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause */
+/* SPDX-License-Identifier: MPL-2.0 */
 /* This is included after Hogan's storage types so it can validate a fixed
  * record without exposing those private layouts to the VMOD. */
 

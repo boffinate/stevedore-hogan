@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause */
+/* SPDX-License-Identifier: MPL-2.0 */
 #ifndef HOGAN_GENERATIONS_H_INCLUDED
 #define HOGAN_GENERATIONS_H_INCLUDED
 

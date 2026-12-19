@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause */
+/* SPDX-License-Identifier: MPL-2.0 */
 #ifndef HOGAN_API_H
 #define HOGAN_API_H
 #include <stddef.h>

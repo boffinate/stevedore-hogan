@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause
+# SPDX-License-Identifier: MPL-2.0
 """Overwrite a body in the blob files of a live database, in place.
 
 Usage: hogan_blob_corrupt.py <db directory> <marker>

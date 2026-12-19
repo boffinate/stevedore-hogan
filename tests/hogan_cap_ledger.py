@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause
+# SPDX-License-Identifier: MPL-2.0
 """Expected victims and reservations come from HTTP assertions, not the DB."""
 import hashlib
 import importlib.util

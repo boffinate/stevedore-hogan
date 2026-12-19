@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: BSD-2-Clause
+# SPDX-License-Identifier: MPL-2.0
 set -eu
 HOGAN_DIR=$(cd "$(dirname "$0")/.." && pwd)
 . "$HOGAN_DIR/scripts/docker-image.sh"

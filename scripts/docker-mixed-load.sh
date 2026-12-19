@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: BSD-2-Clause
+# SPDX-License-Identifier: MPL-2.0
 #
 # Mixed read/insert/purge load against vinyld with hogan, outside vtest, in
 # the hogan-build image. Prints counters every second and a summary; exits

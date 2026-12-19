@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause */
+/* SPDX-License-Identifier: MPL-2.0 */
 /* Record key and binary codec helpers, included from hogan_storage.c. */
 
 /* Key and value bytes of one object's three records (3 x 8-byte keys plus

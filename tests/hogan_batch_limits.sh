@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: BSD-2-Clause
+# SPDX-License-Identifier: MPL-2.0
 # Print the writer's batch limits as "HOGAN_BATCH HOGAN_META_BATCH", read
 # from the source next to the tests, so that VTCs counting batches follow
 # the limits rather than repeat them. A define that is anything but a plain

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause */
+/* SPDX-License-Identifier: MPL-2.0 */
 /* Configuration and argument parsing helpers, included from hogan_storage.c. */
 
 /* strtoul() and strtoumax() take a sign and wrap a negative number to a

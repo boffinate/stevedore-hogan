@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause
+# SPDX-License-Identifier: MPL-2.0
 """Exact freshness reference model and controllable origin for a Hogan VTC."""
 import http.client
 import http.server

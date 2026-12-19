@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause */
+/* SPDX-License-Identifier: MPL-2.0 */
 /* Best-effort background tag reaper, included from hogan_storage.c before
  * hogan_purge.inc.
  *

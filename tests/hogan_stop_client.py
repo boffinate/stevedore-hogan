@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause
+# SPDX-License-Identifier: MPL-2.0
 """Clients that are connected before a stop and send during it.
 
 Usage: hogan_stop_client.py HOST PORT busy READY CONNS URL

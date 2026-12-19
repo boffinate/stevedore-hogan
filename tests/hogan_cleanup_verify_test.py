@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause
+# SPDX-License-Identifier: MPL-2.0
 """Independent RocksDB fixtures for exact store audit failure detection."""
 import ctypes as C
 import hashlib

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause
+# SPDX-License-Identifier: MPL-2.0
 """A client that stalls in the middle of a body, for the hogan VTCs.
 
 Usage: hogan_slow_reader.py HOST PORT URL STALLED RESUME OUT LENGTH BYTE

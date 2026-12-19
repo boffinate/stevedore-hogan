@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause */
+/* SPDX-License-Identifier: MPL-2.0 */
 /* Corrupt only tag-history records in a stopped Hogan database. */
 #include <errno.h>
 #include <inttypes.h>

@@ -1,5 +1,5 @@
 /*-
- * SPDX-License-Identifier: BSD-2-Clause
+ * SPDX-License-Identifier: MPL-2.0
  *
  * Hogan: a persistent Vinyl Cache stevedore that serves hot objects from RAM
  * through Vinyl's SML object methods and saves finished objects to RocksDB

@@ -118,4 +118,4 @@ To contribute, run the Docker test suites (`scripts/docker-test.sh` and `HOGAN_A
 
 ## License
 
-Hogan is licensed under the BSD 2-Clause License. Compiled `libhogan.so` binaries statically link RocksDB (dual-licensed under Apache 2.0 and GPLv2), so include the upstream license notices copied into the build output's `licenses/` directory when distributing binaries.
+Hogan is licensed under the [Mozilla Public License 2.0](LICENSE) (`MPL-2.0`). Compiled `libhogan.so` binaries statically link RocksDB (dual-licensed under Apache 2.0 and GPLv2; distributed with Hogan under Apache 2.0), so include the upstream license notices copied into the build output's `licenses/` directory when distributing binaries.

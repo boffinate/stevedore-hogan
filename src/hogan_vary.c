@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause */
+/* SPDX-License-Identifier: MPL-2.0 */
 /* Append-only, fixed-capacity OA_VARY interning dictionary.
  * IDs are 1..capacity so 0 acts as the uninterned/inline fallback sentinel.
  * Entries never move or disappear, allowing lock-free reads via hogan_vary_get(). */

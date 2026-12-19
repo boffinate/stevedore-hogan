@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: BSD-2-Clause
+# SPDX-License-Identifier: MPL-2.0
 # Report the allocator classes used by the documented Docker build.
 set -eu
 HOGAN_DIR=$(cd "$(dirname "$0")/.." && pwd)

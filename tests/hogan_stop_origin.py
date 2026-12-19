@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause
+# SPDX-License-Identifier: MPL-2.0
 """HTTP origin for the stop and load-purge VTCs.
 
 Usage: hogan_stop_origin.py PORTFILE TRACEFILE [BODYLEN]

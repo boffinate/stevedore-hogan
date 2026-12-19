@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause
+# SPDX-License-Identifier: MPL-2.0
 """Insert-and-purge churn against vinyld for the hogan write-behind VTCs.
 
 Usage: hogan_churn.py HOST PORT BODYFILE STATEFILE churn THREADS SECONDS

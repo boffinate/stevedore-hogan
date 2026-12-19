@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause
+# SPDX-License-Identifier: MPL-2.0
 """Sequential GETs for the hogan cap VTCs.
 
 Usage: hogan_get.py HOST PORT PREFIX FIRST LAST BODYLEN [hit|miss]

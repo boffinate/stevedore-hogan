@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause */
+/* SPDX-License-Identifier: MPL-2.0 */
 /* Disk reserve and filesystem sizing helpers, included from hogan_storage.c. */
 
 /* With disk=, the size at which RocksDB starts a new info LOG or MANIFEST:
