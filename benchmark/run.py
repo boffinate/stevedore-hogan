@@ -12,7 +12,7 @@ p.add_argument('--config', required=True, choices=CONFIGS)
 p.add_argument('--second-restart-objects', type=int, help='restart run: after the read-back, stop cleanly and start once more with objects= set to this (run.sh passes it to the cache), and record that restore')
 p.add_argument('--hogan-objects', type=int, help='per-run HOGAN_OBJECTS override (extracted by run.sh and recorded here)')
 p.add_argument('--hogan-extra-options', default='', help='per-run comma-separated options appended to HOGAN_OPTIONS (extracted by run.sh and recorded here)')
-p.add_argument('--type', required=True, choices=['smoke', 'sizing', 'reads', 'purge', 'calibration', 'ramcheck', 'restart', 'cold-purge', 'old-objects', 'reaper-load', 'lifecycle'])
+p.add_argument('--type', required=True, choices=['smoke', 'sizing', 'reads', 'purge', 'calibration', 'ramcheck', 'restart', 'cold-purge', 'old-objects', 'reaper-load', 'lifecycle', 'fill-loss'])
 p.add_argument('--url-purge', action='store_true', help='replace each group tag purge with ten native URL purges')
 p.add_argument('--body-size', type=int, default=15000, help='body bytes of every object (driver -body-size)')
 p.add_argument('--extra-tags', type=int, default=0, help='append this many deterministic multi-scale unpurged tags per object')
@@ -83,6 +83,8 @@ p.add_argument('--store-disk-majmin', help='major:minor of the whole disk holdin
 a = p.parse_args()
 if a.type == 'restart' and a.config != 'hogan':
     p.error('restart runs measure Hogan\'s restore; use --config hogan')
+if a.type == 'fill-loss' and a.config != 'hogan':
+    p.error('fill-loss runs read Hogan\'s counters; use --config hogan')
 if a.second_restart_objects and a.type != 'restart':
     p.error('--second-restart-objects belongs to restart runs')
 if a.restart_purge_tag and a.restart_purge_tag not in ('c00', 'c05', 'c10', 'c25', 'c50'):
@@ -534,6 +536,16 @@ def peak_between(t0, t1):
             pk['min_mem_available'] = m if pk['min_mem_available'] is None else min(pk['min_mem_available'], m)
     return pk
 
+# Hogan counters that a healthy run leaves at zero. The first list is faults:
+# a store or harness error in any run. The second is an object that was
+# fetched and served but not kept, or kept only for a moment: zero in every
+# run that must keep what it filled, and the measurement of a fill-loss run.
+HOGAN_FAULTS = ('c_write_fail', 'c_tag_reject', 'c_rocksdb_bg_errors', 'c_body_read_fail', 'c_reload_fail', 'c_ban_fail',
+                'c_tag_purge_fail', 'c_tag_stale_read_fail', 'c_tag_stale_bad_record', 'g_write_failing')
+HOGAN_NOT_KEPT = ('c_persist_fail', 'c_cap_nuke_objects', 'c_cap_nuke_disk', 'c_cap_nuke_stuck', 'c_disk_full', 'c_too_big',
+                  'c_unsaved_kept', 'c_unsaved_expired', 'c_unsaved_transient', 'c_unsaved_dropped', 'c_unsaved_fail', 'c_fail',
+                  'c_late_disk_full', 'c_late_too_big')
+
 def inventory(label, n, v):
     """After a fill: N unique fills, N origin fetches, matching objcores, and
     no expiry, eviction, save failure or transient fallback."""
@@ -544,11 +556,7 @@ def inventory(label, n, v):
     if HOGAN:
         h = lambda k: v.get(f'HOGAN.hogan.{k}')
         checks.update(hogan_objects=(h('g_objects'), n))
-        for k in ('c_persist_fail', 'c_write_fail', 'c_cap_nuke_objects', 'c_cap_nuke_disk', 'c_cap_nuke_stuck', 'c_disk_full',
-                  'c_too_big', 'c_unsaved_kept', 'c_unsaved_expired', 'c_unsaved_transient', 'c_unsaved_dropped', 'c_unsaved_fail',
-                  'c_tag_reject', 'c_rocksdb_bg_errors', 'c_body_read_fail', 'c_reload_fail', 'c_fail', 'c_ban_fail',
-                  'c_late_disk_full', 'c_late_too_big', 'c_tag_purge_fail', 'c_tag_stale_read_fail', 'c_tag_stale_bad_record',
-                  'g_write_failing'):
+        for k in HOGAN_FAULTS + HOGAN_NOT_KEPT:
             checks[k] = (h(k), 0)
     if CACHETAG:
         # Publish an exact namespace snapshot outside the measured window;
@@ -1775,9 +1783,59 @@ def t_lifecycle():
                                retained=not MALLOC, stop_output=r.stdout+r.stderr))
     drain('lifecycle-final-drain')
 
+def t_fill_loss():
+    """How many objects a full-speed fill leaves unkept. Fills, drains, then
+    reads every key back with origin fetches refused. Objects that were not
+    saved, or that cannot be served afterwards, are the result and do not
+    fail the run, nor does a key the origin was asked for twice; a failed
+    request, a wrong body and an engine fault do."""
+    n = a.objects
+    h = headroom(0, n, a.initial_slope_ram, max(a.initial_slope_disk, a.body_size))
+    wjson('headroom-fill.json', h)
+    if not h['ok']:
+        fail('fill', 'headroom', **h); return
+    before = capture('fill-loss-before', with_rollup=False)
+    s = fill('fill', n, 0)
+    if s.get('guard_stopped'):
+        fail('fill', 'guard-stopped', reason=s.get('guard_reason'), filled_to=s.get('filled_to')); return
+    if failures: return
+    # A key fetched twice was lost while its own request was being served,
+    # which is part of the measurement; a key never fetched is a fault.
+    fs = fetchstats()
+    if fs['distinct'] != n:
+        fail('fill', 'keys-not-fetched', total=fs['total'], distinct=fs['distinct'])
+    at_end = capture('fill-loss-fill-end', with_rollup=False)
+    dr = drain('fill-drain')
+    v = capture('fill-loss-drained', with_rollup=False)['vsc']
+    rb = probe_retention('readback', f'range:0:{n}')
+    # The cache started empty, so a counter's value is what this run added.
+    hogan = lambda k, vsc=v: vsc.get(f'HOGAN.hogan.{k}') or 0
+    faults = {k: hogan(k) for k in HOGAN_FAULTS if hogan(k)}
+    if faults:
+        fail('fill-loss', 'engine-fault', **faults)
+    secs = s.get('elapsed_seconds') or 0
+    mib_per_s = lambda b: b/secs/2**20 if secs else None
+    dev = a.store_dev
+    written = lambda c: 512*c['diskstats'][dev]['written_sectors'] if dev in c['diskstats'] else None
+    out = dict(objects=n, body_size=a.body_size, fill_workers=a.fill_workers, fill_seconds=secs, fill_rate_per_s=s.get('rate_per_s'),
+               fill_mib_per_s=mib_per_s(n*a.body_size),
+               # Until the fill ended: what the writer took in, against what the fill brought.
+               saved_mib_per_s=mib_per_s(hogan('c_persist_bytes', at_end['vsc'])),
+               device_mib_per_s=mib_per_s(written(at_end)-written(before)) if written(before) is not None else None,
+               origin_fetches=fs['total'], keys_fetched_more_than_once=fs['multi'],
+               waited_for_queue_room=hogan('c_queue_wait'), saved=hogan('c_persist'), not_saved=n-hogan('c_persist'),
+               readback=dict(ids=rb.get('ids'), served=rb.get('hits'), not_served=rb.get('misses')),
+               not_kept_counters={k: hogan(k) for k in HOGAN_NOT_KEPT if hogan(k)},
+               objects_after_drain=hogan('g_objects'), unsaved_bytes_after_drain=hogan('g_unsaved_bytes'),
+               n_expired=v.get('MAIN.n_expired'), n_lru_nuked=v.get('MAIN.n_lru_nuked'), drained=dr.get('drained'),
+               # Every counter that moved, so one the engine adds or renames shows without a change here.
+               counters={k[len('HOGAN.hogan.'):]: x for k, x in sorted(v.items()) if k.startswith('HOGAN.hogan.c_') and x})
+    wjson('fill-loss.json', out)
+    log('fill-loss', {k: out[k] for k in ('fill_rate_per_s', 'origin_fetches', 'waited_for_queue_room', 'saved', 'not_saved')}, out['readback'])
+
 TYPES = dict(lifecycle=t_lifecycle, sizing=t_sizing, reads=t_reads, purge=t_purge, calibration=t_calibration, smoke=t_smoke,
              ramcheck=t_ramcheck, restart=t_restart,
-             **{'cold-purge': t_cold_purge, 'old-objects': t_old_objects, 'reaper-load': t_reaper_load})
+             **{'cold-purge': t_cold_purge, 'old-objects': t_old_objects, 'reaper-load': t_reaper_load, 'fill-loss': t_fill_loss})
 
 def wait_ready(timeout=600):
     t0 = time.time()
