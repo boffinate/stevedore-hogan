@@ -75,9 +75,9 @@ On startup, Hogan restores the store before Vinyl opens client ports. Restoring 
 
 ### 4. Optional: enable tag invalidation
 
-Tags are disabled by default. To enable them, add `tags=X-Cache-Tags` to `-s hogan=...`, have your origin send that header (`X-Cache-Tags: product-123, catalogue`), preserve it on cached responses, and merge [vcl/hogan_tags.vcl](vcl/hogan_tags.vcl) into your VCL.
+Tags are disabled by default as they take a bit of configuration. To enable them, add `tags=X-Cache-Tags` to `-s hogan=...`, have your origin send that header (`X-Cache-Tags: product-123, catalogue`), preserve it on cached responses, and merge [vcl/hogan_tags.vcl](vcl/hogan_tags.vcl) into your VCL.
 
-You then invalidate a tag through the authorised `PURGE` route in `vcl/hogan_tags.vcl` (which calls `hogan.invalidate("hogan", req.http.X-Purge-Tag)`):
+You then invalidate tags through the authorised `PURGE` route in `vcl/hogan_tags.vcl` (which calls `hogan.invalidate("hogan", req.http.X-Purge-Tag)`):
 
 ```sh
 curl -X PURGE -H 'X-Purge-Tag: product-123' http://127.0.0.1/

@@ -1,6 +1,6 @@
 # How Hogan works
 
-Hogan is a persistent storage backend (stevedore) for unmodified Vinyl Cache. It keeps hot response bodies in RAM and stores all saved objects in RocksDB on disk.
+Hogan is a persistent storage backend (stevedore) for Vinyl Cache. It keeps hot response bodies in RAM and stores saved objects on-disk in RocksDB.
 
 This guide explains the main parts of Hogan and how they fit together. For exact tuning flags and procedures, follow the links at the end of each section.
 
@@ -109,7 +109,7 @@ A tag purge never waits behind a queue of body saves. It writes straight to `tag
 
 ## Clean stops, crashes, and restarts
 
-Ordinary writes skip RocksDB's write-ahead log (WAL). Each body hits disk once (in a blob file) instead of twice, which cuts SSD write amplification.
+Ordinary writes skip RocksDB's write-ahead log (WAL). This was chosen so body bytes are written to disk once (in a blob file) instead of twice, which cuts SSD write amplification.
 
 Even with a WAL, a crash or `kill -9` would lose URL purges, bans, deletes, and TTL updates sitting in Hogan's in-RAM write queue. Reopening that database could bring back deleted or banned content. Hogan avoids that risk with a marker file named `hogan.open`:
 
@@ -142,7 +142,7 @@ See [Persistence and restart](persistence.md).
 With `disk=` enabled (for example `disk=16G`), Hogan splits the disk target in half:
 
 - **50% live data target:** When live stored bytes exceed half of `disk=`, new fetches evict older objects through Vinyl's LRU.
-- **50% reclamation headroom:** Deletes in RocksDB write tombstones first. Space returns only when compaction and BlobDB garbage collection copy surviving bodies out of old blob files and delete the old files.
+- **50% reclamation headroom:** RocksDB write tombstones first when deleting records. Space is only returned later when compaction and BlobDB garbage collection copy surviving bodies out of old blob files and delete the old files. To do this it needs space available to rewrite the files.
 
 ```mermaid
 flowchart LR
