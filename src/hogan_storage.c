@@ -1457,7 +1457,7 @@ static inline struct object *hogan_priv(const struct objcore *oc)
  */
 
 static size_t	hogan_evict(struct hogan_sc *sc, size_t want, int *more);
-static size_t	hogan_evict_unsaved(struct hogan_sc *sc, size_t want);
+static size_t	hogan_evict_unsaved(struct hogan_sc *sc, size_t want, int *more);
 static uint64_t hogan_obj_ram(const struct object *o);
 
 /* Call with sc->mtx held. Set rather than adjusted: a forced reload takes
@@ -1506,9 +1506,9 @@ static struct storage *hogan_alloc_ram(
     struct hogan_sc *sc, size_t size, enum hogan_alloc_mode mode, int *over)
 {
 	struct hogan_st *hs;
-	unsigned	 attempt, tries = 0, empty = 0;
+	unsigned	 attempt, tries = 0, empty = 0, uempty = 0;
 	size_t		 want, freed = 0, f;
-	int		 ok = 0, last = 0, nofree = 0, wentover = 0, more;
+	int		 ok = 0, last = 0, nofree = 0, wentover = 0, more, umore = 0;
 	void		*p;
 
 	assert(size <= UINT_MAX);
@@ -1564,7 +1564,13 @@ static struct storage *hogan_alloc_ram(
 		 * before giving up.
 		 *
 		 * Objects not saved come last: dropping a saved body costs a
-		 * read from disk, dropping one of those costs the copy. */
+		 * read from disk, dropping one of those costs the copy. Their
+		 * list gets its own HOGAN_EVICT_EMPTY passes, for the same
+		 * reason and one more: an object with an empty body is
+		 * removed but frees nothing until its last reference goes, so
+		 * a pass can also meet only those. Each of these passes runs
+		 * after a pass over the saved list that freed nothing, and
+		 * that list's own count stops adding passes once spent. */
 		if (tries >= 4) {
 			last = 1;
 		} else if ((f = hogan_evict(sc, want, &more)) > 0) {
@@ -1572,9 +1578,11 @@ static struct storage *hogan_alloc_ram(
 			tries++;
 		} else if (more && ++empty < HOGAN_EVICT_EMPTY) {
 			continue;
-		} else if (mode == HA_FETCH && (f = hogan_evict_unsaved(sc, want)) > 0) {
+		} else if (mode == HA_FETCH && (f = hogan_evict_unsaved(sc, want, &umore)) > 0) {
 			freed += f;
 			tries++;
+		} else if (mode == HA_FETCH && umore && ++uempty < HOGAN_EVICT_EMPTY) {
+			continue;
 		} else {
 			last = 1;
 			nofree = 1;
@@ -1991,8 +1999,12 @@ static size_t hogan_evict(struct hogan_sc *sc, size_t want, int *more)
  * Only for the allocations Vinyl makes through hogan_alloc(), for a fetch or
  * a delivery buffer, which hold no hogan lock: ObjSlim() waits for the
  * victim's reload stripe and the release for its oh->mtx, and a reload
- * allocates holding either. */
-static size_t hogan_evict_unsaved(struct hogan_sc *sc, size_t want)
+ * allocates holding either.
+ *
+ * *more is set as by hogan_evict(): the pass stopped at HOGAN_EVICT_SCAN
+ * entries with entries left that it had not looked at. Only what a slim or
+ * a body freed in place gives back counts as freed. */
+static size_t hogan_evict_unsaved(struct hogan_sc *sc, size_t want, int *more)
 {
 	struct storagehead victims;
 	struct storage	  *st, *stn;
@@ -2005,8 +2017,9 @@ static size_t hogan_evict_unsaved(struct hogan_sc *sc, size_t want)
 	pthread_mutex_t	  *stripe;
 	unsigned	   scanned = 0, n = 0, ndead = 0, i;
 	size_t		   freed = 0, before;
-	int		   took;
+	int		   took, seen = 0;
 
+	*more = 0;
 	wrk = THR_GetWorker();
 	if (wrk == NULL)
 		return 0;
@@ -2014,8 +2027,10 @@ static size_t hogan_evict_unsaved(struct hogan_sc *sc, size_t want)
 	PTOK(pthread_mutex_lock(&sc->res_mtx));
 	while (freed < want && scanned++ < HOGAN_EVICT_SCAN) {
 		res = VTAILQ_FIRST(&sc->unsaved_list);
-		if (res == NULL || res == kept)
+		if (res == NULL || res == kept) {
+			seen = 1;
 			break;
+		}
 		VTAILQ_REMOVE(&sc->unsaved_list, res, list);
 		oc = res->oc;
 		CHECK_OBJ_NOTNULL(oc, OBJCORE_MAGIC);
@@ -2067,6 +2082,7 @@ static size_t hogan_evict_unsaved(struct hogan_sc *sc, size_t want)
 		res->unsaved = 0;
 		hogan_flag_clear(hogan_ho(oc), HO_F_LISTED);
 	}
+	*more = (freed < want && !seen);
 	PTOK(pthread_mutex_unlock(&sc->res_mtx));
 
 	for (i = 0; i < n; i++) {

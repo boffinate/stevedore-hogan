@@ -1,0 +1,72 @@
+vtest "hogan: objects not saved with empty bodies at the head of the list do not stop a fetch making room"
+
+# RAM 4M. A 56 MiB file stops saves, so no object here is saved. /e1 to
+# /e70 are fetched first, with empty bodies, so they are the least
+# recently used objects not saved. /u1 to /u30 follow, 200000 bytes each,
+# 6 MB together, so the later ones only fit if older objects leave.
+#
+# Removing an object with an empty body frees nothing until its last
+# reference goes, so the first pass over the list removes 64 of those and
+# frees nothing. The fetch must look further, to the bodies behind them,
+# rather than fail or go to Transient storage. Every fetch gets its whole
+# body, and Vinyl's LRU nukes nothing.
+
+server s0 -repeat 70 {
+	rxreq
+	txresp
+} -start
+
+server s1 -repeat 30 {
+	rxreq
+	txresp -bodylen 200000
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,4M,disk=64M,memtable=512K,queue=512K" \
+	-vcl+backend {
+	sub vcl_recv {
+		if (req.url ~ "^/e") {
+			set req.backend_hint = s0;
+		} else {
+			set req.backend_hint = s1;
+		}
+	}
+	sub vcl_backend_fetch {
+		set bereq.http.Connection = "close";
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+		set beresp.http.X-Obj = bereq.url;
+	}
+} -start
+vinyl v1 -cliok "param.set vsl_mask none"
+
+shell {
+	head -c 58720256 /dev/urandom > ${tmpdir}/hogan.db/filler
+	for i in $(seq 100); do
+		b=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes |
+		    awk '{print $2}')
+		test "$b" -gt 60000000 && exit 0
+		sleep 0.1
+	done
+	echo "disk bytes $b"
+	exit 1
+}
+
+shell -exit 0 -expect "70 requests, 0 hits, 0 errors" {
+	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} e 1 70 0 miss
+}
+shell -exit 0 -expect "30 requests, 0 hits, 0 errors" {
+	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} u 1 30 200000 miss
+}
+vinyl v1 -expect HOGAN.hogan.c_unsaved_fail == 0
+vinyl v1 -expect HOGAN.hogan.c_unsaved_transient == 0
+vinyl v1 -expect HOGAN.hogan.c_fail == 0
+vinyl v1 -expect SMA.Transient.c_req == 0
+vinyl v1 -expect MAIN.fetch_failed == 0
+vinyl v1 -expect MAIN.n_lru_nuked == 0
+vinyl v1 -expect HOGAN.hogan.c_delete == 0
+vinyl v1 -expect HOGAN.hogan.c_disk_full == 100
+vinyl v1 -expect HOGAN.hogan.c_unsaved_evict > 64
+shell {sh ${testdir}/hogan_unsaved_check.sh ${v1_name}}
