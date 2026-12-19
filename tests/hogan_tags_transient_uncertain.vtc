@@ -6,7 +6,6 @@ vtest "hogan: uncertainty during a held Transient fetch still rejects an acknowl
 # 2. An unrelated purge hits test_tag_gen_ambiguous and raises g_tag_uncertain.
 # Because the Transient fetch holds a reservation, hogan_pub_judge() must still
 # reject it rather than falling back to HOGAN_PUB_KILL and serving gen 1.
-# Keep the child alive so the held fetch reaches the publication check.
 
 barrier b_ready cond 2
 barrier b_release cond 2
@@ -23,7 +22,7 @@ server s1 {
 
 vinyl v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
-	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=128M,memtable=256K,queue=256K,tags=X-Cache-Tags,test_tag_gen_ambiguous=${tmpdir}/ambiguous,test_tag_no_restart=1" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=128M,memtable=256K,queue=256K,tags=X-Cache-Tags,test_tag_gen_ambiguous=${tmpdir}/ambiguous" \
 	-vcl+backend {
 		import hogan from "${vmodhogan}";
 

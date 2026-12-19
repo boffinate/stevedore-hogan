@@ -1,0 +1,172 @@
+vtest "hogan: deliberate recovery empties only a purge-fenced store"
+
+# A returned error after the history batch reached RocksDB leaves the caller
+# unable to know whether a purge took effect. The running child fences that
+# store until an operator deliberately stops and starts it. The retained open
+# marker makes only that store start empty.
+
+server s1 {
+	rxreq
+	expect req.url == "/tagged"
+	txresp -hdr "X-Cache-Tags: foo" -body "old"
+	rxreq
+	expect req.url == "/sentinel"
+	txresp -body "sentinel-old"
+	rxreq
+	expect req.url == "/other"
+	txresp -body "other-old"
+} -start
+
+vinyl v1 -jail "-jnone" \
+	-arg "-p feature=+no_coredump" \
+	-arg "-E${libhogan}" \
+	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_tag_gen_ambiguous=${tmpdir}/ambiguous" \
+	-arg "-sother=hogan,${tmpdir}/other.db,16M" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+
+		sub vcl_recv {
+			if (req.url == "/ready") {
+				if (hogan.ready("hogan")) { return (synth(200)); }
+				return (synth(503));
+			}
+			if (req.method == "PURGE") {
+				if (hogan.invalidate("hogan", req.http.X-Purge-Tag)) {
+					return (synth(200));
+				}
+				return (synth(503));
+			}
+		}
+		sub vcl_backend_fetch {
+			if (bereq.url == "/tagged") {
+				hogan.begin_fetch("hogan");
+			}
+		}
+		sub vcl_backend_response {
+			set beresp.ttl = 1h;
+			if (bereq.url == "/other") {
+				set beresp.storage = storage.other;
+			} else {
+				set beresp.storage = storage.hogan;
+			}
+		}
+		sub vcl_hit { if (hogan.stale()) { return (restart); } }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	} -start
+
+# The normal crash-restart setting must not replace a live fenced child.
+vinyl v1 -cliok "param.set auto_restart on"
+
+client cfill {
+	txreq -url "/tagged"
+	rxresp
+	expect resp.body == "old"
+	txreq -url "/sentinel"
+	rxresp
+	expect resp.body == "sentinel-old"
+	txreq -url "/other"
+	rxresp
+	expect resp.body == "other-old"
+} -run
+vinyl v1 -expect HOGAN.hogan.c_persist == 2
+vinyl v1 -expect HOGAN.other.c_persist == 1
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expect MGT.child_start == 1
+server s1 -wait
+
+shell {
+	old=$(pgrep -P ${v1_pid})
+	test -n "$old"
+	printf '%s\n' "$old" > ${tmpdir}/old-child
+}
+
+# The hook reports an error only after RocksDB accepted the history batch.
+shell {touch ${tmpdir}/ambiguous}
+client cpurge {
+	txreq -req PURGE -url "/tagged" -hdr "X-Purge-Tag: foo"
+	rxresp
+	expect resp.status == 503
+} -run
+
+shell {
+	old=$(cat ${tmpdir}/old-child)
+	set -- $(pgrep -P ${v1_pid})
+	test "$#" = 1 && test "$1" = "$old"
+}
+vinyl v1 -expect MGT.child_start == 1
+vinyl v1 -cliexpect "running" "status"
+vinyl v1 -expect HOGAN.hogan.g_tag_uncertain == 1
+vinyl v1 -expect HOGAN.hogan.g_unclean == 1
+shell {test -f ${tmpdir}/hogan.db/hogan.open}
+
+# Disarming injection does not repair this child. Stop it deliberately and
+# retain the native-stat result while the manager has no child.
+shell {rm ${tmpdir}/ambiguous}
+client crepeat {
+	txreq -req PURGE -url "/tagged" -hdr "X-Purge-Tag: foo"
+	rxresp
+	expect resp.status == 503
+	txreq -url "/ready"
+	rxresp
+	expect resp.status == 503
+} -run
+vinyl v1 -expect HOGAN.hogan.g_tag_uncertain == 1
+vinyl v1 -stop
+vinyl v1 -cliexpect "Child in state stopped" "status"
+shell {
+	vinyladm -n ${v1_name} status >${tmpdir}/stopped-status 2>&1 || true
+	uncertain_st=0
+	timeout 5 vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_tag_uncertain >${tmpdir}/stopped-uncertain 2>&1 || uncertain_st=$?
+	unclean_st=0
+	timeout 5 vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_unclean >${tmpdir}/stopped-unclean 2>&1 || unclean_st=$?
+	cat ${tmpdir}/stopped-status
+	cat ${tmpdir}/stopped-uncertain
+	cat ${tmpdir}/stopped-unclean
+	echo "stopped vinylstat exit uncertainty=$uncertain_st unclean=$unclean_st"
+	test "$uncertain_st" = 0 && test "$unclean_st" = 0
+	awk '$1 == "HOGAN.hogan.g_tag_uncertain" && $2 == 1 { found = 1 } END { exit !found }' ${tmpdir}/stopped-uncertain
+	awk '$1 == "HOGAN.hogan.g_unclean" && $2 == 1 { found = 1 } END { exit !found }' ${tmpdir}/stopped-unclean
+}
+shell {test -f ${tmpdir}/hogan.db/hogan.open}
+shell {test ! -f ${tmpdir}/other.db/hogan.open}
+vinyl v1 -start
+shell {
+	old=$(cat ${tmpdir}/old-child)
+	new=$(pgrep -P ${v1_pid})
+	test "$new" != "$old"
+}
+vinyl v1 -expect MGT.child_start == 2
+vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 1
+vinyl v1 -expect HOGAN.hogan.c_restored == 0
+vinyl v1 -expect HOGAN.hogan.g_objects == 0
+vinyl v1 -expect HOGAN.other.g_unclean_wipe == 0
+vinyl v1 -expect HOGAN.other.c_restored == 1
+
+server s1 {
+	rxreq
+	expect req.url == "/sentinel"
+	txresp -body "sentinel-fresh"
+} -start
+
+# The failed store refills its untargeted sentinel once. The healthy store
+# restores its old object and needs no origin request.
+client cafter {
+	txreq -url "/ready"
+	rxresp
+	expect resp.status == 200
+	txreq -url "/sentinel"
+	rxresp
+	expect resp.body == "sentinel-fresh"
+	txreq -url "/sentinel"
+	rxresp
+	expect resp.body == "sentinel-fresh"
+	txreq -url "/other"
+	rxresp
+	expect resp.body == "other-old"
+} -run
+server s1 -wait
+vinyl v1 -expect MAIN.backend_req == 1
+vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vinyl v1 -expect HOGAN.other.c_persist == 0
+vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vinyl v1 -expectexit 0x0

@@ -109,7 +109,7 @@ Tagged responses without a valid `begin_fetch()` reservation, or diverted to `Tr
 - Every `hogan.stale()` check after `invalidate()` returns `true` rejects older matching objects. A response already streaming to a client can finish.
 - Like all ordinary writes, `tag_gen` skips the WAL and flushes to disk on memtable flush or clean stop. Any crash or unclean stop empties the whole store at next start, so invalidated objects never come back.
 - `invalidate()` returns `false` on invalid arguments, a full purge queue, exhausted IDs, or a pre-write error. Do not acknowledge that purge to callers.
-- If RocksDB returns a write error during `invalidate()`, Hogan fences cached service, marks the stop unclean, and exits the cache child so Vinyl's manager replaces it with a clean empty store. Retry any unacknowledged or dropped purge requests; see [Recovering from a purge write error](tag-recovery.md#recovering-from-a-purge-write-error).
+- If RocksDB returns a write error during `invalidate()`, Hogan fences cached service and further purges, and marks the next start unclean. It keeps the child running so the fault remains visible. Retain and retry the unacknowledged purge only after repairing storage and deliberately stopping and starting the store; see [Recovering from a purge write error](tag-recovery.md#recovering-from-a-purge-write-error).
 
 ## Purge history and the tag filter
 

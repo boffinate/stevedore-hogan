@@ -18,13 +18,11 @@ makes the next start empty the store. The store is restored before the child
 accepts a request, so every purge reaches the restored objects.
 Final delivery decisions must call stale(); a response already being
 transmitted can finish. Return false on invalid arguments, admission
-refusal, exhausted IDs or failure before the history write. A returned
-RocksDB write error fences cached service and exits the whole child without
-a purge acknowledgement. Vinyl's manager replaces it when auto_restart is
-on (the default), and all Hogan stores in that child start empty. Requests
-can lose their connections. The caller must retain and retry unacknowledged
-invalidations. Default legacy readiness permits automatic refill; required
-readiness still needs reconciliation for the replacement incarnation.
+refusal, exhausted IDs or failure. An ambiguous
+RocksDB error fences cached service and further purges until the database
+reopens. The caller must retain and retry the failed invalidation. Repair
+the storage fault and deliberately recover the store before returning it to
+service. reconcile() does not clear this fence.
 
 $Function BOOL ready(STRING store)
 

@@ -222,6 +222,6 @@ Why 64-bit integers instead of a 1-bit Bloom filter? A 1-bit Bloom filter only r
 
 Because `tag_gen` on disk is never trimmed, freshness does not depend on deleting stale objects right away. Even so, leaving thousands of cold purged objects on disk wastes stub RAM and forces LRU to evict valid objects when `objects=` or `disk=` fills. Hogan therefore runs a best-effort **background reaper** (`reaper=on` by default with `tags=`) that scans `fixed` records after purges and removes stale entries ahead of capacity eviction.
 
-If a purge write to RocksDB returns an error, Hogan cannot tell whether the batch committed. Rather than risk serving stale content, Hogan fences cached service, leaves `hogan.open` on disk, and exits the cache child so Vinyl's manager replaces it with a clean empty store. For production tagged caches that must also replay purges missed during planned downtime, enable `readiness=required`.
+If a purge write to RocksDB returns an error, Hogan cannot tell whether the batch committed. Rather than risk serving stale content, Hogan fences cached service and further purges, and leaves `hogan.open` on disk. A returned write error leaves the child running for deliberate recovery; an ordinary later crash still follows Vinyl's normal restart policy. For production tagged caches that must also replay purges missed during planned downtime, enable `readiness=required`.
 
 See [Tag invalidation](disk-tags.md) and [Tag recovery and production rollout](tag-recovery.md).

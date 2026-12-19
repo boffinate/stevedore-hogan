@@ -58,7 +58,7 @@ Synchronously invalidates one exact, case-sensitive `tag` in `store`.
 
 - Returns `true` once the new generation is written to RocksDB's `tag_gen` memtable and published to all readers.
 - Returns `false` on invalid arguments, a full purge queue, exhausted IDs, or a pre-write error.
-- If RocksDB returns a write error, Hogan fences cached service, marks the stop unclean, and exits the child for manager replacement without acknowledging the purge.
+- If RocksDB returns a write error, Hogan fences cached service and later purges, and marks the next start unclean without acknowledging the purge. The fence remains until the database reopens; repair storage and deliberately restart before returning the store to service. `hogan.reconcile()` does not clear it.
 
 Only acknowledge a purge to callers when `hogan.invalidate()` returns `true`.
 
@@ -70,11 +70,13 @@ See [What a successful purge means](disk-tags.md#what-a-successful-purge-means).
 BOOL hogan.ready(STRING store)
 ```
 
-Returns `false` when cached service for a tagged store is fenced (during `readiness=required` startup quarantine or after an uncertain write error), and `true` otherwise.
+Returns `false` when cached service for this tagged store is fenced (during `readiness=required` startup quarantine or after an uncertain write error), and `true` otherwise. It does not report aggregate child health.
 
 Use in `vcl_recv` (after your purge route) and `vcl_deliver` to return an explicit `503` or route to an authoritative origin. Reports local child state only.
 
 See [Serving VCL guards for `readiness=required`](tag-recovery.md#serving-vcl-guards-for-readinessrequired).
+
+Readiness does not include `hogan.stopping()`; monitoring during drain must check stopping separately.
 
 ## `hogan.incarnation()`
 

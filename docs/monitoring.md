@@ -69,7 +69,7 @@ See [Object and disk limits](storage-limits.md).
 |---|---|
 | `c_tag_save`, `c_tag_reject`, `g_tag_reject_held` | Tagged objects saved, rejected at publication, and rejected non-Hogan objects still held for active requests. |
 | `c_tag_purge_complete`, `c_tag_purge_fail`, `c_tag_purge_refused`, `g_tag_purge_jobs` | Completed, failed, refused, and currently queued/active tag purges. Any rise in fail/refused means the caller must retry. |
-| `g_tag_uncertain`, `g_tag_startup_unready` | `1` if fenced by an ambiguous purge write (child normally exits right after) or waiting in `readiness=required` startup quarantine. |
+| `g_tag_uncertain`, `g_tag_startup_unready` | `1` if this store is fenced by an ambiguous purge write, or waiting in `readiness=required` startup quarantine. These are per-store signals, not whole-child health. |
 | `g_tag_history_high`, `g_tag_history_entries` | Highest recorded purge generation and estimated distinct purged tags retained in `tag_gen`. |
 | `g_tag_filter_bytes`, `c_tag_digests_checked`, `c_tag_filter_skip` | Fixed RAM filter size, tag digests checked, and checks resolved in RAM without touching RocksDB. |
 | `c_tag_gen_lookup`, `c_tag_gen_match`, `c_tag_gen_read_fail` | Exact `tag_gen` lookups after a filter miss, lookups that found a newer purge, and failed `tag_gen` reads (fails closed). |
@@ -83,4 +83,10 @@ See [Object and disk limits](storage-limits.md).
 
 Watch the tag-filter skip rate (`c_tag_filter_skip / c_tag_digests_checked`) together with the match rate (`c_tag_gen_match / c_tag_gen_lookup`). A falling skip rate with a low match rate means distinct purge churn is saturating the filter; raise `tag_filter=`.
 
-After a purge write error, `g_tag_uncertain` may vanish before monitoring polls because the child exits immediately. Alert on child error logs, Vinyl's `MGT.child_exit` / `MGT.child_start`, and `g_unclean_wipe=1` on the replacement child. See [Tag recovery and production rollout](tag-recovery.md).
+Alert when `g_tag_uncertain=1`, retain failed invalidations, and remove traffic that depends on that store while storage is investigated. Query native fields with `vinylstat -n INSTANCE -1 -f 'HOGAN.*'`; use `vinyladm -n INSTANCE status` to establish whether the child is running. A missing field, failed collection, or stopped child is unknown or unhealthy, never a healthy zero.
+
+With the pinned Vinyl tool, `vinylstat` can exit successfully and print retained `HOGAN.*` fields after the manager reports the child stopped, including its last uncertainty and unclean values. Check manager state as well as the fields: successful collection is not proof that a live child is healthy.
+
+Ensure the existing collector includes the `HOGAN.<store>.*` namespace. A collector limited to `MAIN.*` or `MGT.*` misses this store-level fence. Do not wire uncertainty or `hogan.ready()` to a liveness-triggered restart: a fenced child is deliberately live, and a restart loop can repeatedly wipe it.
+
+The uncertainty gauge remains set for the lifetime of a fenced child. If it clears without deliberate recovery, check the child identity, `MGT.child_start`, and `g_unclean_wipe`: a crash can cause Vinyl's ordinary supervision to replace the child and empty the store. `g_unclean=1` alone means that the next start will wipe; it does not mean the current store is fenced or unready. See [Tag recovery and production rollout](tag-recovery.md).

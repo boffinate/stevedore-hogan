@@ -801,7 +801,6 @@ struct hogan_sc {
 	char	*test_tag_gen_fail;
 	char	*test_tag_gen_ambiguous;
 	char	*test_tag_gen_gate;
-	unsigned test_tag_no_restart;
 	char	*test_tag_pending_probe;
 	unsigned test_tag_pending_one_bucket;
 	uint64_t test_tag_read_fail;

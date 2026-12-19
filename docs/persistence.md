@@ -66,7 +66,7 @@ If an ordinary RocksDB batch write fails:
 - Hogan does not reopen RocksDB automatically during a run. At shutdown, each pending batch gets one final attempt before being abandoned (marking the stop unclean).
 - Failed background flushes or compactions increment `c_rocksdb_bg_errors` and log the RocksDB `LOG` path.
 
-A failed tag-purge write does **not** retry; it fences the store and exits the child for manager replacement. See [Recovering from a purge write error](tag-recovery.md#recovering-from-a-purge-write-error).
+A failed tag-purge write does **not** retry. It fences the store and leaves the child running with an unclean marker after the returned error; an ordinary later crash remains subject to Vinyl's normal restart policy. Repair storage and deliberately restart before returning the store to service. See [Recovering from a purge write error](tag-recovery.md#recovering-from-a-purge-write-error).
 
 ## Restart and sizing `startup_timeout`
 

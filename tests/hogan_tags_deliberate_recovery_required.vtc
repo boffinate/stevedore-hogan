@@ -1,7 +1,7 @@
-vtest "hogan: automatic replacement keeps required readiness quarantined"
+vtest "hogan: deliberate recovery keeps required readiness quarantined"
 
 # A retained reconciliation literal identifies only the child that accepted
-# it. After an ambiguous history result replaces that child, the replacement
+# it. After an ambiguous history result fences that child, a deliberate restart
 # must stay unavailable until a controller observes and reconciles its new
 # incarnation, even though its empty store can refill safely.
 
@@ -66,7 +66,6 @@ vinyl v1 -cliok "vcl.load ready ${tmpdir}/ready.vcl"
 vinyl v1 -cliok "vcl.use ready"
 vinyl v1 -expect HOGAN.hogan.g_tag_startup_unready == 0
 vinyl v1 -cliok "param.set auto_restart on"
-
 client cfill {
 	txreq -url "/tagged"
 	rxresp
@@ -83,35 +82,37 @@ shell {
 }
 shell {touch ${tmpdir}/ambiguous}
 client cpurge {
-	timeout 10
 	txreq -req PURGE -url "/tagged" -hdr "X-Purge-Tag: foo"
-	expect_close
+	rxresp
+	expect resp.status == 503
 } -run
 
+# The live child remains fenced even though ordinary crash restart stays on.
 shell {
 	old=$(cat ${tmpdir}/old-child)
-	for i in $(seq 1 100); do
-		set -- $(pgrep -P ${v1_pid} 2>/dev/null || true)
-		if test "$#" = 1 && test "$1" != "$old"; then
-			printf '%s\n' "$1" > ${tmpdir}/new-child
-			exit 0
-		fi
-		sleep 0.1
-	done
-	echo "manager did not replace child $old" >&2
-	exit 1
+	set -- $(pgrep -P ${v1_pid})
+	test "$#" = 1 && test "$1" = "$old"
 }
-shell {
-	test "$(cat ${tmpdir}/new-child)" != "$(cat ${tmpdir}/old-child)"
-}
+vinyl v1 -expect MGT.child_start == 1
+vinyl v1 -expect HOGAN.hogan.g_tag_uncertain == 1
+vinyl v1 -cliok "vcl.load fenced ${tmpdir}/ready.vcl"
+shell {vinyllog -n ${v1_name} -d -g raw -i VCL_Log | grep -q HoganTokenRefused}
+shell {rm ${tmpdir}/ambiguous}
+vinyl v1 -stop
+shell {test -f ${tmpdir}/hogan.db/hogan.open}
+vinyl v1 -start
 vinyl v1 -expect MGT.child_start == 2
-vinyl v1 -cliexpect "running" "status"
-vinyl v1 -expect HOGAN.hogan.g_loaded == 1
 vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 1
 vinyl v1 -expect HOGAN.hogan.c_restored == 0
 vinyl v1 -expect HOGAN.hogan.g_tag_startup_unready == 1
 
-# The active VCL's retained literal was refused during replacement, so even
+client creplay {
+	txreq -req PURGE -url "/tagged" -hdr "X-Purge-Tag: foo"
+	rxresp
+	expect resp.status == 200
+} -run
+
+# The active VCL's retained literal belongs to the stopped child, so even
 # an empty store cannot serve until the controller completes a new handoff.
 client cunready {
 	txreq -url "/tagged"
@@ -119,7 +120,7 @@ client cunready {
 	expect resp.status == 503
 } -run
 
-# Observe the replacement token and load a different literal after the
+# Observe the new token and load a different literal after the
 # controller's empty-store handoff. The fresh response then becomes a hit.
 vinyl v1 -cliok "vcl.load probe2 ${tmpdir}/probe.vcl"
 shell {vinyllog -n ${v1_name} -d -g raw -i VCL_Log | sed -n 's/.*HoganIncarnation://p' | tail -1 >${tmpdir}/token2; test $(wc -c <${tmpdir}/token2) = 33}
@@ -145,4 +146,4 @@ server s1 -wait
 vinyl v1 -expect MAIN.backend_req == 1
 vinyl v1 -expect HOGAN.hogan.c_persist == 1
 vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expectexit 0x20
+vinyl v1 -expectexit 0x0

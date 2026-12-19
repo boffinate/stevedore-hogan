@@ -83,7 +83,7 @@ You then invalidate a tag through the authorised `PURGE` route in `vcl/hogan_tag
 curl -X PURGE -H 'X-Purge-Tag: product-123' http://127.0.0.1/
 ```
 
-See [Tag invalidation](docs/disk-tags.md) for the full setup and [Tag recovery](docs/tag-recovery.md) if you need startup quarantine and purge replay in production.
+See [Tag invalidation](docs/disk-tags.md) for the full setup and [Tag recovery](docs/tag-recovery.md) for startup quarantine, purge replay, and deliberate recovery from an uncertain purge write.
 
 ## Common options
 
