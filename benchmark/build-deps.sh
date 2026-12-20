@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Runs inside the image build, from the tarballs in /src/tarballs: Vinyl
-# without patches, Slash with the Fellow patch stack from the cachetag
-# tarball, and xkey from varnish-modules with the cachetag benchmark's
-# compatibility header. cachetag itself is not built. Every compile runs with
+# without patches, unpatched Slash, and xkey from varnish-modules with the cachetag benchmark's
+# compatibility header, plus the production cachetag VMOD. Every compile runs with
 # V=1 so that build-image.sh can check the flags of every measured binary.
 set -euxo pipefail
 CF="-O2 -g -fno-omit-frame-pointer"
@@ -24,8 +23,7 @@ export PATH=/opt/vinyl/sbin:/opt/vinyl/bin:$PATH
 export PKG_CONFIG_PATH=/opt/vinyl/lib/pkgconfig
 export LD_LIBRARY_PATH=/opt/vinyl/lib
 
-for p in cachetag/patches/fellow/*.patch; do patch -d slash -p1 < "$p"; done
-(cd cachetag/patches/fellow && sha256sum *.patch) > /opt/fellow-patches.sha256
+printf 'none (upstream Slash)\n' > /opt/fellow-patches.sha256
 (cd slash && mkdir -p m4 && cp ../vinyl/m4/ax_*.m4 m4/ && cat > m4/ax_execinfo.m4 <<'EOF'
 AC_DEFUN([AX_EXECINFO], [
 	AC_CHECK_HEADERS([execinfo.h])
@@ -70,3 +68,10 @@ mkdir -p /opt/fellow /opt/xkey
 cp slash/src/.libs/libvmod_slash.so /opt/fellow/
 cp "$xk/libvmod_xkey.so" /opt/xkey/
 sha256sum /opt/vinyl/sbin/vinyld /opt/vinyl/lib/libvinylapi.so.3 /opt/fellow/libvmod_slash.so /opt/xkey/libvmod_xkey.so > /opt/deps-binaries.sha256
+
+cd /src/cachetag
+CFLAGS="$CF" ./bootstrap --prefix=/opt/vinyl --with-vcache=vinyl --disable-demo-diagnostics --disable-test-hooks
+make -j"$(nproc)" V=1
+mkdir -p /opt/cachetag
+cp src/.libs/libvmod_cachetag.so /opt/cachetag/
+sha256sum /opt/cachetag/libvmod_cachetag.so >> /opt/deps-binaries.sha256

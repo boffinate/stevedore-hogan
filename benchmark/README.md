@@ -14,7 +14,7 @@ The harness is built for a dedicated Linux benchmark host with at least 12 CPUs 
 | `make-sources.sh` | host | Packs the third-party tarballs from local checkouts into a sources directory and checks them. |
 | `check-sources.sh` | host | Checks a sources directory against `sources.lock` and RocksDB against a `rocksdb.pin`. |
 | `build-image.sh` | host | Builds the image from a Hogan commit and the sources, then checks it and removes it if a check fails. |
-| `Dockerfile`, `build-deps.sh`, `build-hogan.sh` | image build | Build Vinyl, Fellow and xkey, then RocksDB and Hogan, then the driver. |
+| `Dockerfile`, `build-deps.sh`, `build-hogan.sh` | image build | Build Vinyl, upstream Fellow, xkey and cachetag, then RocksDB and Hogan, then the driver. |
 | `inspect-static.sh` | image | Checks that `libhogan.so` links RocksDB statically and exports what it should. |
 | `run.sh` | host | One run: starts the containers, runs `run.py`, stops the cache cleanly, collects evidence, cleans up, runs `analyze.py`. |
 | `campaign.sh` | host | Runs a list of runs one after another, stopping on failure, drift or a busy host. |
@@ -41,8 +41,8 @@ The image is built from tarballs only, and nothing is fetched while it builds: a
 | Source | Tarball | Why |
 | --- | --- | --- |
 | Vinyl `8b4fcbe36dc0` with vtest2 `075be0599d36` | `vinyl-8b4fcbe36-vtest2-075be05.tar.gz` | The Vinyl Hogan is built and tested against (`VINYL_COMMIT` in `scripts/docker-test.sh`). Built without patches. |
-| Slash `5c934c90d670` | `slash-5c934c9.tar.gz` | Fellow storage. Pairs with that Vinyl; the whole Fellow patch stack applies. |
-| libvmod-cachetag `b8b0cedc9226` | `cachetag-b8b0ced.tar.gz` | Supplies the Fellow patch stack (`patches/fellow/`) and the xkey compatibility header. Cachetag itself is not built. |
+| Slash `5c934c90d670` | `slash-5c934c9.tar.gz` | Upstream Fellow storage, without the local cachetag/shutdown patch stack. |
+| libvmod-cachetag 1.0.4 `120441fc70c9` | `cachetag-120441f.tar.gz` | Production cachetag VMOD and the xkey compatibility header. |
 | varnish-modules `7abe0e2a59a6` | `varnish-modules-7abe0e2.tar.gz` | xkey. Only `vmod_xkey.c` and its `.vcc` and `.vsc` are built. |
 | RocksDB 11.14.0 | `rocksdb-11.14.0.tar.gz` | The release in `rocksdb.pin`; Hogan links it statically. |
 
@@ -80,7 +80,7 @@ Vinyl, Fellow, xkey and RocksDB build in layers before the Hogan layer, so a sec
 - no compile line of Vinyl, Fellow, xkey or Hogan has `-O0`, `-fno-inline`, `-fstack-protector-all` or `-DDEBUG` (Slash's witness libraries, test drivers and log tool, which the image does not install, are exempt);
 - without `--debug`, no line has `-DHOGAN_DEBUG`; with it, every Hogan object has it and nothing else does;
 - every RocksDB compile line has `-DNDEBUG`;
-- `libhogan.so` passes `scripts/check-build.sh`, exports the seven `hogan_tag_` functions, needs no shared RocksDB, and the image has no RocksDB package.
+- `libhogan.so` passes `scripts/check-build.sh`, exports the `hogan_tag_` functions declared in that build’s source map, needs no shared RocksDB, and the image has no RocksDB package.
 
 Evidence goes to `.work/benchmark/images/<tag>/` (or `$BENCH_IMAGES`): the compile log, the lines each check found, package versions, binary hashes, linkage and the image id.
 
@@ -91,7 +91,7 @@ One run:
 ```sh
 benchmark/run.sh <run name> <image> <configuration> [run.py arguments]
 benchmark/run.sh smoke-hogan hogan-bench:a hogan --type smoke --objects 20000
-benchmark/run.sh purge-c50-fellow hogan-bench:a fellow-xkey --type purge --coverage c50
+benchmark/run.sh reads-fellow hogan-bench:a fellow --type reads
 ```
 
 A campaign is a list of such lines, run one after another:
@@ -127,7 +127,7 @@ Only one run may use a host at a time; `run.sh` refuses to start if its ports ar
 
 The default CPU sets are those of a 12-CPU host: the cache gets eight CPUs, the load two cores with their hyperthreads. If a set names a CPU the Docker host does not have, `run.sh` does not narrow it or fail: it runs that container unpinned and writes `cpu_pinning=not honoured: ...` with the reason in `run.txt`, and `analyze.py` repeats it at the top of every table. When the two sets overlap, both containers stay pinned and the record says `not honoured`, naming the shared CPUs. `run.txt` also records the CPU sets the containers actually got. Such a run checks that things work; it is not a measurement. On a laptop, give sets it has, for example `CACHE_CPUS=0-5 LOAD_CPUS=6-9`.
 
-## The four configurations
+## Configurations
 
 Every configuration runs the same Vinyl binary with `-p debug=none -p auto_restart=off -p thread_pools=2 -p thread_pool_min=300 -p thread_queue_limit=1024` (`thread_pool_max` stays at its default of 5,000 per pool, so a store stall shows as latency rather than dropped sessions), a tmpfs workdir, TTL 24 h, grace 0 and keep 0. `vcl_backend_response` stores only a 200; any other status is abandoned and the client gets a 503, so a refused fetch cannot leave a cached error behind that would restore the object count of a lost object. `vcl_deliver` removes the `xkey` header.
 
@@ -135,6 +135,8 @@ Every configuration runs the same Vinyl binary with `-p debug=none -p auto_resta
 | --- | --- | --- | --- | --- |
 | `malloc-xkey` | `-s malloc=malloc,<size>` | xkey | `32G` | `MALLOC_SIZE` |
 | `fellow-xkey` | `-E libvmod_slash.so -s fellow=fellow,/store/fellow.stv,<dsk>,<mem>,<hint>` | xkey | `192g`, `1g`, `16384` | `FELLOW_DSK`, `FELLOW_MEM`, `FELLOW_OBJSIZE_HINT` |
+| `malloc-cachetag` | `-s malloc=malloc,<size>` | cachetag, direct representation | `32G` | `MALLOC_SIZE` |
+| `fellow` | Same storage as `fellow-xkey` | none | `192g`, `1g`, `16384` | `FELLOW_DSK`, `FELLOW_MEM`, `FELLOW_OBJSIZE_HINT` |
 | `hogan` | `-E libhogan.so -s hogan=hogan,/store/hogan,<RAM>,<options>,disk=<disk>,objects=<objects>` | Hogan's own | `512M`, `memtable=16M,blockcache=512M,sst_index=partitioned,tags=xkey`, `192G`, `6000000` | `HOGAN_RAM`, `HOGAN_OPTIONS`, `HOGAN_DISK`, `HOGAN_OBJECTS` |
 | `malloc` | `-s malloc=malloc,<size>` | none | `32G` | `MALLOC_SIZE` |
 
@@ -286,3 +288,46 @@ python3 benchmark/analyze.py --builds <A runs>... -- <B runs>...  # two builds
 ## Other tools in this repository
 
 `scripts/docker-test.sh` and the other `scripts/docker-*.sh` are the regression suites: run them for every change. `scripts/docker-mixed-load.sh` is a quick closed-loop exercise of reads, inserts and purges against a debug or production build in the test image, for seeing that a change behaves under load in a minute or two; it checks responses but measures nothing carefully. The [qualification tools](../qualification/README.md) check specific behaviour (gzip, capacity pressure, recovery from an empty store) without performance claims. Use this harness when a number matters: RAM per object, latency, CPU per request, purge cost or restart time, compared across builds or against Vinyl's own storage.
+
+## Operator comparison
+
+`comparison.list` reruns the 15 KB capacity/read comparison, with `fellow` selecting upstream Fellow without xkey. Tag-purge tests apply to `malloc-xkey`, `malloc-cachetag` and `hogan`; requesting them for an untagged configuration fails. `--url-purge` on a `reads` run replaces each group purge with ten native URL purges and checks the same freshness and exact-refetch invariants. Its group acknowledgement covers all ten serial URL requests. `--mix-rates 0` omits replacement mixes.
+
+`--type lifecycle` fills and verifies, drains, times a clean stop and restart to HTTP readiness, then audits every retained key with origin fetches refused for disk stores. For malloc it refills the empty cache and verifies that the origin fetched every key once. Readiness is distinct from the subsequent audit/refill time, and the audit is a full shuffled read, not a restore counter. These runs test clean maintenance restarts, not power loss.
+
+The comparison also includes 1 KB and 128 KB body sensitivity cohorts. Their populations differ from the main cohort; read `comparison.list` before interpreting them. Every Fellow run saves its open io_uring descriptors in `cache-evidence/io-uring-fds.txt` and fails its runtime check if none exist, in addition to requiring liburing at build time.
+
+The campaign retains both `malloc-xkey` and `malloc-cachetag` for choosing the Vinyl baseline. Cachetag is release 1.0.4, built without demo diagnostics or test hooks; the namespace uses `interning=false` and other defaults. Both receive the same four-tag header and native URL purge handling. Cachetag registers the backend header, checks freshness at hit and delivery, and accepts a tag purge only on return code -1. Its live membership count is checked after a synchronous publication probe outside measured phases. The three main read trials per RAM baseline report their observed spread; the disk configurations retain two trials.
+
+The published comparison uses xkey as the Vinyl baseline, which is also the plotting default. Both historical chart sets remain reproducible from the completed campaign:
+
+```sh
+benchmark/comparison-report.sh .work/benchmark/runs .work/comparison-cachetag cachetag
+benchmark/comparison-report.sh .work/benchmark/runs .work/comparison-xkey xkey
+```
+
+Both sets label the selected RAM setup `Vinyl`; their reports retain the separate xkey/cachetag selection table. The comparison data is preserved in `libvmod-cachetag/docs/20261220_1032_report_xkey-comparison.md` in the sibling checkout. The plotting wrapper installs matplotlib only inside its disposable Docker image.
+
+### Comparing memory allocations
+
+`memory-report.py` compares two trials each of untagged Fellow and three Hogan allocations at four million 15,000-byte objects. It pairs RAM measured during the 64-client read window with that window's throughput, and also reports after-fill RAM, sampled maximum RAM, paced latency, CPU and device reads. Fellow's unsupported tag mix remains absent. All eight runs must pass and share an image and workload.
+
+On an idle benchmark host, use the same production image for these Bash commands. Each run starts with an empty store:
+
+```bash
+image=hogan-bench:memory-tuning
+common=(--type reads --objects 4000000 --hot 20000 --rates 30000
+        --mix-rates 50 --mix-seconds 30 --sweep-seconds 30 --settle 10 --closed-seconds 30)
+for trial in 1 2; do
+  HOGAN_RAM=512M HOGAN_OPTIONS=memtable=16M,blockcache=512M,sst_index=partitioned,tags=xkey \
+    bash benchmark/run.sh "baseline-$trial" "$image" hogan "${common[@]}"
+  HOGAN_RAM=320M HOGAN_OPTIONS=memtable=16M,blockcache=64M,sst_index=partitioned,tags=xkey \
+    bash benchmark/run.sh "lean-$trial" "$image" hogan "${common[@]}"
+  HOGAN_RAM=320M HOGAN_OPTIONS=memtable=16M,blockcache=512M,sst_index=partitioned,tags=xkey \
+    bash benchmark/run.sh "rebalance-$trial" "$image" hogan "${common[@]}"
+  bash benchmark/run.sh "fellow-$trial" "$image" fellow "${common[@]}"
+done
+benchmark/comparison-report.sh "$RUNS_ROOT" .work/memory-comparison memory
+```
+
+The Hogan labels on the RAM/throughput chart give body/header and RocksDB block-cache limits in MiB. They are budgets for those components, not process memory limits. Whiskers show the two-trial range, rather than a confidence interval or maximum-capacity claim.

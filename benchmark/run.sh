@@ -5,7 +5,7 @@
 # (origin, driver, sampler, run.py) from the image, runs run.py, collects
 # logs and store evidence, stops the cache cleanly, removes both containers,
 # the workdir volume and the store (also after a failure), then runs
-# analyze.py. The configuration is malloc-xkey, fellow-xkey, hogan or malloc.
+# analyze.py. The configuration is malloc-xkey, malloc-cachetag, fellow-xkey, fellow, hogan or malloc.
 #
 # Exit code: run.py's (0 passed, 3 a check failed), 2 if the run could not
 # start, 4 if the cache did not stop cleanly, 6 if the cache had mapped a
@@ -33,7 +33,7 @@
 #
 # Storage, per configuration:
 #   malloc-xkey, malloc  MALLOC_SIZE [32G]
-#   fellow-xkey          FELLOW_DSK [192g] FELLOW_MEM [1g] FELLOW_OBJSIZE_HINT [16384]
+#   fellow-xkey, fellow  FELLOW_DSK [192g] FELLOW_MEM [1g] FELLOW_OBJSIZE_HINT [16384]
 #   hogan                HOGAN_RAM [512M]
 #                        HOGAN_OPTIONS [memtable=16M,blockcache=512M,sst_index=partitioned,tags=xkey]
 #                        HOGAN_DISK [192G] HOGAN_OBJECTS [6000000]
@@ -45,7 +45,7 @@ repo=$(cd "$here/.." && pwd)
 D=${DOCKER:-docker}
 die() { echo "run.sh: $*" >&2; exit 2; }
 [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || die "a run name is letters, digits, '.', '_' and '-'"
-case "$config" in malloc-xkey|fellow-xkey|hogan|malloc) ;; *) die "configuration must be malloc-xkey, fellow-xkey, hogan or malloc" ;; esac
+case "$config" in malloc-xkey|malloc-cachetag|fellow-xkey|fellow|hogan|malloc) ;; *) die "configuration must be malloc-xkey, malloc-cachetag, fellow-xkey, fellow, hogan or malloc" ;; esac
 RUNS_ROOT=${RUNS_ROOT:-$repo/.work/benchmark/runs}
 STORE_ROOT=${STORE_ROOT:-$repo/.work/benchmark/store}
 CACHE_CPUS=${CACHE_CPUS:-0-3,6-9}
@@ -60,8 +60,8 @@ FRESHNESS_CHECK=${FRESHNESS_CHECK:-1}
 
 storage=()
 case "$config" in
-malloc-xkey|malloc) storage=(MALLOC_SIZE="${MALLOC_SIZE:-32G}") ;;
-fellow-xkey) storage=(FELLOW_DSK="${FELLOW_DSK:-192g}" FELLOW_MEM="${FELLOW_MEM:-1g}" FELLOW_OBJSIZE_HINT="${FELLOW_OBJSIZE_HINT:-16384}") ;;
+malloc-xkey|malloc-cachetag|malloc) storage=(MALLOC_SIZE="${MALLOC_SIZE:-32G}") ;;
+fellow-xkey|fellow) storage=(FELLOW_DSK="${FELLOW_DSK:-192g}" FELLOW_MEM="${FELLOW_MEM:-1g}" FELLOW_OBJSIZE_HINT="${FELLOW_OBJSIZE_HINT:-16384}") ;;
 hogan)
     hogan_opts="${HOGAN_OPTIONS-memtable=16M,blockcache=512M,sst_index=partitioned,tags=xkey}"
     hogan_objs="${HOGAN_OBJECTS-6000000}"
@@ -85,7 +85,7 @@ hogan)
     ;;
 esac
 restart=0 vparams=cli_timeout=600
-if [[ " $* " == *" --type restart "* || " $* " == *" --type=restart "* ]]; then
+if [[ " $* " == *" --type restart "* || " $* " == *" --type=restart "* || " $* " == *" --type lifecycle "* || " $* " == *" --type=lifecycle "* ]]; then
     restart=1 vparams+=,startup_timeout=3600
 fi
 [[ -n "${VINYLD_PARAMS:-}" ]] && vparams+=",$VINYLD_PARAMS"
@@ -232,9 +232,21 @@ echo "run_exit=$rc" >> "$run/run.txt"
 $D exec $cache sh -c 'for p in $(pgrep -x cache-main) $(pgrep -x vinyld); do echo "pid $p $(cat /proc/$p/comm)"; done
     for f in $(cat /proc/[0-9]*/maps 2>/dev/null | awk "\$6 ~ /^\// {print \$6}" | sort -u); do echo "$(sha256sum "$f" | cut -d" " -f1) $f"; done
     echo "--- image"; cat /opt/binaries.sha256' > "$run/cache-evidence/mapped-libraries.txt" 2>&1
+# Compile-time support alone does not establish successful runtime setup.
+if [[ "$config" == fellow* ]]; then
+    $D exec $cache sh -c 'for p in $(pgrep -x cache-main); do ls -l /proc/$p/fd; done' > "$run/cache-evidence/io-uring-fds.txt"
+    if ! grep -q 'anon_inode:\[io_uring\]' "$run/cache-evidence/io-uring-fds.txt"; then
+        echo 'io_uring_check=failed' >> "$run/run.txt"
+        [[ "$rc" == 0 ]] && rc=6
+    else
+        echo 'io_uring_check=ok' >> "$run/run.txt"
+    fi
+fi
 case "$config" in
 malloc-xkey) need="libvmod_xkey.so" ;;
+malloc-cachetag) need="libvmod_cachetag.so" ;;
 fellow-xkey) need="libvmod_slash.so libvmod_xkey.so" ;;
+fellow) need="libvmod_slash.so" ;;
 hogan) need="libhogan.so libvmod_hogan.so" ;;
 malloc) need="" ;;
 esac
@@ -270,9 +282,9 @@ if [[ "$stop_line" != *stop_command_exit=0* || "$stop_line" != *manager_gone=yes
 helper 'du -sb /store | cut -f1' 2>/dev/null | sed 's/^/store_apparent_bytes_at_end=/' >> "$run/run.txt"
 trap - EXIT
 cleanup
+echo "final_exit=$rc" >> "$run/run.txt"
 $D run --rm --label ai.ephemeral=true --network none -m "$ANALYZE_MEMORY" -v "$run:/out" --entrypoint python3 "$IMAGE" /opt/harness/analyze.py /out \
     > "$run/analyze.log" 2>&1 || echo "analyze failed; see $run/analyze.log" >&2
 $D run --rm --label ai.ephemeral=true --network none -v "$run:/out" --entrypoint chown "$IMAGE" -R "$owner" /out
 date -u +finished=%FT%TZ >> "$run/run.txt"
-echo "final_exit=$rc" >> "$run/run.txt"
 exit "$rc"

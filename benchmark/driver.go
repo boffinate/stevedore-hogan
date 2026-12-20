@@ -91,6 +91,7 @@ var (
 	idsOut        = flag.String("ids-out", "", "layout: write the hot set ids, one per line")
 	purgeTimeout  = flag.Duration("purge-timeout", 600*time.Second, "time a purge may take, retries included")
 	reqTimeout    = flag.Duration("req-timeout", 60*time.Second, "time a GET may take")
+	urlPurge      = flag.Bool("url-purge", false, "replace group tag invalidation with ten native URL purges")
 	purgeTags     = flag.String("tags", "", "purge: comma-separated tags, purged one after another; then each affected key is read once")
 	fault         = flag.String("fault", "", "skip-purge: record purges as acknowledged without sending them (negative control)")
 	allowXkey     = flag.Bool("allow-xkey", false, "accept an xkey response header (requests sent straight to the origin)")
@@ -908,10 +909,23 @@ func bump(tag string) uint64 {
 	return v
 }
 
-// purgeVersion sends the purge for a tag whose version was already
-// advanced to v.
+// A URL group keeps one acknowledgement so its refill checks use the same
+// version boundary as a tag purge, after all ten native purges succeed.
 func (h *hconn) purgeVersion(tag string, v uint64, expect int, r *rec) {
-	req := []byte("PURGE / HTTP/1.1\r\nHost: bench\r\nX-Purge-Tag: " + tag + "\r\n\r\n")
+	requests := [][]byte{[]byte("PURGE / HTTP/1.1\r\nHost: bench\r\nX-Purge-Tag: " + tag + "\r\n\r\n")}
+	if *urlPurge {
+		if !strings.HasPrefix(tag, "g") {
+			panic("URL purge requires a group tag")
+		}
+		group, err := strconv.Atoi(tag[1:])
+		if err != nil {
+			panic(err)
+		}
+		requests = nil
+		for id := group * 10; id < group*10+10; id++ {
+			requests = append(requests, []byte(fmt.Sprintf("PURGE /o/%08d HTTP/1.1\r\nHost: bench\r\nX-Purge-URL: 1\r\n\r\n", id)))
+		}
+	}
 	r.sent = time.Now().UnixNano()
 	deadline := time.Now().Add(*purgeTimeout)
 	var rp reply
@@ -919,14 +933,19 @@ func (h *hconn) purgeVersion(tag string, v uint64, expect int, r *rec) {
 	if *fault == "skip-purge" {
 		rp.status = 200
 	} else {
-		for {
-			rp, err = h.do(req, time.Until(deadline))
-			if err != nil || rp.status != 503 || time.Now().Add(100*time.Millisecond).After(deadline) {
+		for _, req := range requests {
+			for {
+				rp, err = h.do(req, time.Until(deadline))
+				if err != nil || rp.status != 503 || time.Now().Add(100*time.Millisecond).After(deadline) {
+					break
+				}
+				r.retries++
+				C.purgeRetries.Add(1)
+				time.Sleep(100 * time.Millisecond)
+			}
+			if err != nil || rp.status != 200 {
 				break
 			}
-			r.retries++
-			C.purgeRetries.Add(1)
-			time.Sleep(100 * time.Millisecond)
 		}
 	}
 	r.done = time.Now().UnixNano()

@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
-# Prints the runtime VCL for CONFIG. Everything except the tag imports, the
-# purge call and Hogan's freshness checks is the same text for every
-# configuration. The origin's xkey header stays on the stored object (xkey
-# and Hogan both read it from there) and is removed only on delivery.
+# Prints the runtime VCL for CONFIG. Tag registration and freshness follow
+# each module's production API. The origin's xkey header stays on the stored
+# object so every configuration stores the same header bytes; delivery strips it.
 set -euo pipefail
-: "${CONFIG:?malloc-xkey, fellow-xkey, hogan or malloc}"
+: "${CONFIG:?malloc-xkey, malloc-cachetag, fellow-xkey, fellow, hogan or malloc}"
 : "${ORIGIN_PORT:?}"
-imports= init= fetch= purge= hit= deliver= refresh= extra=
+imports= init= fetch= purge= hit= deliver= refresh= extra= register=
 xkey_purge='        set req.http.X-Purged = xkey.purge(req.http.X-Purge-Tag);
         return (synth(200));'
 case "$CONFIG" in
@@ -17,10 +16,28 @@ malloc-xkey)
     if (req.http.X-Purged) { set resp.http.X-Purged = req.http.X-Purged; }
 }'
     ;;
-fellow-xkey)
+malloc-cachetag)
+    imports='import cachetag from "/opt/cachetag/libvmod_cachetag.so";'
+    init='sub vcl_init { new tags = cachetag.namespace("bench", interning = false); }'
+    register='    tags.add_header(beresp.http.xkey);'
+    purge='        if (tags.purge_header(req.http.X-Purge-Tag) != -1) { return (synth(503)); }
+        return (synth(200));'
+    hit='    if (tags.stale()) { return (restart); }'
+    deliver="$hit"
+    extra='    if (req.restarts == 4) { return (pass); }
+    if (req.url == "/__cachetag_sync") {
+        set req.http.X-Sync = tags.objects();
+        return (synth(204));
+    }'
+    ;;
+fellow-xkey|fellow)
     imports='import xkey from "/opt/xkey/libvmod_xkey.so";
 import slash from "/opt/fellow/libvmod_slash.so";'
     purge="$xkey_purge"
+    if [[ "$CONFIG" == fellow ]]; then
+        imports='import slash from "/opt/fellow/libvmod_slash.so";'
+        purge='        return (synth(501));'
+    fi
     # Read-only: Fellow's effective tuning, for the record of what ran.
     extra='    if (req.url == "/__fellow_tuning") { return (synth(201)); }'
     init='sub vcl_synth {
@@ -53,12 +70,15 @@ malloc)
     ;;
 *) echo "unknown CONFIG $CONFIG" >&2; exit 2 ;;
 esac
+# VCC resolves namespace objects before compiling handlers that refer to them.
 cat <<EOF
 vcl 4.1;
 $imports
 backend origin { .host = "127.0.0.1"; .port = "$ORIGIN_PORT"; }
+$init
 sub vcl_recv {
     if (req.url == "/__ready") { return (synth(200)); }
+    if (req.method == "PURGE" && req.http.X-Purge-URL == "1") { return (purge); }
     if (req.method == "PURGE") {
 $purge
     }
@@ -72,6 +92,7 @@ sub vcl_backend_response {
     # back an objcore for a lost object and hide the loss from the
     # inventory check; abandoning it sends the client a 503 instead.
     if (beresp.status != 200) { return (abandon); }
+$register
     set beresp.ttl = 24h;
     set beresp.grace = 0s;
     set beresp.keep = 0s;
@@ -86,5 +107,4 @@ sub vcl_deliver {
 $deliver
     unset resp.http.xkey;
 }
-$init
 EOF

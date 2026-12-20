@@ -14,7 +14,7 @@
 # cgroup; from start 2 on, HOGAN_OBJECTS_LATER, when set, replaces
 # HOGAN_OBJECTS.
 set -euo pipefail
-: "${CONFIG:?malloc-xkey, fellow-xkey, hogan or malloc}"
+: "${CONFIG:?malloc-xkey, malloc-cachetag, fellow-xkey, fellow, hogan or malloc}"
 : "${THREAD_POOLS:?}" "${THREAD_POOL_MIN:?}"
 : "${HTTP_PORT:?}" "${CLI_PORT:?}"
 export PATH=/opt/vinyl/sbin:/opt/vinyl/bin:$PATH
@@ -33,8 +33,8 @@ hogan_spec() { # objects= value -> the -s argument
     echo "$s"
 }
 case "$CONFIG" in
-malloc-xkey|malloc) storage=(-s "malloc=malloc,${MALLOC_SIZE:?}") ;;
-fellow-xkey)
+malloc-xkey|malloc-cachetag|malloc) storage=(-s "malloc=malloc,${MALLOC_SIZE:?}") ;;
+fellow-xkey|fellow)
     : "${FELLOW_DSK:?}" "${FELLOW_MEM:?}" "${FELLOW_OBJSIZE_HINT:?}"
     storage=(-E /opt/fellow/libvmod_slash.so -s "fellow=fellow,/store/fellow.stv,$FELLOW_DSK,$FELLOW_MEM,$FELLOW_OBJSIZE_HINT")
     ;;

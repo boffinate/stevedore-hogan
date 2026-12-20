@@ -7,13 +7,13 @@
 # it again if a check fails:
 #
 #   - every tarball matches sources.lock, and RocksDB matches REF's rocksdb.pin;
-#   - no compile line of Vinyl, Fellow, xkey or Hogan has -O0, -fno-inline,
+#   - no compile line of Vinyl, Fellow, xkey, cachetag or Hogan has -O0, -fno-inline,
 #     -fstack-protector-all or -DDEBUG (Slash's witness libraries, test
 #     drivers and log tool, which the image does not install, are exempt);
 #   - without --debug no line has -DHOGAN_DEBUG; with --debug every Hogan
 #     object has it and nothing else does;
 #   - every RocksDB compile line has -DNDEBUG, libhogan.so links RocksDB
-#     statically, exports the hogan_tag_ functions and passes
+#     statically, exports the hogan_tag_ functions declared by that source and passes
 #     scripts/check-build.sh, and no RocksDB package is installed.
 #
 # The checkout must be clean (no change to a tracked file, nothing untracked
@@ -117,7 +117,7 @@ reject() {
 run() { $D run --rm --label ai.ephemeral=true --network none --entrypoint bash "$tag" -c "$1"; }
 run 'cat /opt/build-deps.log /opt/build-hogan.log' > "$ev/build.log"
 run 'cat /opt/build-info.txt; echo "--- binaries"; cat /opt/binaries.sha256; echo "--- sources"; cat /opt/deps-tarballs.sha256; echo "--- fellow patches"; cat /opt/fellow-patches.sha256; echo "--- packages"; cat /opt/build-packages.txt /opt/driver-version.txt; echo "--- driver and harness"; sha256sum /opt/bin/driver /opt/harness/*' > "$ev/image-contents.txt"
-run 'LD_LIBRARY_PATH=/opt/vinyl/lib ldd /opt/vinyl/sbin/vinyld /opt/hogan-static/libhogan.so /opt/hogan-static/libvmod_hogan.so /opt/fellow/libvmod_slash.so /opt/xkey/libvmod_xkey.so' > "$ev/linkage.txt"
+run 'LD_LIBRARY_PATH=/opt/vinyl/lib ldd /opt/vinyl/sbin/vinyld /opt/hogan-static/libhogan.so /opt/hogan-static/libvmod_hogan.so /opt/fellow/libvmod_slash.so /opt/xkey/libvmod_xkey.so /opt/cachetag/libvmod_cachetag.so' > "$ev/linkage.txt"
 $D image inspect "$base" "$tag" --format '{{.RepoTags}} {{.Id}} {{.Config.Labels}}' > "$ev/images.txt"
 
 grep -E '(^| )(gcc|cc|libtool: compile:)( |$)' "$ev/build.log" > "$ev/compile-lines.txt" || true
@@ -161,7 +161,7 @@ $D run --rm -i --label ai.ephemeral=true --network none --entrypoint bash "$tag"
 cat "$ev/static-inspection.txt"
 bad=()
 grep -qx 'check-build exit: 0' "$ev/static-inspection.txt" || bad+=("check-build.sh failed")
-grep -qx 'dynamic hogan_tag_ exports: 7' "$ev/static-inspection.txt" || bad+=("not seven hogan_tag_* exports")
+grep -qx 'dynamic hogan_tag_ exports match map: yes' "$ev/static-inspection.txt" || bad+=("hogan_tag_* exports do not match the source map")
 grep -qx 'NEEDED librocksdb: 0' "$ev/static-inspection.txt" || bad+=("libhogan.so needs a shared RocksDB")
 grep -qx 'rocksdb packages: 0' "$ev/static-inspection.txt" || bad+=("a RocksDB package is installed")
 grep -qx 'libsnappy1v5 installed: 1' "$ev/static-inspection.txt" || bad+=("libsnappy1v5 missing")

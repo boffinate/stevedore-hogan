@@ -19,6 +19,11 @@ echo "--- nm -D --defined-only"
 nm -D --defined-only "$lib"
 echo "dynamic defined symbols: $(nm -D --defined-only "$lib" | wc -l)"
 echo "dynamic hogan_tag_ exports: $(nm -D --defined-only "$lib" | awk '$3 ~ /^hogan_tag_/' | wc -l)"
+expected=$(awk '$1 ~ /^hogan_tag_.*;$/ {n++} END {print n+0}' "$src/src/libhogan.map")
+actual=$(nm -D --defined-only "$lib" | awk '$3 ~ /^hogan_tag_/ {n++} END {print n+0}')
+echo "expected dynamic hogan_tag_ exports: $expected"
+match=no; [[ "$actual" == "$expected" ]] && match=yes
+echo "dynamic hogan_tag_ exports match map: $match"
 echo "--- readelf -d NEEDED"
 readelf -d "$lib" | grep NEEDED
 echo "NEEDED librocksdb: $(readelf -d "$lib" | grep NEEDED | grep -c librocksdb)"

@@ -3,16 +3,17 @@
 # --cgroupns=host) while vinyld runs alone in the cache container. Starts the
 # origin and a one-second sampler, then the run type's steps. Writes
 # everything under /out; analyze.py turns that into summary.json. Run types:
-# smoke, sizing, reads, purge, calibration, ramcheck, restart, cold-purge, old-objects, reaper-load.
+# smoke, sizing, reads, purge, calibration, ramcheck, restart, lifecycle, cold-purge, old-objects, reaper-load.
 import argparse, concurrent.futures, json, os, pathlib, re, signal, socket, statistics, subprocess, sys, threading, time, traceback, urllib.request
 
-CONFIGS = ('malloc-xkey', 'fellow-xkey', 'hogan', 'malloc')
+CONFIGS = ('malloc-xkey', 'malloc-cachetag', 'fellow-xkey', 'fellow', 'hogan', 'malloc')
 p = argparse.ArgumentParser()
 p.add_argument('--config', required=True, choices=CONFIGS)
 p.add_argument('--second-restart-objects', type=int, help='restart run: after the read-back, stop cleanly and start once more with objects= set to this (run.sh passes it to the cache), and record that restore')
 p.add_argument('--hogan-objects', type=int, help='per-run HOGAN_OBJECTS override (extracted by run.sh and recorded here)')
 p.add_argument('--hogan-extra-options', default='', help='per-run comma-separated options appended to HOGAN_OPTIONS (extracted by run.sh and recorded here)')
-p.add_argument('--type', required=True, choices=['smoke', 'sizing', 'reads', 'purge', 'calibration', 'ramcheck', 'restart', 'cold-purge', 'old-objects', 'reaper-load'])
+p.add_argument('--type', required=True, choices=['smoke', 'sizing', 'reads', 'purge', 'calibration', 'ramcheck', 'restart', 'cold-purge', 'old-objects', 'reaper-load', 'lifecycle'])
+p.add_argument('--url-purge', action='store_true', help='replace each group tag purge with ten native URL purges')
 p.add_argument('--body-size', type=int, default=15000, help='body bytes of every object (driver -body-size)')
 p.add_argument('--extra-tags', type=int, default=0, help='append this many deterministic multi-scale unpurged tags per object')
 p.add_argument('--manager-pid', type=int, required=True, help="host PID of the cache container's first process, cache-entry.sh, which runs the vinyld manager as its child")
@@ -105,9 +106,12 @@ PAGE = os.sysconf('SC_PAGE_SIZE')
 GIB = 1 << 30
 XKEY = a.config in ('malloc-xkey', 'fellow-xkey')
 HOGAN = a.config == 'hogan'
-FELLOW = a.config == 'fellow-xkey'
-MALLOC = a.config in ('malloc-xkey', 'malloc')
-TAGS = a.config != 'malloc'
+FELLOW = a.config in ('fellow-xkey', 'fellow')
+MALLOC = a.config in ('malloc-xkey', 'malloc-cachetag', 'malloc')
+CACHETAG = a.config == 'malloc-cachetag'
+TAGS = a.config not in ('malloc', 'fellow')
+if a.url_purge and a.type != 'reads': p.error('--url-purge requires --type reads')
+if not TAGS and a.type in ('purge', 'ramcheck'): p.error('this configuration has no tag invalidation')
 if a.initial_slope_ram is None: a.initial_slope_ram = 17000 if MALLOC else 4096
 if a.initial_slope_disk is None: a.initial_slope_disk = 0 if MALLOC else 32768
 POP = max(int(x) for x in a.checkpoints.split(',')) if a.type == 'sizing' else (a.objects + a.new_objects if a.type == 'cold-purge' else a.objects)
@@ -232,7 +236,7 @@ def disk_free():
     s = os.statvfs('/store')
     return s.f_bavail*s.f_frsize
 
-KEEP = ('MAIN.', 'HOGAN.', 'FELLOW.', 'SLASH.', 'XKEY.', 'SMA.', 'BUDDY.')
+KEEP = ('MAIN.', 'HOGAN.', 'FELLOW.', 'SLASH.', 'XKEY.', 'CACHETAG.', 'SMA.', 'BUDDY.')
 def vstat(full=True, timeout=30):
     out = subprocess.run(['vinylstat', '-n', VSM, '-1', '-j'], capture_output=True, text=True, timeout=timeout)
     if out.returncode != 0:
@@ -326,7 +330,8 @@ def drv_cmd(label, action, opts):
            '-out', str(RAW/f'{label}.bin')]
     if HOT_LIMIT > 0: cmd += ['-hot-limit', str(HOT_LIMIT)]
     if a.extra_tags > 0: cmd += ['-extra-tags', str(a.extra_tags)]
-    if XKEY: cmd.append('-expect-purged')
+    if XKEY and not a.url_purge: cmd.append('-expect-purged')
+    if a.url_purge: cmd.append('-url-purge')
     for k, v in opts.items():
         if v is True: cmd.append('-'+k.replace('_', '-'))
         elif v is not None and v is not False: cmd += ['-'+k.replace('_', '-'), str(v)]
@@ -429,7 +434,12 @@ def drain(label, seconds=None, fixed=False):
     while True:
         v = vstat(False)
         busy = engine_busy(v)
-        same = last is not None and all(last.get(k) == v.get(k) for k in ('MAIN.n_objectcore', 'MAIN.n_object', 'MAIN.busy_wakeup', 'MAIN.backend_req'))
+        # Idle worker threads each reserve an objcore; reaping those threads
+        # must not masquerade as engine work after all objects are saved.
+        def live_counts(stats):
+            return (stats.get('MAIN.n_objectcore', 0)-stats.get('MAIN.threads', 0),
+                    stats.get('MAIN.n_object'), stats.get('MAIN.busy_wakeup'), stats.get('MAIN.backend_req'))
+        same = last is not None and live_counts(last) == live_counts(v)
         stable = stable+1 if (not busy and same) else 0
         last = v
         if stable >= 2 and first_quiet is None:
@@ -528,6 +538,17 @@ def inventory(label, n, v):
                   'c_late_disk_full', 'c_late_too_big', 'c_tag_purge_fail', 'c_tag_stale_read_fail', 'c_tag_stale_bad_record',
                   'g_write_failing'):
             checks[k] = (h(k), 0)
+    if CACHETAG:
+        # Publish an exact namespace snapshot outside the measured window;
+        # normal background publication can lag a mutating request.
+        urllib.request.urlopen(f'http://{CACHE}/__cachetag_sync', timeout=10).close()
+        cv = vstat(False)
+        def total(suffix):
+            values = [value for key, value in cv.items() if key.startswith('CACHETAG.') and key.endswith('.'+suffix)]
+            return sum(values) if values else None
+        checks['cachetag_objects'] = (total('volatile_objects'), n)
+        for k in ('limit_rejections', 'persist_failures'):
+            checks['cachetag_'+k] = (total(k), 0)
     if FELLOW:
         for k in ('c_allocobj_fail', 'c_mem_obj_fail', 'c_dsk_obj_get_fail'):
             checks[k] = (v.get(f'FELLOW.fellow.{k}'), 0)
@@ -551,7 +572,7 @@ def inventory(label, n, v):
         del bad['n_objectcore']
         checks['n_objectcore'] = (oc, f'{n}..{n + thr}')
     res = dict(n=n, ok=not bad, checks=checks, bad=bad, fetchstats=fs,
-               storage={k: x for k, x in v.items() if k.startswith(('HOGAN.', 'FELLOW.', 'SLASH.', 'BUDDY.', 'XKEY.', 'SMA.'))})
+               storage={k: x for k, x in v.items() if k.startswith(('HOGAN.', 'FELLOW.', 'SLASH.', 'BUDDY.', 'XKEY.', 'CACHETAG.', 'SMA.'))})
     wjson(f'{label}.inventory.json', res)
     return res
 
@@ -787,7 +808,7 @@ def t_reads():
     expect_no_fetches('hot-baseline', s)
     drain('hot-baseline-drain')
     off = 0
-    for mr in [float(x) for x in a.mix_rates.split(',')]:
+    for mr in ([float(x) for x in a.mix_rates.split(',') if float(x) > 0] if TAGS or a.url_purge else []):
         label = f'mix-{int(mr)}'
         s = paced(label, a.hot_rate, 'hot', a.mix_seconds, mix_rate=mr, mix_offset=off)
         groups = s.get('mix_groups', 0)
@@ -1682,7 +1703,55 @@ def t_reaper_load():
         if failures: break
     wjson('reaper-load.json', out)
 
-TYPES = dict(sizing=t_sizing, reads=t_reads, purge=t_purge, calibration=t_calibration, smoke=t_smoke,
+def t_lifecycle():
+    """Time a clean stop and readiness, then verify retained data or cold refill."""
+    global MGR, phase
+    if not fill_and_verify(a.objects): return
+    dr = drain('lifecycle-drain', seconds=a.stop_drain_seconds)
+    if not dr['drained']:
+        fail('lifecycle', 'not-drained', drain=dr)
+        return
+    capture('pre-stop')
+    old = MGR
+    restarting.set()
+    phase = 'lifecycle-stop'
+    t0 = time.monotonic()
+    r = subprocess.run(['vinyladm', '-t', '300', '-T', f'127.0.0.1:{a.cli_port}', '-S', '/vsm/secret', 'stop'], capture_output=True, text=True)
+    child_stop = time.monotonic()-t0
+    if r.returncode:
+        fail('lifecycle', 'stop-failed', output=r.stdout+r.stderr)
+        return
+    os.kill(old, signal.SIGTERM)
+    deadline = time.monotonic()+120
+    while not pathlib.Path('/vsm/exit-0').exists() and time.monotonic()<deadline: time.sleep(.01)
+    if not pathlib.Path('/vsm/exit-0').exists() or pathlib.Path('/vsm/exit-0').read_text().strip() != '0':
+        fail('lifecycle', 'manager-stop-failed')
+        return
+    stop_seconds = time.monotonic()-t0
+    phase = 'lifecycle-start'
+    t1 = time.monotonic()
+    pathlib.Path('/vsm/restart-go').touch()
+    MGR = wait_manager(other_than=old)
+    wait_ready(a.restart_timeout)
+    ready_seconds = time.monotonic()-t1
+    restarting.clear()
+    capture('post-start')
+    ctl('/mark', post=True)
+    t2 = time.monotonic()
+    if MALLOC:
+        drv('restart-cold-refill', 'fill', to=a.objects, workers=a.fill_workers)
+        o = fetchstats()['since_mark']
+        if o['requests'] != a.objects or o['multi']:
+            fail('lifecycle', 'cold-refill-count', origin=o)
+    else:
+        read_hits('restart-retained-audit', 'all-shuffled', workers=64, bitmap=True)
+    audit_seconds = time.monotonic()-t2
+    wjson('lifecycle.json', dict(objects=a.objects, child_stop_seconds=child_stop, stop_seconds=stop_seconds,
+                               ready_seconds=ready_seconds, audit_or_refill_seconds=audit_seconds,
+                               retained=not MALLOC, stop_output=r.stdout+r.stderr))
+    drain('lifecycle-final-drain')
+
+TYPES = dict(lifecycle=t_lifecycle, sizing=t_sizing, reads=t_reads, purge=t_purge, calibration=t_calibration, smoke=t_smoke,
              ramcheck=t_ramcheck, restart=t_restart,
              **{'cold-purge': t_cold_purge, 'old-objects': t_old_objects, 'reaper-load': t_reaper_load})
 

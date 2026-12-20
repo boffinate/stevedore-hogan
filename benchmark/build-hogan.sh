@@ -18,4 +18,4 @@ rocksdb=$(cat /opt/hogan-static.rocksdb)
 make -C hogan VINYLSRC=/src/vinyl VINYLBUILD=/src/vinyl-build O=/opt/hogan-static ROCKSDB="$rocksdb" CFLAGS="$CF" \
     HOGAN_DEBUG="$HOGAN_DEBUG" V=1
 sha256sum /opt/vinyl/sbin/vinyld /opt/vinyl/lib/libvinylapi.so.3 /opt/hogan-static/libhogan.so /opt/hogan-static/libvmod_hogan.so \
-    /opt/fellow/libvmod_slash.so /opt/xkey/libvmod_xkey.so "$rocksdb/lib/librocksdb.a" > /opt/binaries.sha256
+    /opt/fellow/libvmod_slash.so /opt/xkey/libvmod_xkey.so /opt/cachetag/libvmod_cachetag.so "$rocksdb/lib/librocksdb.a" > /opt/binaries.sha256

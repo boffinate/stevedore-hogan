@@ -1,0 +1,51 @@
+# Operator comparison, including both RAM tagging baselines.
+# <name> <image> <configuration> <arguments>
+calibration hogan-bench:comparison-20261219-v4 malloc --type calibration --rates 1000,5000,10000,20000,30000,37500,40000
+sizing-Vinyl-xkey hogan-bench:comparison-20261219-v4 malloc-xkey --type sizing
+sizing-Vinyl-cachetag hogan-bench:comparison-20261219-v4 malloc-cachetag --type sizing
+sizing-Fellow hogan-bench:comparison-20261219-v4 fellow --type sizing
+sizing-Hogan hogan-bench:comparison-20261219-v4 hogan --type sizing
+reads-Vinyl-xkey-1 hogan-bench:comparison-20261219-v4 malloc-xkey --type reads
+reads-Vinyl-cachetag-1 hogan-bench:comparison-20261219-v4 malloc-cachetag --type reads
+reads-Fellow-1 hogan-bench:comparison-20261219-v4 fellow --type reads
+reads-Hogan-1 hogan-bench:comparison-20261219-v4 hogan --type reads
+reads-Hogan-2 hogan-bench:comparison-20261219-v4 hogan --type reads
+reads-Fellow-2 hogan-bench:comparison-20261219-v4 fellow --type reads
+reads-Vinyl-cachetag-2 hogan-bench:comparison-20261219-v4 malloc-cachetag --type reads
+reads-Vinyl-xkey-2 hogan-bench:comparison-20261219-v4 malloc-xkey --type reads
+reads-Vinyl-xkey-3 hogan-bench:comparison-20261219-v4 malloc-xkey --type reads
+reads-Vinyl-cachetag-3 hogan-bench:comparison-20261219-v4 malloc-cachetag --type reads
+purge-c05-Vinyl-xkey hogan-bench:comparison-20261219-v4 malloc-xkey --type purge --coverage c05
+purge-c05-Vinyl-cachetag hogan-bench:comparison-20261219-v4 malloc-cachetag --type purge --coverage c05
+purge-c05-Hogan hogan-bench:comparison-20261219-v4 hogan --type purge --coverage c05
+purge-c10-Vinyl-xkey hogan-bench:comparison-20261219-v4 malloc-xkey --type purge --coverage c10
+purge-c10-Vinyl-cachetag hogan-bench:comparison-20261219-v4 malloc-cachetag --type purge --coverage c10
+purge-c10-Hogan hogan-bench:comparison-20261219-v4 hogan --type purge --coverage c10
+purge-c25-Vinyl-xkey hogan-bench:comparison-20261219-v4 malloc-xkey --type purge --coverage c25
+purge-c25-Vinyl-cachetag hogan-bench:comparison-20261219-v4 malloc-cachetag --type purge --coverage c25
+purge-c25-Hogan hogan-bench:comparison-20261219-v4 hogan --type purge --coverage c25
+purge-c50-Vinyl-xkey hogan-bench:comparison-20261219-v4 malloc-xkey --type purge --coverage c50
+purge-c50-Vinyl-cachetag hogan-bench:comparison-20261219-v4 malloc-cachetag --type purge --coverage c50
+purge-c50-Hogan hogan-bench:comparison-20261219-v4 hogan --type purge --coverage c50
+url-Vinyl-xkey hogan-bench:comparison-20261219-v4 malloc-xkey --type reads --url-purge --rates 10000
+url-Vinyl-cachetag hogan-bench:comparison-20261219-v4 malloc-cachetag --type reads --url-purge --rates 10000
+url-Fellow hogan-bench:comparison-20261219-v4 fellow --type reads --url-purge --rates 10000
+url-Hogan hogan-bench:comparison-20261219-v4 hogan --type reads --url-purge --rates 10000
+lifecycle-Vinyl-xkey-1 hogan-bench:comparison-20261219-v4 malloc-xkey --type lifecycle
+lifecycle-Vinyl-cachetag-1 hogan-bench:comparison-20261219-v4 malloc-cachetag --type lifecycle
+lifecycle-Fellow-1 hogan-bench:comparison-20261219-v4 fellow --type lifecycle
+lifecycle-Hogan-1 hogan-bench:comparison-20261219-v4 hogan --type lifecycle
+lifecycle-Hogan-2 hogan-bench:comparison-20261219-v4 hogan --type lifecycle
+lifecycle-Fellow-2 hogan-bench:comparison-20261219-v4 fellow --type lifecycle
+lifecycle-Vinyl-cachetag-2 hogan-bench:comparison-20261219-v4 malloc-cachetag --type lifecycle
+lifecycle-Vinyl-xkey-2 hogan-bench:comparison-20261219-v4 malloc-xkey --type lifecycle
+calibration-body-1000 hogan-bench:comparison-20261219-v4 malloc --type calibration --body-size 1000 --objects 1000000 --hot 20000 --rates 1250,6250,12500 --origin-rates 1250,6250,12500
+body-1000-Vinyl-xkey hogan-bench:comparison-20261219-v4 malloc-xkey --type reads --body-size 1000 --objects 1000000 --hot 20000 --mix-rates 0 --rates 1000,5000,10000
+body-1000-Vinyl-cachetag hogan-bench:comparison-20261219-v4 malloc-cachetag --type reads --body-size 1000 --objects 1000000 --hot 20000 --mix-rates 0 --rates 1000,5000,10000
+body-1000-Fellow hogan-bench:comparison-20261219-v4 fellow --type reads --body-size 1000 --objects 1000000 --hot 20000 --mix-rates 0 --rates 1000,5000,10000
+body-1000-Hogan hogan-bench:comparison-20261219-v4 hogan --type reads --body-size 1000 --objects 1000000 --hot 20000 --mix-rates 0 --rates 1000,5000,10000
+calibration-body-128000 hogan-bench:comparison-20261219-v4 malloc --type calibration --body-size 128000 --objects 100000 --hot 2000 --rates 1250,6250,12500 --origin-rates 1250,6250,12500
+body-128000-Vinyl-xkey hogan-bench:comparison-20261219-v4 malloc-xkey --type reads --body-size 128000 --objects 100000 --hot 2000 --mix-rates 0 --rates 1000,5000,10000
+body-128000-Vinyl-cachetag hogan-bench:comparison-20261219-v4 malloc-cachetag --type reads --body-size 128000 --objects 100000 --hot 2000 --mix-rates 0 --rates 1000,5000,10000
+body-128000-Fellow hogan-bench:comparison-20261219-v4 fellow --type reads --body-size 128000 --objects 100000 --hot 2000 --mix-rates 0 --rates 1000,5000,10000
+body-128000-Hogan hogan-bench:comparison-20261219-v4 hogan --type reads --body-size 128000 --objects 100000 --hot 2000 --mix-rates 0 --rates 1000,5000,10000

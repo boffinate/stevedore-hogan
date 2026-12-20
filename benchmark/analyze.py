@@ -412,7 +412,7 @@ def sizing(R, ids, S):
         if not pre or not post:
             raise SystemExit('audit-pre.json or audit-post.json missing')
         out['audit']['window'] = between(pre, post, ids)
-    if args.get('config') in ('malloc-xkey', 'malloc'):
+    if args.get('config') in ('malloc-xkey', 'malloc-cachetag', 'malloc'):
         out['malloc_fit'] = malloc_fit(rows, body_size)
     return out
 
@@ -900,9 +900,9 @@ def analyze(R):
     rec = record(run)
     out = dict(run=m.group(1) if m else R.name, config=args.get('config'), type=args.get('type'), args=args, result=res,
                build={k: rec.get(k) for k in BUILD_KEYS}, cpu_pinning=rec.get('cpu_pinning'),
-               # run.sh writes the library check and the stop line before
-               # analysis, and final_exit after it.
-               run_ok=bool(res.get('ok')) and not re.search(r'mapped_library_check=(?!ok)|stop_command_exit=[^0]|manager_gone=(?!yes)|'
+               # Include shutdown and runtime-library failures in the verdict,
+               # even when the workload itself completed successfully.
+               run_ok=bool(res.get('ok')) and not re.search(r'io_uring_check=(?!ok)|mapped_library_check=(?!ok)|stop_command_exit=[^0]|manager_gone=(?!yes)|'
                                                             r'child_death_lines=[^0]|final_exit=[^0]', run),
                run_txt=run, sampler=sampler_completeness(R, S), layout=load(R/'layout.json'), store_device=ids[0], store_disk_majmin=ids[1])
     kind = args.get('type')
