@@ -121,7 +121,7 @@ for chart, key, ylabel in [('chart1-ram', 'ram', 'Cache cgroup RAM (GiB)'), ('ch
         disk_axes[1].legend()
     save(fig, chart)
 
-fig, axes = plt.subplots(1, 2, figsize=(10, 4))
+fig, axes = plt.subplots(1, 2, figsize=(10, 4), sharey=True)
 report += ['', '## Reads at one million 15 KB objects', '', '| Setup | Phase | Valid/calibrated trials | p99 from schedule (ms), observed range |', '|---|---|---:|---:|']
 for ax, kind in zip(axes, ('uniform', 'hot')):
     for label, config in configs:
@@ -132,9 +132,11 @@ for ax, kind in zip(axes, ('uniform', 'hot')):
         ax.plot([r/1000 for r in rates], means, 'o-', color=colors[label], label=label)
         ax.fill_between([r/1000 for r in rates], [min(v) if v else math.nan for v in vals], [max(v) if v else math.nan for v in vals], color=colors[label], alpha=.15)
         report += [f'| {label} | {kind}-{r} | {len(v)}/{3 if label == "Vinyl" else 2} | {range_text(v)} |' for r, v in zip(rates, vals)]
-    ax.set(xlabel='Offered GET/s (thousands)', ylabel='p99 from schedule (ms)', title=kind.capitalize())
+    ax.set(xlabel='Offered GET/s (thousands)', title=kind.capitalize())
     log_latency(ax)
     ax.legend()
+axes[0].set_ylabel('p99 from schedule (ms)')
+axes[1].tick_params(labelleft=True)
 save(fig, 'chart3-read-latency')
 
 fig, axes = plt.subplots(1, 2, figsize=(10, 4))
@@ -193,7 +195,7 @@ for i, (label, config) in enumerate(configs):
 ax.set(xticks=range(3), xticklabels=[c[0] for c in configs], ylabel='Successful fill responses/s', title='Cold fill responses: one million 15 KB bodies')
 save(fig, 'chart7-fill')
 
-fig, axes = plt.subplots(1, 2, figsize=(10, 4))
+fig, axes = plt.subplots(1, 2, figsize=(10, 4), sharey=True)
 report += ['', '## Body size sensitivity', '', '| Body bytes | Objects | Setup | GET/s | Uniform p99 (ms) |', '|---:|---:|---|---:|---:|']
 for ax, size, pop in zip(axes, (1000, 128000), (1000000, 100000)):
     for label, config in configs:
@@ -203,9 +205,11 @@ for ax, size, pop in zip(axes, (1000, 128000), (1000000, 100000)):
         ax.plot([rate/1000 for rate in rates], [statistics.mean(v) if v else math.nan for v in vals], 'o-', label=label, color=colors[label])
         for rate, v in zip(rates, vals):
             report.append(f'| {size} | {pop} | {label} | {rate} | {range_text(v)} |')
-    ax.set(xlabel='Offered GET/s (thousands)', ylabel='Uniform p99 (ms)', title=f'{size:,} bytes; {pop:,} objects')
+    ax.set(xlabel='Offered GET/s (thousands)', title=f'{size:,} bytes; {pop:,} objects')
     log_latency(ax)
     ax.legend()
+axes[0].set_ylabel('Uniform p99 (ms)')
+axes[1].tick_params(labelleft=True)
 save(fig, 'chart8-body-size')
 
 report += ['', '## CPU, delivered rate and disk reads at 30,000 GET/s', '', '| Setup | Keys | Delivered GET/s | CPU n/eligible | Cache CPU ms/request | I/O n/eligible | Device reads/request |', '|---|---|---:|---:|---:|---:|---:|']

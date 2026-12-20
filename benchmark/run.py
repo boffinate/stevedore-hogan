@@ -117,6 +117,7 @@ if a.initial_slope_disk is None: a.initial_slope_disk = 0 if MALLOC else 32768
 POP = max(int(x) for x in a.checkpoints.split(',')) if a.type == 'sizing' else (a.objects + a.new_objects if a.type == 'cold-purge' else a.objects)
 HOT_LIMIT = a.objects if a.type == 'cold-purge' else 0
 phase = 'startup'
+quiet_window = None  # (start, measure_from, end) for non-purge paced/closed windows
 stop = threading.Event()
 sampler_errors = []
 failures = []
@@ -281,11 +282,13 @@ def ctl(path, post=False):
 def fetchstats():
     return json.loads(ctl('/fetchstats'))
 
-def capture(name=None, vsc=True, full=True, with_rollup=True):
+def capture(name=None, vsc=True, full=True, with_rollup=True, with_dir=True):
     pid = cache_main()
     d = dict(time=time.time(), phase=phase, cache=proc(pid), manager=proc(MGR), cgroup=cgroup(CG),
-             load_cgroup_cpu=kv((LOADCG/'cpu.stat').read_text()), dir=dirbytes(), host=meminfo(), disk_free=disk_free(),
+             load_cgroup_cpu=kv((LOADCG/'cpu.stat').read_text()), host=meminfo(), disk_free=disk_free(),
              origin=proc(origin.pid) if origin else None, diskstats=diskstats())
+    if with_dir:
+        d['dir'] = dirbytes()
     if with_rollup:
         try: d['rollup'] = rollup(pid)
         except OSError as e: d['rollup_error'] = str(e)
@@ -301,9 +304,17 @@ def sampler():
         while not stop.is_set():
             at = time.monotonic()
             try:
+                qw = quiet_window
+                now = time.time()
+                in_run = qw is not None and qw[0] <= now < qw[2]
+                in_measure = qw is not None and qw[1] <= now < qw[2]
                 # smaps_rollup walks the page tables under the mmap lock, so
-                # the sampler leaves it to the boundary captures.
-                d = capture(vsc=True, full=(n % a.vsc_every == 0), with_rollup=False)
+                # the sampler leaves it to the boundary captures. During
+                # non-purge paced/closed phases, also skip walking /store
+                # (which can hold thousands of RocksDB files) and spawning
+                # vinylstat inside the measured interval so the sampler does
+                # not preempt the load generator on their shared CPUs.
+                d = capture(vsc=not in_measure, full=(n % a.vsc_every == 0), with_rollup=False, with_dir=not in_run)
                 f.write(json.dumps(d, default=str)+'\n'); f.flush()
             except Exception as e:
                 if restarting.is_set():
@@ -517,7 +528,8 @@ def peak_between(t0, t1):
             pk['memory_current'] = max(pk['memory_current'], d['cgroup']['memory_current'])
             pk['without_file'] = max(pk['without_file'], d['cgroup']['without_file'])
             pk['rss'] = max(pk['rss'], d['cache']['rss_bytes'])
-            pk['dir_allocated'] = max(pk['dir_allocated'], d['dir']['total']['allocated'])
+            if d.get('dir'):
+                pk['dir_allocated'] = max(pk['dir_allocated'], d['dir']['total']['allocated'])
             m = d['host']['MemAvailable']
             pk['min_mem_available'] = m if pk['min_mem_available'] is None else min(pk['min_mem_available'], m)
     return pk
@@ -686,15 +698,22 @@ def paced(label, rate, set_, measure, settle=None, purge_after=None, **extra):
     The boundary captures (smaps_rollup, full counters) are taken before the
     driver starts and after it ends, so none falls inside the window; the
     window's own deltas come from the one-second samples."""
+    global quiet_window
     settle = a.settle if settle is None else settle
     pre = capture(label+'-pre')
     st = time.time()+2; mf = st+settle; en = mf+measure
     if purge_after is not None:
         extra['cov_purge_at'] = f'{mf+purge_after:.6f}'
     ctl('/mark', post=True)
-    pr = drv_async(label, 'paced', rate=rate, set=set_, start=f'{st:.6f}', measure_from=f'{mf:.6f}', end=f'{en:.6f}',
-                   workers=a.read_workers, side_workers=a.side_workers, refill_workers=a.refill_workers, **extra)
-    s = drv_wait(label, pr)
+    if purge_after is None:
+        quiet_window = (st, mf, en)
+    try:
+        pr = drv_async(label, 'paced', rate=rate, set=set_, start=f'{st:.6f}', measure_from=f'{mf:.6f}', end=f'{en:.6f}',
+                       workers=a.read_workers, side_workers=a.side_workers, refill_workers=a.refill_workers, **extra)
+        s = drv_wait(label, pr)
+    finally:
+        if purge_after is None:
+            quiet_window = None
     post = capture(label+'-post')
     s['window'] = dict(start=st, measure_from=mf, end=en, pre=pre['time'], post=post['time'])
     s['origin_since_mark'] = fetchstats()['since_mark']
@@ -702,13 +721,18 @@ def paced(label, rate, set_, measure, settle=None, purge_after=None, **extra):
     return s
 
 def closed(label, set_='uniform', clients=None, seconds=None, **extra):
+    global quiet_window
     clients = clients or a.closed_clients
     seconds = seconds or a.closed_seconds
     pre = capture(label+'-pre')
     st = time.time()+2; mf = st+a.settle; en = mf+seconds
     ctl('/mark', post=True)
-    pr = drv_async(label, 'closed', set=set_, workers=clients, start=f'{st:.6f}', measure_from=f'{mf:.6f}', end=f'{en:.6f}', **extra)
-    s = drv_wait(label, pr)
+    quiet_window = (st, mf, en)
+    try:
+        pr = drv_async(label, 'closed', set=set_, workers=clients, start=f'{st:.6f}', measure_from=f'{mf:.6f}', end=f'{en:.6f}', **extra)
+        s = drv_wait(label, pr)
+    finally:
+        quiet_window = None
     post = capture(label+'-post')
     s['window'] = dict(start=st, measure_from=mf, end=en, pre=pre['time'], post=post['time'])
     s['origin_since_mark'] = fetchstats()['since_mark']

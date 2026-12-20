@@ -544,7 +544,7 @@ def purge(R, ids, S):
     for d in S:
         if d['time'] < t0/1e9-base_s: continue
         v = d.get('vsc') or {}
-        eng.append(dict(t=round(d['time']-t0/1e9, 1), memory_current=d['cgroup']['memory_current'], dir_allocated=d['dir']['total']['allocated'],
+        eng.append(dict(t=round(d['time']-t0/1e9, 1), memory_current=d['cgroup']['memory_current'], dir_allocated=(d.get('dir') or {}).get('total', {}).get('allocated'),
                         **{k.split('.')[-1]: v.get(k) for k in ('HOGAN.hogan.g_queue_items', 'HOGAN.hogan.g_walk_running', 'HOGAN.hogan.c_walk_pass',
                                                                   'HOGAN.hogan.c_walk_killed', 'HOGAN.hogan.c_walk_retired',
                                                                   'HOGAN.hogan.c_reaper_pass', 'HOGAN.hogan.c_reaper_killed', 'HOGAN.hogan.c_reaper_overflow',
