@@ -154,7 +154,7 @@ flowchart LR
 
 `gc_cutoff=` controls what fraction of the oldest blob files RocksDB considers during a body compaction. Keeping it small avoids rewriting gigabytes of live bodies onto an already tight disk.
 
-If physical disk use reaches `disk=`, Hogan pauses saving new objects while forced flushes and compactions free space. New misses stay in body RAM unsaved, and when RAM is full Hogan makes room by removing whichever idle object was used longest ago: an unsaved one leaves the cache, and a saved one keeps only its copy on disk. No allocation for an object Hogan manages makes Vinyl's LRU remove objects for RAM: it would evict old disk-only stubs that occupy zero bytes of body RAM, destroying saved cache entries without freeing memory.
+If physical disk use reaches `disk=`, Hogan pauses saving new objects while forced flushes and compactions free space. New misses stay in body RAM unsaved, and when RAM is full Hogan makes room by removing whichever idle object was used longest ago: an unsaved one leaves the cache, and a saved one keeps only its copy on disk. Ordinary allocations for objects Hogan manages do not let Vinyl's LRU remove objects for RAM (ESI data has a retry exception): it would evict old disk-only stubs that occupy zero bytes of body RAM, destroying saved cache entries without freeing memory.
 
 See [Object and disk limits](storage-limits.md).
 

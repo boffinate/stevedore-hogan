@@ -319,6 +319,14 @@ static void hogan_parse_args(struct hogan_sc *sc, const char *name, int ac, char
 				AN(sc->test_tag_record_missing);
 				e = NULL;
 			}
+		} else if (!strncmp(arg, "test_copy_fail_gate=", 20)) {
+			if (arg[20] != '/')
+				e = "test_copy_fail_gate must be an absolute path";
+			else {
+				sc->test_copy_fail_gate = strdup(arg + 20);
+				AN(sc->test_copy_fail_gate);
+				e = NULL;
+			}
 		} else if (!strncmp(arg, "test_save_gate=", 15)) {
 			if (arg[15] != '/')
 				e = "test_save_gate must be an absolute path";

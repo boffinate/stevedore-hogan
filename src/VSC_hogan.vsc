@@ -67,9 +67,9 @@
 	:level:	info
 	:oneliner:	Reloads that went over the RAM size
 
-	A body had to be read back for a delivery whose headers were already
-	sent, and dropping other objects did not make room for it. This also
-	counts attribute reloads, which never drop anything and go over the
+	A delivery reload still exceeded the RAM size after its bounded
+	reclaim pass. Transient excess reclaimed within that pass does not count.
+	This also counts attribute reloads, which never drop anything and go over the
 	RAM size whenever it is full. Counted once per reload, however many
 	allocations it made.
 
@@ -685,14 +685,14 @@
 .. vinyl_vsc:: c_unsaved_at_end
 	:type:	counter
 	:level:	info
-	:oneliner:	Objects created while saves ran and found unsaved at the end of the fetch
+	:oneliner:	Transitions into unsaved storage after object creation
 
 	Saves had stopped (c_late_disk_full), the body was too big
-	(c_late_too_big), the queue was full while writes failed, or the
-	warning of a stop came during the fetch. With c_disk_full and
-	c_stop_unsaved, these are the objects c_unsaved_kept,
-	c_unsaved_resumed, c_unsaved_transient and c_unsaved_dropped
-	account for.
+	(c_late_too_big), the queue was full while writes failed, a batch
+	copy failed, or the warning of a stop came during the fetch. A resumed
+	object whose batch copy fails enters this path again. With c_disk_full
+	and c_stop_unsaved, these transitions are accounted for by c_unsaved_kept,
+	c_unsaved_resumed, c_unsaved_transient and c_unsaved_dropped.
 
 .. vinyl_vsc:: c_stop_unsaved
 	:type:	counter

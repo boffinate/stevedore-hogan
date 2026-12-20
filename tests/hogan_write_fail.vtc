@@ -6,8 +6,8 @@ vtest "hogan: failed batch writes are written again, and eviction goes on"
 # needs room: /a, saved before the outage, is dropped, while /b and /c,
 # whose only copy is in RAM, stay. The push's own save finds the queue
 # full while writes fail and is not made (c_persist_fail), rather than
-# holding the fetch. The push is kept in RAM unsaved, and then nothing in
-# RAM can be dropped: /a is read back over the RAM size. Once the file is gone the batch is written, then /c.
+# holding the fetch. The push stays in RAM unsaved until a hit on /a
+# reclaims its space. Once the file is gone the batch is written, then /c.
 #
 # Second outage: /p is purged while its save is in the failing batch. Its
 # delete queues behind the save, so after recovery it is not on disk.
@@ -102,8 +102,8 @@ client c5 {
 } -run
 vinyl v1 -expect HOGAN.hogan.c_attr_reload == 0
 
-# /a is read back. Nothing listed can be dropped for it, so it goes over
-# the RAM size.
+# /a is read back and the unsaved push makes room. The queued saves remain
+# protected while delivery reloads can reclaim idle unsaved bodies.
 client c6 {
 	txreq -url "/a"
 	rxresp
@@ -111,7 +111,8 @@ client c6 {
 	expect resp.bodylen == 307200
 } -run
 vinyl v1 -expect HOGAN.hogan.c_attr_reload == 1
-vinyl v1 -expect HOGAN.hogan.c_overcommit == 1
+vinyl v1 -expect HOGAN.hogan.c_overcommit == 0
+vinyl v1 -expect HOGAN.hogan.c_unsaved_evict == 1
 vinyl v1 -expect HOGAN.hogan.c_reload_fail == 0
 vinyl v1 -expect HOGAN.hogan.c_persist == 1
 vinyl v1 -expect HOGAN.hogan.g_write_failing == 1

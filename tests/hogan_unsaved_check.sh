@@ -1,9 +1,9 @@
 #!/bin/sh
 # Usage: hogan_unsaved_check.sh <vinyl instance name> [wait]
 #
-# Every object created while saves were stopped (c_disk_full) or after the
-# warning of a stop (c_stop_unsaved), or found unsaved at the end of its
-# fetch (c_unsaved_at_end), must have exactly one outcome. With "wait",
+# Every admission during a save stop or shutdown, and every later transition
+# to unsaved storage (c_unsaved_at_end), has an outcome. A resumed object's
+# failed batch copy starts another transition and another kept outcome. With "wait",
 # g_unsaved_bytes must also be back to 0 within 30 s, which needs every
 # such object freed by then: a test purges them first, or gives them a
 # short TTL. A leak in the accounting shows as a gauge that never gets

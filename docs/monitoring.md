@@ -48,9 +48,9 @@ See [Persistence and restart](persistence.md).
 | `g_disk_bytes`, `g_disk_reserve`, `g_gc_cutoff` | Allocated database directory bytes, active reserve bytes, and active `gc_cutoff` × 1,000. |
 | `c_disk_full`, `c_late_disk_full`, `c_too_big`, `c_late_too_big` | Saves refused for disk pressure or oversize limits (at creation vs at fetch completion). |
 | `c_disk_compact`, `c_disk_compact_stopped`, `g_disk_compact_gap` | Forced flush/compaction requests and current backoff gap (seconds). |
-| `g_unsaved_bytes`, `g_unsaved_peak` | RAM currently held by finished unsaved objects, and its peak. |
-| `c_unsaved_kept`, `c_unsaved_resumed`, `c_unsaved_transient`, `c_unsaved_dropped`, `c_unsaved_fail`, `c_unsaved_at_end` | Outcomes for objects created or finished while saves are paused. Every object counted in `c_disk_full`, `c_stop_unsaved` or `c_unsaved_at_end` ends in exactly one of `c_unsaved_kept`, `c_unsaved_resumed`, `c_unsaved_transient` and `c_unsaved_dropped`. |
-| `c_unsaved_evict`, `c_unsaved_evict_dead` | Finished unsaved objects removed from the cache because a fetch needed their RAM, and purged or replaced unsaved objects whose bodies were freed early for the same reason. |
+| `g_unsaved_bytes`, `g_unsaved_peak` | Storage charged to finished unsaved objects, and its peak. Excludes their tag lists; dying bodies freed early remain charged until final destruction. Use `g_bytes` for current RAM-cap usage. |
+| `c_unsaved_kept`, `c_unsaved_resumed`, `c_unsaved_transient`, `c_unsaved_dropped`, `c_unsaved_fail`, `c_unsaved_at_end` | Outcomes for objects created or finished while saves are paused, or whose batch copies fail. Every admission or transition counted in `c_disk_full`, `c_stop_unsaved` or `c_unsaved_at_end` ends in one of `c_unsaved_kept`, `c_unsaved_resumed`, `c_unsaved_transient` and `c_unsaved_dropped`. A resumed object whose batch copy fails starts another transition and kept outcome. |
+| `c_unsaved_evict`, `c_unsaved_evict_dead` | Finished unsaved objects removed from the cache because a fetch or delivery reload needed their RAM, and purged or replaced unsaved objects whose bodies were freed early for the same reason. |
 
 A background sampler reads RocksDB stats roughly once a second without blocking request threads:
 
