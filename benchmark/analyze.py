@@ -1014,14 +1014,15 @@ def table(S):
     elif S['type'] == 'fill-loss':
         f = D.get('fill-loss') or {}
         rb = f.get('readback') or {}
-        L.append('objects | body bytes | clients | fill s | fill/s | fill MiB/s | saved MiB/s | device MiB/s | origin fetches | waited for queue room | saved | not saved | not served at read-back')
+        received_label = 'received MiB/s' if 'response_body_bytes' in f else 'nominal attempted MiB/s'
+        L.append('objects | body bytes | clients | fill s | attempts/s | '+received_label+' | saved MiB/s | device MiB/s | origin fetches | waited for queue room | refused for full queue | save operations | attempts minus save operations | not served at read-back')
         L.append(' | '.join(fmt(x) for x in (f.get('objects'), f.get('body_size'), f.get('fill_workers'), f.get('fill_seconds'), f.get('fill_rate_per_s'),
-                 f.get('fill_mib_per_s'), f.get('saved_mib_per_s'), f.get('device_mib_per_s'), f.get('origin_fetches'), f.get('waited_for_queue_room'),
-                 f.get('saved'), f.get('not_saved'), rb.get('not_served'))))
+                 f.get('fill_mib_per_s'), f.get('saved_mib_per_s'), f.get('device_mib_per_s'), f.get('origin_fetches'), f.get('waited_for_queue_room'), f.get('turned_away_queue_full'),
+                 f.get('saved'), f.get('attempts_minus_save_operations', f.get('not_saved')), rb.get('not_served'))))
         if 'fill_failed' in f:
             for k in ('fill_ok', 'fill_failed', 'fill_failed_transport', 'fill_failed_truncated', 'fill_failed_status', 'fill_failed_status_codes', 'keys_not_fetched', 'fetch_failed', 'n_lru_limited'):
                 L.append(f"{k}: {json.dumps(f.get(k), default=str)}")
-        for k in ('fill_rate_limit', 'keys_fetched_more_than_once', 'not_kept_counters', 'objects_after_drain', 'unsaved_bytes_after_drain', 'n_expired', 'n_lru_nuked', 'drained', 'counters'):
+        for k in ('successful_requests_per_s', 'attempted_mib_per_s', 'response_body_bytes', 'successful_mib_per_s', 'saved_deletions', 'cancelled_saves', 'fill_rate_limit', 'keys_fetched_more_than_once', 'not_kept_counters', 'objects_after_drain', 'unsaved_bytes_after_drain', 'n_expired', 'n_lru_nuked', 'drained', 'counters'):
             L.append(f"{k}: {json.dumps(f.get(k), default=str)}")
     elif S['type'] == 'purge':
         for k in ('valid', 'invalid_reasons', 'cov_purge', 'ack_seconds', 't50_s', 't95_s', 't100_s', 'refill_rate_per_s', 'refreshed_keys',

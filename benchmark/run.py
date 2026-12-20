@@ -427,12 +427,12 @@ def probe_retention(label, spec, workers=64):
 
 def engine_busy(v):
     """Work the engine still has in hand: Vinyl's expiry mailbox; Hogan's
-    write queue, unsaved bodies, pending tag work and pending nukes;
+    write queue, pending tag work and pending nukes;
     Fellow's disk LRU work."""
     busy = []
     if v.get('MAIN.exp_mailed') != v.get('MAIN.exp_received'): busy.append('expiry mailbox')
     if HOGAN:
-        for k in ('g_queue_items', 'g_unsaved_bytes', 'g_tag_pending_bytes', 'g_tag_purge_jobs', 'g_nuked_pending'):
+        for k in ('g_queue_items', 'g_tag_pending_bytes', 'g_tag_purge_jobs', 'g_nuked_pending'):
             if v.get(f'HOGAN.hogan.{k}'): busy.append(k)
     if FELLOW:
         for k in ('g_dsk_lru_waiting', 'g_dsk_lru_freeing', 'g_dsk_lru_deficit'):
@@ -1150,9 +1150,11 @@ def t_restart():
     dr = drain('pre-stop-drain', seconds=a.stop_drain_seconds)
     v = vstat(False)
     capture('pre-stop')
-    if not dr['drained'] or v.get('HOGAN.hogan.g_queue_items') or v.get('HOGAN.hogan.g_unsaved_bytes'):
-        fail('pre-stop-drain', 'not-drained', drain=dr, queue_items=v.get('HOGAN.hogan.g_queue_items'),
-             unsaved_bytes=v.get('HOGAN.hogan.g_unsaved_bytes'))
+    if not dr['drained'] or v.get('HOGAN.hogan.g_queue_items'):
+        fail('pre-stop-drain', 'not-drained', drain=dr, queue_items=v.get('HOGAN.hogan.g_queue_items'))
+        return
+    if v.get('HOGAN.hogan.g_unsaved_bytes'):
+        fail('pre-stop-durability', 'unsaved-objects', unsaved_bytes=v.get('HOGAN.hogan.g_unsaved_bytes'))
         return
     res = dict(objects=n, kill=a.restart_kill, restart_synthetic_purges=a.restart_synthetic_purges,
                restart_purge_tag=a.restart_purge_tag or None, expected_skipped=expected_skipped,
@@ -1803,15 +1805,17 @@ def t_fill_loss():
     if s.get('guard_stopped'):
         fail('fill', 'guard-stopped', reason=s.get('guard_reason'), filled_to=s.get('filled_to')); return
     if failures: return
-    # A key fetched twice was lost while its own request was being served,
-    # which is part of the measurement; a key never fetched is a fault. With
-    # failed fetches counted, a request can fail before the cache reaches the
+    # Duplicate origin requests can follow eviction or an internal restart;
+    # neither establishes that a completed response was lost. A key never
+    # fetched is a fault. With failed fetches counted, a request can fail before the cache reaches the
     # origin, so a key the origin never saw is reported instead.
     fs = fetchstats()
     if fs['distinct'] != n and not a.count_failed_fetches:
         fail('fill', 'keys-not-fetched', total=fs['total'], distinct=fs['distinct'])
     at_end = capture('fill-loss-fill-end', with_rollup=False)
     dr = drain('fill-drain')
+    if not dr['drained']:
+        fail('fill-loss', 'not-drained', drain=dr); return
     v = capture('fill-loss-drained', with_rollup=False)['vsc']
     rb = probe_retention('readback', f'range:0:{n}')
     # The cache started empty, so a counter's value is what this run added.
@@ -1825,12 +1829,18 @@ def t_fill_loss():
     written = lambda c: 512*c['diskstats'][dev]['written_sectors'] if dev in c['diskstats'] else None
     out = dict(objects=n, body_size=a.body_size, fill_workers=a.fill_workers, fill_rate_limit=a.fill_rate or None, fill_seconds=secs,
                fill_rate_per_s=s.get('rate_per_s'),
-               fill_mib_per_s=mib_per_s(n*a.body_size),
+               successful_requests_per_s=s.get('ok', 0)/secs if secs else None,
+               attempted_mib_per_s=mib_per_s(n*a.body_size),
+               response_body_bytes=s.get('response_body_bytes'),
+               fill_mib_per_s=mib_per_s(s.get('response_body_bytes', 0)),
+               successful_mib_per_s=mib_per_s(s.get('ok', 0)*a.body_size),
                # Until the fill ended: what the writer took in, against what the fill brought.
                saved_mib_per_s=mib_per_s(hogan('c_persist_bytes', at_end['vsc'])),
                device_mib_per_s=mib_per_s(written(at_end)-written(before)) if written(before) is not None else None,
                origin_fetches=fs['total'], keys_fetched_more_than_once=fs['multi'],
-               waited_for_queue_room=hogan('c_queue_wait'), saved=hogan('c_persist'), not_saved=n-hogan('c_persist'),
+               waited_for_queue_room=hogan('c_queue_wait'), turned_away_queue_full=hogan('c_queue_full'), saved=hogan('c_persist'),
+               attempts_minus_save_operations=n-hogan('c_persist'),
+               saved_deletions=hogan('c_delete'), cancelled_saves=hogan('c_cancel'),
                readback=dict(ids=rb.get('ids'), served=rb.get('hits'), not_served=rb.get('misses')),
                not_kept_counters={k: hogan(k) for k in HOGAN_NOT_KEPT if hogan(k)},
                objects_after_drain=hogan('g_objects'), unsaved_bytes_after_drain=hogan('g_unsaved_bytes'),
@@ -1846,7 +1856,7 @@ def t_fill_loss():
                    keys_not_fetched=n-fs['distinct'],
                    fetch_failed=v.get('MAIN.fetch_failed'), n_lru_limited=v.get('MAIN.n_lru_limited'))
     wjson('fill-loss.json', out)
-    log('fill-loss', {k: out[k] for k in ('fill_rate_per_s', 'origin_fetches', 'waited_for_queue_room', 'saved', 'not_saved')}, out['readback'])
+    log('fill-loss', {k: out[k] for k in ('fill_rate_per_s', 'origin_fetches', 'waited_for_queue_room', 'saved', 'attempts_minus_save_operations')}, out['readback'])
 
 TYPES = dict(lifecycle=t_lifecycle, sizing=t_sizing, reads=t_reads, purge=t_purge, calibration=t_calibration, smoke=t_smoke,
              ramcheck=t_ramcheck, restart=t_restart,

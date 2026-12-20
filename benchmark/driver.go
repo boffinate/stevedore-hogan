@@ -52,56 +52,56 @@ import (
 )
 
 var (
-	action        = flag.String("action", "", "serve|layout|fill|read|paced|closed|purge|purge-synthetic|purge-class-groups|probe-retention")
-	listen        = flag.String("listen", "127.0.0.1:29181", "serve: data address")
-	control       = flag.String("control", "127.0.0.1:29182", "origin control address")
-	target        = flag.String("cache", "127.0.0.1:29180", "address GETs and purges go to (the cache, or the origin for capacity checks)")
-	population    = flag.Int("population", 1000, "object ids are 0..population-1")
-	seed          = flag.Int64("seed", 20261211, "")
-	hotN          = flag.Int("hot", 20000, "hot set size, drawn from the c00 keys")
-	hotLimit      = flag.Int("hot-limit", 0, "draw hot set only from c00 ids below this limit (0 = population)")
-	extraTags     = flag.Int("extra-tags", 0, "append this many deterministic multi-scale unpurged tags per object")
-	carriersLimit = flag.Int("carriers-limit", 0, "purge: count carrier ids only below this limit (0 = population)")
-	synthCount    = flag.Int("synthetic-count", 0, "purge-synthetic: number of distinct unrelated tags to purge")
-	synthPrefix   = flag.String("synthetic-prefix", "z", "purge-synthetic: tag prefix")
-	purgeClassGrp = flag.String("purge-class-groups", "", "purge-class-groups: coverage class whose distinct group tags are purged")
-	groupCovOut   = flag.String("group-cov-out", "", "layout: write compact per-group coverage digits ('0'..'4') to this file")
-	stopFile      = flag.String("stop-file", "", "paced: stop issuing slots cleanly once this file exists")
-	workers       = flag.Int("workers", 64, "fill/read/closed workers; paced read workers")
-	fillFrom      = flag.Int("from", 0, "fill: first id")
-	fillTo        = flag.Int("to", 0, "fill: one past the last id")
-	set           = flag.String("set", "", "read: all|all-shuffled|hot|range:A:B|sample:A:B:K|class:cXX|notclass:cXX:K; paced/closed: uniform|hot")
-	label         = flag.String("label", "", "names this process's seeded streams")
-	rate          = flag.Float64("rate", 1000, "paced: offered GETs per second")
-	startAt       = flag.Float64("start", 0, "paced/closed: unix time to begin")
-	measureFrom   = flag.Float64("measure-from", 0, "paced/closed: unix time the measured window begins")
-	endAt         = flag.Float64("end", 0, "paced/closed: unix time to stop issuing reads")
-	lateMs        = flag.Float64("late-ms", 1, "paced: a GET sent this long after its slot is late")
-	missMs        = flag.Float64("miss-ms", 1000, "paced: a slot this far behind when a worker could take it is missed, not sent")
-	noRefill      = flag.Bool("no-refill", false, "purge: do not read the affected keys back afterwards")
-	growMax       = flag.Int("grow-max", 8192, "paced: most read workers added while every worker is busy")
-	mixRate       = flag.Float64("mix-rate", 0, "paced: group purges per second, each followed by a refill of its ten keys")
-	mixOffset     = flag.Int("mix-offset", 0, "paced: index of the first group in the run's seeded group order")
-	covPurgeAt    = flag.Float64("cov-purge-at", 0, "paced: unix time of the single coverage purge")
-	covPurge      = flag.String("cov-purge", "", "paced: coverage tag to purge at -cov-purge-at")
-	sideWorkers   = flag.Int("side-workers", 64, "paced: workers for group purges and their refills")
-	refillWorkers = flag.Int("refill-workers", 64, "paced: workers refilling after a coverage purge")
-	outPath       = flag.String("out", "", "raw per-request records (40-byte little-endian, see README)")
-	bitmapPath    = flag.String("bitmap", "", "read: write a bitmap of ids that returned a valid fresh response")
-	idsOut        = flag.String("ids-out", "", "layout: write the hot set ids, one per line")
-	purgeTimeout  = flag.Duration("purge-timeout", 600*time.Second, "time a purge may take, retries included")
-	reqTimeout    = flag.Duration("req-timeout", 60*time.Second, "time a GET may take")
-	urlPurge      = flag.Bool("url-purge", false, "replace group tag invalidation with ten native URL purges")
-	purgeTags     = flag.String("tags", "", "purge: comma-separated tags, purged one after another; then each affected key is read once")
-	fault         = flag.String("fault", "", "skip-purge: record purges as acknowledged without sending them (negative control)")
-	allowXkey     = flag.Bool("allow-xkey", false, "accept an xkey response header (requests sent straight to the origin)")
-	expectPurged  = flag.Bool("expect-purged", false, "require the cache's X-Purged count to equal the number of keys carrying the tag")
-	fillRate      = flag.Float64("fill-rate", 0, "fill: fills started per second, 0 for as fast as the workers go")
+	action          = flag.String("action", "", "serve|layout|fill|read|paced|closed|purge|purge-synthetic|purge-class-groups|probe-retention")
+	listen          = flag.String("listen", "127.0.0.1:29181", "serve: data address")
+	control         = flag.String("control", "127.0.0.1:29182", "origin control address")
+	target          = flag.String("cache", "127.0.0.1:29180", "address GETs and purges go to (the cache, or the origin for capacity checks)")
+	population      = flag.Int("population", 1000, "object ids are 0..population-1")
+	seed            = flag.Int64("seed", 20261211, "")
+	hotN            = flag.Int("hot", 20000, "hot set size, drawn from the c00 keys")
+	hotLimit        = flag.Int("hot-limit", 0, "draw hot set only from c00 ids below this limit (0 = population)")
+	extraTags       = flag.Int("extra-tags", 0, "append this many deterministic multi-scale unpurged tags per object")
+	carriersLimit   = flag.Int("carriers-limit", 0, "purge: count carrier ids only below this limit (0 = population)")
+	synthCount      = flag.Int("synthetic-count", 0, "purge-synthetic: number of distinct unrelated tags to purge")
+	synthPrefix     = flag.String("synthetic-prefix", "z", "purge-synthetic: tag prefix")
+	purgeClassGrp   = flag.String("purge-class-groups", "", "purge-class-groups: coverage class whose distinct group tags are purged")
+	groupCovOut     = flag.String("group-cov-out", "", "layout: write compact per-group coverage digits ('0'..'4') to this file")
+	stopFile        = flag.String("stop-file", "", "paced: stop issuing slots cleanly once this file exists")
+	workers         = flag.Int("workers", 64, "fill/read/closed workers; paced read workers")
+	fillFrom        = flag.Int("from", 0, "fill: first id")
+	fillTo          = flag.Int("to", 0, "fill: one past the last id")
+	set             = flag.String("set", "", "read: all|all-shuffled|hot|range:A:B|sample:A:B:K|class:cXX|notclass:cXX:K; paced/closed: uniform|hot")
+	label           = flag.String("label", "", "names this process's seeded streams")
+	rate            = flag.Float64("rate", 1000, "paced: offered GETs per second")
+	startAt         = flag.Float64("start", 0, "paced/closed: unix time to begin")
+	measureFrom     = flag.Float64("measure-from", 0, "paced/closed: unix time the measured window begins")
+	endAt           = flag.Float64("end", 0, "paced/closed: unix time to stop issuing reads")
+	lateMs          = flag.Float64("late-ms", 1, "paced: a GET sent this long after its slot is late")
+	missMs          = flag.Float64("miss-ms", 1000, "paced: a slot this far behind when a worker could take it is missed, not sent")
+	noRefill        = flag.Bool("no-refill", false, "purge: do not read the affected keys back afterwards")
+	growMax         = flag.Int("grow-max", 8192, "paced: most read workers added while every worker is busy")
+	mixRate         = flag.Float64("mix-rate", 0, "paced: group purges per second, each followed by a refill of its ten keys")
+	mixOffset       = flag.Int("mix-offset", 0, "paced: index of the first group in the run's seeded group order")
+	covPurgeAt      = flag.Float64("cov-purge-at", 0, "paced: unix time of the single coverage purge")
+	covPurge        = flag.String("cov-purge", "", "paced: coverage tag to purge at -cov-purge-at")
+	sideWorkers     = flag.Int("side-workers", 64, "paced: workers for group purges and their refills")
+	refillWorkers   = flag.Int("refill-workers", 64, "paced: workers refilling after a coverage purge")
+	outPath         = flag.String("out", "", "raw per-request records (40-byte little-endian, see README)")
+	bitmapPath      = flag.String("bitmap", "", "read: write a bitmap of ids that returned a valid fresh response")
+	idsOut          = flag.String("ids-out", "", "layout: write the hot set ids, one per line")
+	purgeTimeout    = flag.Duration("purge-timeout", 600*time.Second, "time a purge may take, retries included")
+	reqTimeout      = flag.Duration("req-timeout", 60*time.Second, "time a GET may take")
+	urlPurge        = flag.Bool("url-purge", false, "replace group tag invalidation with ten native URL purges")
+	purgeTags       = flag.String("tags", "", "purge: comma-separated tags, purged one after another; then each affected key is read once")
+	fault           = flag.String("fault", "", "skip-purge: record purges as acknowledged without sending them (negative control)")
+	allowXkey       = flag.Bool("allow-xkey", false, "accept an xkey response header (requests sent straight to the origin)")
+	expectPurged    = flag.Bool("expect-purged", false, "require the cache's X-Purged count to equal the number of keys carrying the tag")
+	fillRate        = flag.Float64("fill-rate", 0, "fill: fills started per second, 0 for as fast as the workers go")
 	fillCountFailed = flag.Bool("fill-count-failed", false, "fill: count a request that ends in a transport error, a cut-off response or a non-200 status as a failed fetch instead of an error")
-	guardMemGiB   = flag.Float64("guard-mem-gib", 0, "fill: stop issuing when host MemAvailable falls below this")
-	guardDiskGiB  = flag.Float64("guard-disk-gib", 0, "fill: stop issuing when free space under -guard-path falls below this")
-	guardPath     = flag.String("guard-path", "/store", "")
-	bodyFlag      = flag.Int("body-size", 15000, "body bytes of every object, at least prefixLen")
+	guardMemGiB     = flag.Float64("guard-mem-gib", 0, "fill: stop issuing when host MemAvailable falls below this")
+	guardDiskGiB    = flag.Float64("guard-disk-gib", 0, "fill: stop issuing when free space under -guard-path falls below this")
+	guardPath       = flag.String("guard-path", "/store", "")
+	bodyFlag        = flag.Int("body-size", 15000, "body bytes of every object, at least prefixLen")
 )
 
 // Set from -body-size before anything else runs.
@@ -548,10 +548,11 @@ func newConn() *hconn {
 }
 
 type reply struct {
-	status int
-	body   []byte
-	xkey   bool
-	purged int
+	bodyBytes int64
+	status    int
+	body      []byte
+	xkey      bool
+	purged    int
 }
 
 var errProto = errors.New("protocol error")
@@ -680,8 +681,10 @@ func (h *hconn) once(req []byte, timeout time.Duration) (rp reply, err error) {
 				b = nb
 			}
 			b = b[:len(b)+int(n)]
-			if _, err = io.ReadFull(h.r, b[len(b)-int(n):]); err != nil {
-				return rp, err
+			read, readErr := io.ReadFull(h.r, b[len(b)-int(n):])
+			rp.bodyBytes += int64(read)
+			if readErr != nil {
+				return rp, readErr
 			}
 			if _, err = h.r.Discard(2); err != nil {
 				return rp, err
@@ -692,8 +695,10 @@ func (h *hconn) once(req []byte, timeout time.Duration) (rp reply, err error) {
 			b = make([]byte, 0, cl)
 		}
 		b = b[:cl]
-		if _, err = io.ReadFull(h.r, b); err != nil {
-			return rp, err
+		read, readErr := io.ReadFull(h.r, b)
+		rp.bodyBytes += int64(read)
+		if readErr != nil {
+			return rp, readErr
 		}
 	default:
 		return rp, errProto
@@ -748,6 +753,7 @@ type rec struct {
 }
 
 type counters struct {
+	bodyBytes                                                                                     atomic.Int64
 	ok, errs, stale, leak, badBody, missed, late, purgeFail, purgeRetries, purgeCount, reconnects atomic.Int64
 }
 
@@ -798,6 +804,9 @@ func (h *hconn) getID(id int, r *rec) {
 	r.sent = time.Now().UnixNano()
 	rp, err := h.do(h.get, *reqTimeout)
 	r.done = time.Now().UnixNano()
+	if *action == "fill" {
+		C.bodyBytes.Add(rp.bodyBytes)
+	}
 	r.status = int16(rp.status)
 	// Only a fill expects fetches to fail; every other action treats them as
 	// errors. The connection needs no care here: do() closes it on an error
@@ -2118,7 +2127,8 @@ func main() {
 	sum["driver_cpu_seconds"] = rusage() - cpu0
 	for k, v := range map[string]*atomic.Int64{"ok": &C.ok, "errors": &C.errs, "stale": &C.stale, "xkey_leaks": &C.leak,
 		"bad_bodies": &C.badBody, "missed": &C.missed, "late": &C.late, "purge_failures": &C.purgeFail,
-		"purge_retries": &C.purgeRetries, "purge_count_mismatches": &C.purgeCount, "reconnects": &C.reconnects} {
+		"purge_retries": &C.purgeRetries, "purge_count_mismatches": &C.purgeCount, "reconnects": &C.reconnects,
+		"response_body_bytes": &C.bodyBytes} {
 		sum[k] = v.Load()
 	}
 	if *fillCountFailed && *action == "fill" {
