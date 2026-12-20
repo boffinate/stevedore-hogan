@@ -33,7 +33,7 @@ This page compares three Vinyl Cache storage setups so you can choose the right 
 ### Key findings
 
 - **RAM and disk:** Both Fellow and Hogan hold 4 million 15 KB objects (~57 GiB of response bodies) in under 3 GiB of RAM, where RAM-only Vinyl reached 24.1 GiB at 1.25 million objects. Hogan allocates disk space as the cache fills (57.1 GiB at 4 million objects) instead of preallocating a full store file up front.
-- **Read latency and throughput:** RAM-only Vinyl is the fastest setup overall. On random reads spread across the whole cache at 30,000 GET/s (mostly hitting disk on Fellow and Hogan), Hogan held 0.25–0.26 ms p99 (0.97 NVMe reads per GET) while Fellow rose to 26–38 ms p99 (2.10 NVMe reads per GET). On hot objects served from RAM, all three stayed under 0.25 ms p99.
+- **Read latency and throughput:** RAM-only Vinyl is the fastest setup overall. On random reads spread across the whole cache at 30,000 GET/s (mostly hitting disk on Fellow and Hogan), Hogan held 0.24 ms p99 (0.97 NVMe reads per GET) while Fellow rose to 26–30 ms p99 (2.10 NVMe reads per GET). On hot objects served from RAM, all three stayed around 0.10 ms p99.
 - **Tag invalidation:** Hogan gives you persistent cache tags across RAM and disk, while upstream Fellow has no built-in tagging. On a 50% cache purge, RAM-only Vinyl + `xkey` refills faster (14.6 s vs 22.1 s) with lower tail latency on untouched hot reads (0.56 ms vs 3.2 ms p99), while Hogan keeps tag history across clean restarts.
 - **Clean restarts:** Both Fellow and Hogan restart warm for 1 million objects in about 3–4 seconds, avoiding a cold refill storm against your origin. Vinyl starts in 0.5 seconds, but starts completely empty.
 
@@ -57,8 +57,8 @@ Each point below shows total RAM used by the cache container (including OS file 
 
 A follow-up test at 4 million objects with 64 concurrent read clients showed how Hogan trades RAM for read throughput while keeping native tags active (Fellow ran without a tag module or preceding tag-purge mix):
 
-- **Lean Hogan** (320 MiB body pool, 64 MiB block cache): 2.72–2.78 GiB RAM during reads at 47,400–47,900 reads/s, slightly lower RAM and slightly higher throughput than Fellow's 2.95–3.02 GiB at 45,100–46,100 reads/s.
-- **Rebalanced or baseline Hogan** (320 MiB or 512 MiB body pool with a 512 MiB block cache): 3.21–3.43 GiB RAM during reads at 58,300–59,000 reads/s.
+- **Lean Hogan** (320 MiB body pool, 64 MiB block cache): 2.74–2.75 GiB RAM during reads at 47,500–48,100 reads/s, slightly lower RAM and slightly higher throughput than Fellow's 2.91 GiB at 47,100–47,200 reads/s.
+- **Rebalanced or baseline Hogan** (320 MiB or 512 MiB body pool with a 512 MiB block cache): 3.15–3.52 GiB RAM during reads at 58,600–59,300 reads/s.
 
 Tune Hogan's body pool and `blockcache=` for your working set and memory budget (see [Memory sizing and disk reads](memory.md)). The remaining charts on this page use the original 512 MiB / 512 MiB allocation.
 
@@ -74,7 +74,7 @@ The left panel compares growth above an empty store using Fellow's internal usag
 
 We tested two read patterns across 1 million 15,000-byte objects before any tag purges: random reads spread evenly across all 1 million keys (labeled **Uniform** in the charts, where most hits come from NVMe disk on Fellow and Hogan) and repeated reads of 20,000 popular keys that fit inside RAM (labeled **Hot**). Real traffic sits between these two extremes. Lines show the mean 99th-percentile latency (p99) across trials on a logarithmic vertical scale, and shaded bands show the observed min–max range. The 30,000 GET/s ceiling reflects the highest rate covered by valid load-generator calibration on this host, not the maximum capacity of any store.
 
-On random whole-cache reads at 30,000 GET/s, Vinyl stayed at 0.100–0.113 ms p99 and Hogan held 0.253–0.261 ms p99, while Fellow climbed to 25.98–38.27 ms p99. The I/O column in the table below explains the gap: Fellow averaged 2.10 NVMe reads per GET compared with 0.965 for Hogan. On hot keys served from RAM, all three stayed under 0.25 ms p99 with zero disk reads, with Vinyl (0.10–0.11 ms) and Fellow (0.11 ms) slightly tighter than Hogan (0.12–0.24 ms) at 30,000 GET/s.
+On random whole-cache reads at 30,000 GET/s, Vinyl stayed at 0.095–0.111 ms p99 and Hogan held 0.235–0.237 ms p99, while Fellow climbed to 25.66–29.96 ms p99. The I/O column in the table below explains the gap: Fellow averaged 2.10 NVMe reads per GET compared with 0.965 for Hogan. On hot keys served from RAM, all three matched closely around 0.10 ms p99 with zero disk reads (0.095–0.100 ms for Vinyl, 0.095–0.105 ms for Hogan, and 0.102–0.103 ms for Fellow).
 
 ![Uniform and hot cache-hit latency](images/chart3-read-latency.png)
 
@@ -82,20 +82,20 @@ At 30,000 offered GET/s, cache CPU covers the whole cache cgroup across the meas
 
 | Setup | Workload | Trials | Delivered GET/s | Cache CPU (ms/GET) | NVMe reads/GET |
 |---|---|---:|---:|---:|---:|
-| Vinyl | Uniform | 3/3 | 30,000 | 0.0312–0.0315 | 0.000 |
-| Vinyl | Hot | 3/3 | 30,000 | 0.0310–0.0312 | 0.000 |
-| Fellow | Uniform | 2/2 | 29,970–30,000 | 0.1032–0.1093 | 2.099–2.100 |
-| Fellow | Hot | 2/2 | 30,000 | 0.0396–0.0408 | 0.000 |
-| Hogan | Uniform | 2/2 | 30,000 | 0.0883–0.0903 | 0.965 |
-| Hogan | Hot | 2/2 | 30,000 | 0.0320–0.0331 | 0.000 |
+| Vinyl | Uniform | 3/3 | 30,000 | 0.0310–0.0311 | 0.000 |
+| Vinyl | Hot | 3/3 | 30,000 | 0.0307–0.0309 | 0.000 |
+| Fellow | Uniform | 2/2 | 30,000 | 0.1026–0.1050 | 2.100–2.102 |
+| Fellow | Hot | 2/2 | 30,000 | 0.0394–0.0396 | 0.000 |
+| Hogan | Uniform | 2/2 | 30,000 | 0.0902–0.0912 | 0.965 |
+| Hogan | Hot | 2/2 | 30,000 | 0.0318–0.0319 | 0.000 |
 
 ### Whole-cache read throughput
 
 To see how much read traffic each setup handles across the whole cache under concurrency (labeled **uniform reads** in the chart), 64 clients requested random keys from all 1 million objects as fast as they could (after the tag-replacement phases on Vinyl and Hogan; Fellow had no tag-replacement phase). Bars show trial means and whiskers show the observed range:
 
-- **Vinyl:** 164,000–166,200 reads/s (hatched because the load generator lacked 25% headroom, so Vinyl can likely go faster with a larger driver).
-- **Hogan:** 64,200–65,600 reads/s.
-- **Fellow:** 43,900–48,400 reads/s.
+- **Vinyl:** 164,500–166,500 reads/s (hatched because the load generator lacked 25% headroom, so Vinyl can likely go faster with a larger driver).
+- **Hogan:** 65,200–65,900 reads/s.
+- **Fellow:** 47,400–48,600 reads/s.
 
 This measures achieved throughput at 64 concurrent clients rather than a peak-RPS concurrency sweep.
 
@@ -103,7 +103,7 @@ This measures achieved throughput at 64 concurrent clients rather than a peak-RP
 
 ### Cold cache fill speed
 
-This test measures how quickly 64 workers can populate an empty cache with 1 million 15,000-byte objects: 33,600–33,800 objects/s on Vinyl, 28,200–28,300 objects/s on Hogan, and 26,700 objects/s on Fellow. Both disk-backed stores keep response throughput above 80% of RAM-only Vinyl. Because Fellow and Hogan flush saved bodies asynchronously, background disk writes can finish after the last HTTP response is sent; inventory counts and read probes were verified after draining with origin fetches disabled.
+This test measures how quickly 64 workers can populate an empty cache with 1 million 15,000-byte objects: 33,900–34,000 objects/s on Vinyl, 28,200 objects/s on Hogan, and 26,800–27,000 objects/s on Fellow. Both disk-backed stores keep response throughput near or above 80% of RAM-only Vinyl. Because Fellow and Hogan flush saved bodies asynchronously, background disk writes can finish after the last HTTP response is sent; inventory counts and read probes were verified after draining with origin fetches disabled.
 
 ![Cold fill response throughput](images/chart7-fill.png)
 
@@ -121,7 +121,7 @@ Looking across the full 50% purge window (second-by-second p99 for untouched hot
 
 ![Untouched read latency throughout the full 50% tag-purge window](images/chart9-purge-timeline.png)
 
-For standard single-URL purges (tested at 50 and 500 URL purges/s with immediate refills alongside 5,000 hot GET/s, one trial each), all three setups behaved nearly identically, keeping untouched hot reads below 0.09 ms p99 (0.066–0.077 ms for Vinyl, 0.071–0.080 ms for Hogan, and 0.074–0.085 ms for Fellow).
+For standard single-URL purges (tested at 50 and 500 URL purges/s with immediate refills alongside 5,000 hot GET/s, one trial each), all three setups behaved nearly identically, keeping untouched hot reads below 0.09 ms p99 (0.069–0.078 ms for Vinyl, 0.069–0.079 ms for Hogan, and 0.071–0.084 ms for Fellow).
 
 ### Clean maintenance restarts
 
@@ -141,7 +141,7 @@ To verify retention, a separate shuffled read audited all 1 million objects with
 
 To check how the same configurations behave outside the 15 KB main workload, we also ran random whole-cache read sweeps (labeled **Uniform p99** in the chart; one trial per point, up to 10,000 GET/s) with 1,000-byte bodies (1 million objects) and 128,000-byte bodies (100,000 objects, 2,000 hot keys). All storage settings stayed fixed from the main campaign, including Fellow's 16,384-byte object-size hint, so a Fellow setup tuned specifically for 1 KB or 128 KB responses could behave differently.
 
-All three setups stayed well below 1 ms p99 at 10,000 GET/s in both sizes. On 1 KB bodies at 10,000 GET/s, Vinyl hit 0.056 ms, Hogan 0.145 ms, and Fellow 0.195 ms. On 128 KB bodies at 10,000 GET/s, Vinyl hit 0.096 ms, Hogan 0.397 ms, and Fellow 0.604 ms.
+All three setups stayed well below 1 ms p99 at 10,000 GET/s in both sizes. On 1 KB bodies at 10,000 GET/s, Vinyl hit 0.057 ms, Hogan 0.144 ms, and Fellow 0.193 ms. On 128 KB bodies at 10,000 GET/s, Vinyl hit 0.095 ms, Hogan 0.548 ms, and Fellow 0.582 ms.
 
 ![Uniform read latency for smaller and larger response bodies](images/chart8-body-size.png)
 
@@ -150,11 +150,11 @@ Total cache container RAM after filling and letting background writes finish:
 | Body size (bytes) | Objects | Setup | RAM (GiB) |
 |---:|---:|---|---:|
 | 1,000 | 1,000,000 | Vinyl | 2.329 |
-| 1,000 | 1,000,000 | Fellow | 1.546 |
-| 1,000 | 1,000,000 | Hogan | 1.291 |
+| 1,000 | 1,000,000 | Fellow | 1.550 |
+| 1,000 | 1,000,000 | Hogan | 1.312 |
 | 128,000 | 100,000 | Vinyl | 12.613 |
-| 128,000 | 100,000 | Fellow | 1.197 |
-| 128,000 | 100,000 | Hogan | 0.920 |
+| 128,000 | 100,000 | Fellow | 1.198 |
+| 128,000 | 100,000 | Hogan | 0.937 |
 
 ## Build options, workload settings, and reproduction commands
 
