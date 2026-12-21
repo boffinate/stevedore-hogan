@@ -7,7 +7,7 @@ runs=$(cd "${1:?run evidence directory}" && pwd)
 mkdir -p "${2:?output directory}"
 out=$(cd "$2" && pwd)
 tag=hogan-comparison-plot:run-$$
-printf 'FROM python:3.12-slim\nLABEL ai.ephemeral=true\nRUN pip install --no-cache-dir matplotlib==3.9.2\n' |
+printf 'FROM python:3.12-slim\nLABEL ai.ephemeral=true\nRUN apt-get update && apt-get install -y --no-install-recommends fonts-liberation && rm -rf /var/lib/apt/lists/*\nRUN pip install --no-cache-dir matplotlib==3.9.2\n' |
     $D build -q --label ai.ephemeral=true -t "$tag" - >/dev/null
 id=$($D image inspect -f '{{.Id}}' "$tag")
 trap '$D rmi "$tag" >/dev/null' EXIT

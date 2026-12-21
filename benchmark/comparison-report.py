@@ -10,6 +10,7 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter
+from matplotlib.transforms import offset_copy
 
 p = argparse.ArgumentParser()
 p.add_argument('--vinyl', choices=('xkey', 'cachetag'), default='xkey')
@@ -45,8 +46,9 @@ plt.rcParams.update({'font.size': 10, 'axes.spines.top': False, 'axes.spines.rig
                      'axes.grid': True, 'grid.alpha': .2, 'legend.frameon': False, 'svg.fonttype': 'none'})
 
 
-def save(fig, name):
-    fig.tight_layout()
+def save(fig, name, tight_layout=True):
+    if tight_layout:
+        fig.tight_layout()
     for ext in ('png', 'svg'):
         fig.savefig(a.output/f'{name}.{ext}', dpi=160, bbox_inches='tight')
     plt.close(fig)
@@ -93,64 +95,87 @@ def phase_value(s, phase, field='p99_ms'):
     return d.get('from_schedule', {}).get(field)
 
 
+README_THEMES = {
+    # Vinyl's brand purple. The darker blue is for Hogan's label text: the line blue is only 3.4:1 on white.
+    '': dict(bg='#ffffff', ink='#191919', ink2='#666666', grid='#e6e6e6',
+             vinyl='#8a3e88', hogan='#2f8cf2', hogan_text='#1a6fd6'),
+    # Lighter tints of the same hues: #8a3e88 is only 2.8:1 on GitHub's dark background.
+    '-dark': dict(bg='#0d1117', ink='#e6edf3', ink2='#9198a1', grid='#2a313a',
+                  vinyl='#b46ab2', hogan='#4f9cf7', hogan_text='#4f9cf7'),
+}
+
+
 def readme_chart():
-    fig, (ax_ram, ax_lat) = plt.subplots(1, 2, figsize=(10.5, 4.0))
-    for label, legend_label, marker in (('Vinyl', 'Vinyl (malloc)', 'o'), ('Hogan', 'Vinyl + Hogan', '^')):
+    sizing = {}
+    for label in ('Vinyl', 'Hogan'):
         ss = selected('sizing-', label)
         if not ss:
-            continue
+            raise SystemExit(f'README chart needs an accepted sizing run for {label}')
         rows = [r for r in ss[0]['detail']['checkpoints'] if r['verified']]
-        xs = [r['n']/1e6 for r in rows]
-        ys = [r['memory']['memory_current']['median']/2**30 for r in rows]
-        ax_ram.plot(xs, ys, f'{marker}-', label=legend_label, color=colors[label])
-        if xs:
-            last_x, last_y = xs[-1], ys[-1]
-            if label == 'Vinyl':
-                ax_ram.annotate(f'{last_y:.1f} GiB at {last_x:g}M',
-                                (last_x, last_y), xytext=(8, -4),
-                                textcoords='offset points', ha='left', va='center',
-                                fontsize=9, color=colors[label])
-            else:
-                disk_gib = rows[-1]['store_total']['allocated'] / 2**30
-                ax_ram.annotate(f'{last_y:.1f} GiB RAM at {last_x:g}M\n({disk_gib:.1f} GiB on disk)',
-                                (last_x, last_y), xytext=(0, 10),
-                                textcoords='offset points', ha='right', va='bottom',
-                                fontsize=9, color=colors[label])
-    ax_ram.set(xlabel='Cached 15 KB objects (millions)', ylabel='Cache RAM (GiB)',
-               title='RAM usage as the cache grows')
-    ax_ram.set_xlim(-0.15, 4.2)
-    ax_ram.set_ylim(0, 26)
-    ax_ram.legend(loc='upper right')
-
+        sizing[label] = ([r['n']/1e6 for r in rows], [r['memory']['memory_current']['median']/2**30 for r in rows])
     rates = [1000, 5000, 10000, 20000, 30000]
-    lat_series = [
-        ('Vinyl', 'uniform', 'Vinyl (malloc, RAM)', 'o-', dict(linewidth=1.8, markersize=5.0, zorder=5)),
-        ('Hogan', 'uniform', 'Vinyl + Hogan (random, NVMe)', '^-', dict(linewidth=1.8, markersize=6.5, zorder=4)),
-        ('Hogan', 'hot', 'Vinyl + Hogan (hot, RAM)', 's--', dict(linewidth=2.2, markersize=8.5, markerfacecolor='white', markeredgewidth=1.8, zorder=3)),
-    ]
-    for label, kind, legend_label, style, kw in lat_series:
+    xs = [r/1000 for r in rates]
+
+    def p99(label, kind):
         ss = selected('reads-', label)
         vals = [[v for s in ss if (v := phase_value(s, f'{kind}-{r}')) is not None] for r in rates]
-        means = [statistics.mean(v) if v else math.nan for v in vals]
-        xs = [r/1000 for r in rates]
-        ax_lat.plot(xs, means, style, color=colors[label], label=legend_label, **kw)
-        ax_lat.fill_between(xs, [min(v) if v else math.nan for v in vals],
-                            [max(v) if v else math.nan for v in vals],
-                            color=colors[label], alpha=.15, zorder=kw['zorder']-2)
-        if math.isfinite(means[-1]):
-            if label == 'Hogan' and kind == 'uniform':
-                ax_lat.annotate(f'{means[-1]:.2f} ms', (xs[-1], means[-1]),
-                                xytext=(0, 8), textcoords='offset points',
-                                ha='right', va='bottom', fontsize=9, color=colors[label])
-            elif label == 'Vinyl':
-                ax_lat.annotate(f'{means[-1]:.2f} ms', (xs[-1], means[-1]),
-                                xytext=(0, -14), textcoords='offset points',
-                                ha='right', va='top', fontsize=9, color=colors[label])
-    ax_lat.set(xlabel='Offered GET/s (thousands)', ylabel='Read p99 latency (ms)',
-               title='Read latency at 1M objects')
-    ax_lat.set_ylim(0, 0.5)
-    ax_lat.legend(loc='upper left')
-    save(fig, 'readme-overview')
+        return [statistics.mean(v) if v else math.nan for v in vals]
+    vinyl, hot, disk = p99('Vinyl', 'uniform'), p99('Hogan', 'hot'), p99('Hogan', 'uniform')
+    both = f'Both {vinyl[-1]:.2f} ms' if f'{vinyl[-1]:.2f}' == f'{hot[-1]:.2f}' else f'{vinyl[-1]:.2f} and {hot[-1]:.2f} ms'
+
+    for suffix, T in README_THEMES.items():
+        rc = {'font.family': 'Liberation Sans', 'font.size': 11, 'axes.titlesize': 15, 'axes.titleweight': 'bold',
+              'axes.titlelocation': 'left', 'axes.titlepad': 14, 'axes.spines.left': False, 'axes.grid': True,
+              'axes.grid.axis': 'y', 'axes.axisbelow': True, 'grid.color': T['grid'], 'grid.alpha': 1,
+              'axes.edgecolor': T['ink2'], 'axes.labelcolor': T['ink2'], 'axes.labelpad': 10,
+              'xtick.color': T['ink2'], 'ytick.color': T['ink2'], 'ytick.left': False, 'text.color': T['ink'],
+              'figure.facecolor': T['bg'], 'axes.facecolor': T['bg'], 'savefig.facecolor': T['bg']}
+        with plt.rc_context(rc):
+            fig, (ax_ram, ax_lat) = plt.subplots(1, 2, figsize=(9.4, 3.9), gridspec_kw=dict(wspace=0.5))
+            lh = 11*1.35
+
+            def lines(ax, xy, rows, dx, dy, ha='left'):
+                # rows are (text, colour, bold); dy centres the first row relative to the point.
+                for i, (text, color, bold) in enumerate(rows):
+                    ax.annotate(text, xy, xytext=(dx, dy - i*lh), textcoords='offset points', ha=ha,
+                                va='center', color=color, fontweight='bold' if bold else 'normal',
+                                annotation_clip=False)
+
+            def dot(ax, x, y, color):
+                ax.plot([x], [y], 'o', ms=7, color=color, mec=T['bg'], mew=2, zorder=6, clip_on=False)
+
+            (vx, vy), (hx, hy) = sizing['Vinyl'], sizing['Hogan']
+            for x, y, color in ((vx, vy, T['vinyl']), (hx, hy, T['hogan'])):
+                ax_ram.plot(x, y, color=color, lw=2.2, solid_capstyle='round', zorder=4)
+                dot(ax_ram, x[-1], y[-1], color)
+            lines(ax_ram, (vx[-1], vy[-1]), [('Vinyl', T['ink'], True), (f'{vy[-1]:.1f} GiB', T['ink2'], False)], 10, 0)
+            lines(ax_ram, (hx[-1], hy[-1]), [('Vinyl + Hogan', T['ink'], True), (f'{hy[-1]:.1f} GiB', T['ink2'], False)],
+                  0, 10 + 1.5*lh, ha='right')
+            ax_ram.set_xlim(0, 4.15)
+            ax_ram.set_ylim(0, 26)
+            ax_ram.set_xticks([0, 1, 2, 3, 4], ['0', '1M', '2M', '3M', '4M'])
+            ax_ram.set(xlabel='Cached 15 KB objects', ylabel='Cache RAM (GiB)', title='RAM as the cache grows')
+
+            ax_lat.plot(xs, disk, color=T['hogan'], lw=2.2, solid_capstyle='round', zorder=4)
+            ax_lat.plot(xs, vinyl, color=T['vinyl'], lw=2.2, solid_capstyle='round', zorder=4)
+            # The two RAM results coincide, so Hogan's are open markers on Vinyl's line, not a second line.
+            ax_lat.plot(xs, hot, 'o', ms=8, mfc=T['bg'], mec=T['hogan'], mew=1.8, zorder=5, clip_on=False)
+            dot(ax_lat, xs[-1], disk[-1], T['hogan'])
+            lines(ax_lat, (xs[-1], disk[-1]), [('Hogan, disk', T['hogan_text'], True), (f'{disk[-1]:.2f} ms', T['ink2'], False)], 12, 0)
+            end = (xs[-1], (vinyl[-1] + hot[-1])/2)
+            lines(ax_lat, end, [('Vinyl', T['vinyl'], True), ('Hogan, RAM', T['hogan_text'], True)], 30, lh/2)
+            lines(ax_lat, end, [(both, T['ink2'], False)], 12, -1.5*lh)
+            for dy, style in ((lh/2, dict(marker='_', ms=12, mew=2.4, color=T['vinyl'])),
+                              (-lh/2, dict(marker='o', ms=8, mfc=T['bg'], mec=T['hogan'], mew=1.8))):
+                ax_lat.plot([end[0]], [end[1]], ls='', clip_on=False, zorder=6,
+                            transform=offset_copy(ax_lat.transData, fig=fig, x=19, y=dy, units='points'), **style)
+            ax_lat.set_xlim(0, 30.5)
+            ax_lat.set_ylim(0, 0.3)
+            ax_lat.set_yticks([0, 0.1, 0.2, 0.3])
+            ax_lat.set_xticks([0, 10, 20, 30], ['0', '10k', '20k', '30k'])
+            ax_lat.set(xlabel='Offered GET/s', ylabel='p99 read latency (ms)', title='Read latency, 1M objects')
+            # tight_layout skips a grid with explicit spacing, and warns.
+            save(fig, 'readme-overview'+suffix, tight_layout=False)
 
 
 if a.readme:
