@@ -13,6 +13,7 @@ from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter
 
 p = argparse.ArgumentParser()
 p.add_argument('--vinyl', choices=('xkey', 'cachetag'), default='xkey')
+p.add_argument('--readme', action='store_true', help='generate only the Vinyl (malloc) vs Hogan README overview chart')
 p.add_argument('runs', type=Path)
 p.add_argument('output', type=Path)
 a = p.parse_args()
@@ -20,6 +21,10 @@ a.output.mkdir(parents=True, exist_ok=True)
 configs = [('Vinyl', 'malloc-'+a.vinyl), ('Fellow', 'fellow'), ('Hogan', 'hogan')]
 colors = dict(Vinyl='#257de0', Fellow='#d65b16', Hogan='#008d71')
 expected = [line.split()[0] for line in Path(__file__).with_name('comparison.list').read_text().splitlines() if line.strip() and not line.startswith('#')]
+if a.readme:
+    vinyl_tag = 'Vinyl-'+a.vinyl
+    expected = [n for n in expected if n == 'calibration' or n in (f'sizing-{vinyl_tag}', 'sizing-Hogan')
+                or n.startswith((f'reads-{vinyl_tag}-', 'reads-Hogan-'))]
 runs = {}
 for path in sorted(a.runs.glob('*/summary.json')):
     if path.parent.name not in expected:
@@ -32,7 +37,7 @@ if missing:
     raise SystemExit('Campaign incomplete: '+', '.join(missing))
 accepted = [s for s in runs.values() if s['run_ok']]
 image_ids = {s['build'].get('image_id') for s in accepted}
-if len(image_ids) != 1 or None in image_ids:
+if None in image_ids or (not a.readme and len(image_ids) != 1):
     raise SystemExit('Accepted runs must share one recorded image identity')
 if any(s['cpu_pinning'] != 'honoured' for s in accepted):
     raise SystemExit('Accepted runs require honoured CPU pinning')
@@ -87,6 +92,70 @@ def phase_value(s, phase, field='p99_ms'):
         if not support: return None
     return d.get('from_schedule', {}).get(field)
 
+
+def readme_chart():
+    fig, (ax_ram, ax_lat) = plt.subplots(1, 2, figsize=(10.5, 4.0))
+    for label, legend_label, marker in (('Vinyl', 'Vinyl (malloc)', 'o'), ('Hogan', 'Vinyl + Hogan', '^')):
+        ss = selected('sizing-', label)
+        if not ss:
+            continue
+        rows = [r for r in ss[0]['detail']['checkpoints'] if r['verified']]
+        xs = [r['n']/1e6 for r in rows]
+        ys = [r['memory']['memory_current']['median']/2**30 for r in rows]
+        ax_ram.plot(xs, ys, f'{marker}-', label=legend_label, color=colors[label])
+        if xs:
+            last_x, last_y = xs[-1], ys[-1]
+            if label == 'Vinyl':
+                ax_ram.annotate(f'{last_y:.1f} GiB at {last_x:g}M',
+                                (last_x, last_y), xytext=(8, -4),
+                                textcoords='offset points', ha='left', va='center',
+                                fontsize=9, color=colors[label])
+            else:
+                disk_gib = rows[-1]['store_total']['allocated'] / 2**30
+                ax_ram.annotate(f'{last_y:.1f} GiB RAM at {last_x:g}M\n({disk_gib:.1f} GiB on disk)',
+                                (last_x, last_y), xytext=(0, 10),
+                                textcoords='offset points', ha='right', va='bottom',
+                                fontsize=9, color=colors[label])
+    ax_ram.set(xlabel='Cached 15 KB objects (millions)', ylabel='Cache RAM (GiB)',
+               title='RAM usage as the cache grows')
+    ax_ram.set_xlim(-0.15, 4.2)
+    ax_ram.set_ylim(0, 26)
+    ax_ram.legend(loc='upper right')
+
+    rates = [1000, 5000, 10000, 20000, 30000]
+    lat_series = [
+        ('Vinyl', 'uniform', 'Vinyl (malloc, RAM)', 'o-', dict(linewidth=1.8, markersize=5.0, zorder=5)),
+        ('Hogan', 'uniform', 'Vinyl + Hogan (random, NVMe)', '^-', dict(linewidth=1.8, markersize=6.5, zorder=4)),
+        ('Hogan', 'hot', 'Vinyl + Hogan (hot, RAM)', 's--', dict(linewidth=2.2, markersize=8.5, markerfacecolor='white', markeredgewidth=1.8, zorder=3)),
+    ]
+    for label, kind, legend_label, style, kw in lat_series:
+        ss = selected('reads-', label)
+        vals = [[v for s in ss if (v := phase_value(s, f'{kind}-{r}')) is not None] for r in rates]
+        means = [statistics.mean(v) if v else math.nan for v in vals]
+        xs = [r/1000 for r in rates]
+        ax_lat.plot(xs, means, style, color=colors[label], label=legend_label, **kw)
+        ax_lat.fill_between(xs, [min(v) if v else math.nan for v in vals],
+                            [max(v) if v else math.nan for v in vals],
+                            color=colors[label], alpha=.15, zorder=kw['zorder']-2)
+        if math.isfinite(means[-1]):
+            if label == 'Hogan' and kind == 'uniform':
+                ax_lat.annotate(f'{means[-1]:.2f} ms', (xs[-1], means[-1]),
+                                xytext=(0, 8), textcoords='offset points',
+                                ha='right', va='bottom', fontsize=9, color=colors[label])
+            elif label == 'Vinyl':
+                ax_lat.annotate(f'{means[-1]:.2f} ms', (xs[-1], means[-1]),
+                                xytext=(0, -14), textcoords='offset points',
+                                ha='right', va='top', fontsize=9, color=colors[label])
+    ax_lat.set(xlabel='Offered GET/s (thousands)', ylabel='Read p99 latency (ms)',
+               title='Read latency at 1M objects')
+    ax_lat.set_ylim(0, 0.5)
+    ax_lat.legend(loc='upper left')
+    save(fig, 'readme-overview')
+
+
+if a.readme:
+    readme_chart()
+    raise SystemExit(0)
 
 report = ['# Operator comparison evidence', '', 'Methods and reproduction commands are in benchmark/README.md. These are observed configuration results, not release acceptance.', '', 'This report retains failed runs and invalid phases. Chart gaps mean no valid, calibration-supported measurement; they never mean zero. Paced read sweeps require clean calibration at least 25% above the offered rate with the same body size, population and hot set. Mixed refill phases have no independent concurrent-refill calibration and are descriptive.', '']
 report += [f'Vinyl baseline: malloc + {a.vinyl}. Accepted runs share image `{next(iter(image_ids))}` and honoured CPU pinning.', '']
@@ -299,3 +368,4 @@ for size in (1000, 128000):
             ram = s['detail'].get('fill_memory', {}).get('memory_current', {}).get('median')
             report.append(f'| {size} | {s["args"]["objects"]} | {config} | {range_text([ram/2**30 if ram is not None else None])} |')
 (a.output/'report.md').write_text('\n'.join(report)+'\n')
+readme_chart()

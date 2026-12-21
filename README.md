@@ -10,7 +10,9 @@ Hogan is a persistent storage backend (a *stevedore*) for [Vinyl Cache](https://
 - **Strict freshness by design:** Mid-fetch purges cannot publish stale pages, disk read failures refetch cleanly from the origin, and crashes start empty so purged content can never come back.
 - **Built on Meta's battle-tested RocksDB:** Instead of a custom storage engine with its own on-disk edge cases, Hogan delegates files, checksums, and space reclamation to RocksDB, growing disk usage dynamically as your cache fills.
 
-If you are deciding between Vinyl's built-in `malloc` storage, Fellow, and Hogan, see [Hogan compared to alternatives](docs/comparison.md).
+![RAM usage and read latency: Vinyl (malloc) vs Vinyl + Hogan](docs/images/readme-overview.png)
+
+*15,000-byte responses on a dedicated Linux NVMe host (Hogan configured with 512 MiB body RAM, 512 MiB RocksDB block cache, and native tags enabled). For full methodology, tag invalidation, restarts, and a comparison with Fellow, see [Hogan compared to alternatives](docs/comparison.md).*
 
 ## How it works
 
