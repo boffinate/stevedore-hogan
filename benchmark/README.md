@@ -313,6 +313,57 @@ benchmark/comparison-report.sh .work/benchmark/runs .work/comparison-xkey xkey
 
 Both sets label the selected RAM setup `Vinyl`; their reports retain the separate xkey/cachetag selection table. The comparison data is preserved in `libvmod-cachetag/docs/20261220_1032_report_xkey-comparison.md` in the sibling checkout. The plotting wrapper installs matplotlib only inside its disposable Docker image.
 
+### Overnight comparison through 50 MiB
+
+`comparison-bodies.list` runs only body-size sensitivity: one calibration and one read trial for each of the four configurations at each size. It leaves the published `comparison.list` reproducible. The 128,000-byte workload (125 KiB) supplies a fresh read reference, with the same population and hot set as the published point but a newly paced fill. The additional sizes use exact binary MiB. Each larger population contains about 19.53 GiB of response bodies.
+
+| Body bytes | Size | Objects | Hot keys | Offered GET/s | Fill / verification clients | Paced clients | Closed clients |
+|---:|---|---:|---:|---|---:|---:|---:|
+| 128,000 | 128 KB anchor | 100,000 | 2,000 | 1,000 / 5,000 / 10,000 | 64 | 64 | 64 |
+| 524,288 | 512 KiB | 40,000 | 512 | 200 / 1,000 / 2,000 | 64 | 64 | 64 |
+| 2,097,152 | 2 MiB | 10,000 | 128 | 50 / 250 / 500 | 64 | 64 | 64 |
+| 5,242,880 | 5 MiB | 4,000 | 50 | 20 / 100 / 200 | 32 | 32 | 32 |
+| 10,485,760 | 10 MiB | 2,000 | 25 | 10 / 50 / 100 | 16 | 16 | 16 |
+| 52,428,800 | 50 MiB | 400 | 5 | 2 / 10 / 20 | 4 | 8 | 4 |
+
+Storage budgets and Fellow's 16,384-byte hint stay fixed, so this compares the published configurations rather than configurations tuned separately for large objects. The hot sets contain at most 256 MiB of bodies. Uniform reads cover populations larger than the disk stores' RAM pools; they do not imply cold disk reads. Use measured device traffic to identify disk activity. Above the anchor, verification probes read 5% of each population; the anchor keeps its original 2% probe. The campaign omits capacity curves, restart tests and purge mixes. The remaining hot baseline uses the lowest offered rate for that cohort.
+
+Population fills schedule 1,024 / 256 / 64 / 25 / 12 / 2 starts per second in table order, about 100–128 MiB/s, identically across all systems and matching calibrations. A local maximum-size unpaced preflight overran Hogan's default save queue and correctly failed inventory verification, so these fills prepare a verified read population rather than measure maximum ingestion capacity. The driver uses absolute start times; delayed workers can catch up in bursts, so the schedule is not a hard bandwidth limit. Reports show the schedule, elapsed time and achieved response throughput. A fill must drain and pass complete inventory plus read probes before measured reads. If a cohort still loses objects, reduce its scheduled fill rate for every configuration and calibration and rerun it from fresh stores; do not relax retention checks.
+
+Matching malloc calibration runs cache and origin sweeps at 25% above each offered rate with the same body size, population, hot set, seed and worker bounds. `--read-grow-max 0` disables additional paced workers; `--verify-workers` bounds probe and hot-warm buffers. Idle side/refill workers are reduced to one. A slot that waits for a worker still invalidates its phase. The report leaves unsupported latency points as gaps, shows medians and sample counts, flags p99 with fewer than 1,000 samples as sparse, and marks insufficient closed-loop calibration without attributing the limit to a component. At 2 GET/s for 30 seconds, p99 is the maximum of only 60 samples.
+
+Build a new image containing the updated harness and driver before running this list. Set the normal host environment from [Running](#running), including disjoint CPU sets, a data-disk `STORE_ROOT`, and a separate `RUNS_ROOT`. Start only when the dedicated host is free; the existing campaign idleness and drift checks remain active. The 30 runs have almost three hours of timed windows and about 78 minutes of scheduled fills, plus drain, probes, sampling, container setup and host checks. The larger malloc cohorts need about 28.5 GiB of available host RAM under the default preflight guard. Check host headroom before launch; do not lower guards to force a run to fit.
+
+```bash
+image=hogan-bench:comparison-bodies
+benchmark/build-image.sh --allow-dirty --sources .work/benchmark/sources --tag "$image"
+export RUNS_ROOT="$PWD/.work/benchmark/body-runs"
+export STORE_ROOT=/data/hogan-comparison-bodies/store
+export CACHE_CPUS=0-3,6-9 LOAD_CPUS=4-5,10-11 LOAD_GOMAXPROCS=4
+```
+
+First check that maximum-size bodies work with short runs on the same image. These validate the harness and retention, not latency claims. Use new run names/directories for every attempt:
+
+```bash
+preflight=(--body-size 52428800 --objects 40 --hot 5 --probe-keys 10
+           --fill-workers 4 --fill-rate 2 --verify-workers 4 --read-workers 8 --read-grow-max 0
+           --side-workers 1 --refill-workers 1 --closed-clients 4
+           --settle 1 --sweep-seconds 3 --closed-seconds 3 --drain-seconds 30)
+benchmark/run.sh body-preflight-calibration "$image" malloc --type calibration \
+  "${preflight[@]}" --rates 1.25,2.5 --origin-rates 1.25,2.5
+for config in malloc-xkey malloc-cachetag fellow hogan; do
+  benchmark/run.sh "body-preflight-$config" "$image" "$config" --type reads \
+    "${preflight[@]}" --rates 1,2 --hot-rate 1 --mix-seconds 3 --mix-rates 0
+done
+
+benchmark/campaign.sh comparison-bodies benchmark/comparison-bodies.list
+benchmark/comparison-report.sh "$RUNS_ROOT" .work/comparison-bodies bodies
+# Optional: select cachetag as the plotted Vinyl baseline.
+benchmark/comparison-report.sh "$RUNS_ROOT" .work/comparison-bodies-cachetag bodies cachetag
+```
+
+The campaign detaches; inspect `$CAMPAIGNS_ROOT/comparison-bodies/status` (default `.work/benchmark/campaigns/comparison-bodies/status`). It stops at the first failed run. Generate the report after it finishes; the report requires all body campaign summaries and one recorded image identity. Keep results in `.work/` until reviewed. The historical results in `docs/comparison.md` remain unchanged until new measurements exist.
+
 ### Comparing memory allocations
 
 `memory-report.py` compares two trials each of untagged Fellow and three Hogan allocations at four million 15,000-byte objects. It pairs RAM measured during the 64-client read window with that window's throughput, and also reports after-fill RAM, sampled maximum RAM, paced latency, CPU and device reads. Fellow's unsupported tag mix remains absent. All eight runs must pass and share an image and workload.

@@ -14,14 +14,17 @@ from matplotlib.transforms import offset_copy
 
 p = argparse.ArgumentParser()
 p.add_argument('--vinyl', choices=('xkey', 'cachetag'), default='xkey')
-p.add_argument('--readme', action='store_true', help='generate only the Vinyl (malloc) vs Hogan README overview chart')
+modes = p.add_mutually_exclusive_group()
+modes.add_argument('--bodies', action='store_true', help='report the separate comparison-bodies.list campaign')
+modes.add_argument('--readme', action='store_true', help='generate only the Vinyl (malloc) vs Hogan README overview chart')
 p.add_argument('runs', type=Path)
 p.add_argument('output', type=Path)
 a = p.parse_args()
 a.output.mkdir(parents=True, exist_ok=True)
 configs = [('Vinyl', 'malloc-'+a.vinyl), ('Fellow', 'fellow'), ('Hogan', 'hogan')]
 colors = dict(Vinyl='#8a3e88', Fellow='#e07a10', Hogan='#2f8cf2')
-expected = [line.split()[0] for line in Path(__file__).with_name('comparison.list').read_text().splitlines() if line.strip() and not line.startswith('#')]
+run_list = 'comparison-bodies.list' if a.bodies else 'comparison.list'
+expected = [line.split()[0] for line in Path(__file__).with_name(run_list).read_text().splitlines() if line.strip() and not line.lstrip().startswith('#')]
 if a.readme:
     vinyl_tag = 'Vinyl-'+a.vinyl
     expected = [n for n in expected if n == 'calibration' or n in (f'sizing-{vinyl_tag}', 'sizing-Hogan')
@@ -77,15 +80,21 @@ def range_text(xs, digits=3):
     return lower if lower == upper else f'{lower}–{upper}'
 
 
+def matching_calibrations(s):
+    defaults = dict(seed=20261211, read_workers=256, read_grow_max=8192)
+    for cal in runs.values():
+        if cal['type'] != 'calibration' or not cal['run_ok']: continue
+        if all(cal['args'].get(k, defaults.get(k)) == s['args'].get(k, defaults.get(k))
+               for k in ('body_size', 'objects', 'hot', 'seed', 'read_workers', 'read_grow_max')):
+            yield cal
+
+
 def phase_value(s, phase, field='p99_ms'):
     d = s['detail']['phases'].get(phase, {})
     if not d.get('valid'): return None
     if phase.startswith(('uniform-', 'hot-')) and phase != 'hot-baseline':
-        args = s['args']
         support = False
-        for cal in runs.values():
-            if cal['type'] != 'calibration' or not cal['run_ok']: continue
-            if any(cal['args'].get(k) != args.get(k) for k in ('body_size', 'objects', 'hot')): continue
+        for cal in matching_calibrations(s):
             kind = phase.split('-')[0]
             cps = [v for v in cal['detail']['phases'].values() if v.get('set') == kind and v.get('target') == f"127.0.0.1:{cal['args']['http_port']}" and v.get('kind') == 'paced']
             for cp in cps:
@@ -93,6 +102,65 @@ def phase_value(s, phase, field='p99_ms'):
                     support = True
         if not support: return None
     return d.get('from_schedule', {}).get(field)
+
+
+def body_report():
+    cohorts = sorted({(s['args']['body_size'], s['args']['objects']) for name, s in runs.items() if name.startswith('body-')})
+    report.extend(['', '## Body-size sensitivity', '', 'One trial per setup and size. Storage budgets and Fellow’s object-size hint remain fixed. Hot sets contain at most 256 MiB of bodies; uniform populations exceed the disk stores’ RAM budgets. Uniform does not mean cold disk: read the measured device traffic. Rates and client counts vary by cohort, so compare systems within a cohort. These are sensitivity checks, not a ranking of small differences. Charts show median latency; p99 below 1,000 samples is labelled sparse (with 60 samples it is the maximum). CPU and device traffic use successful reads completed within the same sampler interval.', '', '| Body bytes | Objects | Setup | Phase | Offered GET/s | Delivered GET/s | Delivered MiB/s | Samples | Calibrated p50 ms | Calibrated p99 ms | Cache CPU ms/MiB | Device reads/MiB | Device MiB/delivered MiB | Status |', '|---:|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|'])
+    for kind in ('uniform', 'hot'):
+        fig, axes = plt.subplots(math.ceil(len(cohorts)/2), 2, figsize=(11, 3.5*math.ceil(len(cohorts)/2)), squeeze=False)
+        for ax, (size, pop) in zip(axes.flat, cohorts):
+            for label, config in configs:
+                ss = selected(f'body-{size}-', label)
+                rates = sorted({float(r) for s in ss for r in s['args']['rates'].split(',')})
+                means = []
+                for rate in rates:
+                    phase = f'{kind}-{int(rate)}'
+                    vals = []
+                    for s in ss:
+                        if rate not in [float(r) for r in s['args']['rates'].split(',')]: continue
+                        d = s['detail']['phases'].get(phase, {})
+                        value = phase_value(s, phase, 'p50_ms')
+                        if value is not None: vals.append(value)
+                        w = d.get('window_deltas', {})
+                        delivered = d.get('delivered_per_s')
+                        cpu = w.get('cache_cgroup_cpu_seconds')
+                        n = w.get('driver_delivered_in_interval')
+                        ios = w.get('device_reads')
+                        io_bytes = w.get('device_read_bytes')
+                        samples = d.get('measured', {}).get('offered', 0)
+                        p99 = range_text([phase_value(s, phase)])
+                        if value is not None and samples < 1000: p99 += ' (sparse)'
+                        status = 'calibrated' if value is not None else '; '.join(d.get('invalid_reasons', [])) or 'no matching calibration headroom'
+                        delivered_mib = n*size/2**20 if n else None
+                        report.append(f'| {size} | {pop} | {label} | {kind} | {rate:g} | {range_text([delivered], 1)} | {range_text([delivered*size/2**20 if delivered is not None else None], 1)} | {samples} | {range_text([value])} | {p99} | {range_text([cpu*1000/delivered_mib if value is not None and cpu is not None and delivered_mib else None])} | {range_text([ios/delivered_mib if value is not None and ios is not None and delivered_mib else None])} | {range_text([io_bytes/(n*size) if value is not None and io_bytes is not None and n else None])} | {status} |')
+                    means.append(statistics.mean(vals) if vals else math.nan)
+                ax.plot(rates, means, 'o-', label=label, color=colors[label])
+            ax.set(xlabel='Offered GET/s', ylabel=f'{kind.capitalize()} p50 (ms)', title=f'{size:,} bytes; {pop:,} objects')
+            log_latency(ax)
+            ax.legend()
+        for ax in list(axes.flat)[len(cohorts):]: ax.set_visible(False)
+        save(fig, f'body-{kind}-latency')
+
+    report.extend(['', '## Population preparation, RAM and closed-loop uniform reads', '', 'Fills are paced preparation, not maximum fill-speed measurements. The scheduled start rate is identical across systems within a cohort; delayed workers can catch up in bursts, so it is not a hard bandwidth limit. Delivered fill rates measure responses; asynchronous persistence can finish later. RAM includes charged OS file cache after fill and drain. Closed-loop figures are achieved throughput at the stated clients; insufficient or missing generator headroom prevents a storage-capacity claim.', '', '| Body bytes | Objects | Setup | Fill clients | Fill schedule MiB/s | Fill elapsed s | Delivered fill MiB/s | After-fill RAM GiB | Closed clients | Closed GET/s | Closed MiB/s | Generator headroom |', '|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|'])
+    for size, pop in cohorts:
+        for label, config in configs:
+            for s in selected(f'body-{size}-', label):
+                detail = s['detail']
+                fill = detail.get('fill', {}).get('rate_per_s')
+                ram = (detail.get('fill_memory') or {}).get('memory_current', {}).get('median')
+                cp = detail['phases'].get('closed', {})
+                throughput = cp.get('measured', {}).get('throughput_rps') if cp.get('valid') else None
+                refs = []
+                for cal in matching_calibrations(s):
+                    c = cal['detail']['phases'].get('closed', {})
+                    ref = c.get('measured', {}).get('throughput_rps')
+                    if c.get('valid') and c.get('clients') == cp.get('clients') and ref is not None: refs.append(ref)
+                status = 'unavailable' if throughput is None else 'uncalibrated' if not refs else 'at least 25%' if max(refs) >= 1.25*throughput else 'insufficient'
+                schedule = s['args'].get('fill_rate', 0)*size/2**20
+                elapsed = detail.get('fill', {}).get('seconds')
+                report.append(f'| {size} | {pop} | {label} | {s["args"]["fill_workers"]} | {range_text([schedule], 1) if schedule else "unpaced"} | {range_text([elapsed], 1)} | {range_text([fill*size/2**20 if fill is not None else None], 1)} | {range_text([ram/2**30 if ram is not None else None])} | {cp.get("clients", "—")} | {range_text([throughput], 1)} | {range_text([throughput*size/2**20 if throughput is not None else None], 1)} | {status} |')
+    (a.output/'report.md').write_text('\n'.join(report)+'\n')
 
 
 README_THEMES = {
@@ -186,8 +254,12 @@ report += [f'Vinyl baseline: malloc + {a.vinyl}. Accepted runs share image `{nex
 report += ['| Run | Completed checks | Invalid paced phases |', '|---|---|---|']
 for name, s in runs.items():
     phases = s.get('detail', {}).get('phases', {})
-    invalid = [k for k, v in phases.items() if v.get('kind') == 'paced' and not v.get('valid')]
+    invalid = [k+': '+('; '.join(v.get('invalid_reasons', [])) or 'invalid') for k, v in phases.items() if v.get('kind') == 'paced' and not v.get('valid')]
     report.append(f'| {name} | {s["run_ok"]} | {", ".join(invalid) or "none"} |')
+
+if a.bodies:
+    body_report()
+    raise SystemExit(0)
 
 for chart, key, ylabel in [('chart1-ram', 'ram', 'Cache cgroup RAM (GiB)'), ('chart2-disk', 'disk', 'Used store above empty (GiB)')]:
     if key == 'disk':

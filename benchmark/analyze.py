@@ -175,6 +175,7 @@ def window_deltas(S, t0, t1, ids, recs=None):
             lo, hi = pre['time']*1e9, post['time']*1e9
             n = sum(1 for r in recs if lo <= r[1] < hi)
             b['driver_requests_in_interval'] = n
+            b['driver_delivered_in_interval'] = sum(1 for r in recs if r[5] == 0 and r[6] & OK and lo <= r[2] < hi)
             if n:
                 b['cache_cgroup_cpu_s_per_1000_driver_requests'] = round(b['cache_cgroup_cpu_seconds']*1000/n, 4)
     return b

@@ -50,6 +50,8 @@ p.add_argument('--fill-workers', type=int, default=64)
 p.add_argument('--fill-rate', type=float, default=0, help='fills started per second in every fill; 0 fills as fast as --fill-workers clients go')
 p.add_argument('--count-failed-fetches', action='store_true', help='fill-loss: a fill request that fails (transport error, cut-off response or a status other than 200) is counted and reported instead of failing the run; for a cache whose RAM is smaller than the bodies in transfer')
 p.add_argument('--read-workers', type=int, default=256, help='paced read workers at start, each with its own keep-alive connection; the driver adds workers while all are busy')
+p.add_argument('--read-grow-max', type=int, default=8192, help='maximum additional paced read workers; 0 keeps response buffers bounded for large bodies')
+p.add_argument('--verify-workers', type=int, default=64, help='workers for read-back probes and hot-set warm-up')
 p.add_argument('--side-workers', type=int, default=64)
 p.add_argument('--refill-workers', type=int, default=64)
 p.add_argument('--closed-clients', type=int, default=64)
@@ -70,8 +72,8 @@ p.add_argument('--purge-timeout', default='600s')
 p.add_argument('--guard-mem-gib', type=float, default=4)
 p.add_argument('--guard-disk-gib', type=float, default=50)
 p.add_argument('--guard-factor', type=float, default=1.25)
-p.add_argument('--initial-slope-ram', type=float, help='bytes of cache RAM per object assumed until a checkpoint has been measured [17000 for malloc, 4096 otherwise]')
-p.add_argument('--initial-slope-disk', type=float, help='bytes of store per object assumed likewise [0 for malloc, 32768 otherwise]')
+p.add_argument('--initial-slope-ram', type=float, help='bytes of cache RAM per object assumed until measured [max(17000, body-size+2000) for malloc, 4096 otherwise]')
+p.add_argument('--initial-slope-disk', type=float, help='bytes of store per object assumed likewise [0 for malloc, max(32768, body-size+4096) otherwise]')
 p.add_argument('--origin-rates', default='10000,20000,30000,40000', help='calibration: paced rates sent straight to the origin')
 p.add_argument('--ramcheck-groups', type=int, default=10, help='ramcheck: groups of the oldest ids purged')
 p.add_argument('--vsc-every', type=int, default=5, help='full counter set every n-th sample; the main, engine and xkey counters every second')
@@ -89,6 +91,8 @@ if a.type == 'fill-loss' and a.config != 'hogan':
     p.error('fill-loss runs read Hogan\'s counters; use --config hogan')
 if a.count_failed_fetches and a.type != 'fill-loss':
     p.error('--count-failed-fetches applies to --type fill-loss')
+if a.read_grow_max < 0 or a.read_workers < 1 or a.verify_workers < 1:
+    p.error('read and verification workers must be positive; --read-grow-max must be nonnegative')
 if a.second_restart_objects and a.type != 'restart':
     p.error('--second-restart-objects belongs to restart runs')
 if a.restart_purge_tag and a.restart_purge_tag not in ('c00', 'c05', 'c10', 'c25', 'c50'):
@@ -118,8 +122,10 @@ CACHETAG = a.config == 'malloc-cachetag'
 TAGS = a.config not in ('malloc', 'fellow')
 if a.url_purge and a.type != 'reads': p.error('--url-purge requires --type reads')
 if not TAGS and a.type in ('purge', 'ramcheck'): p.error('this configuration has no tag invalidation')
-if a.initial_slope_ram is None: a.initial_slope_ram = 17000 if MALLOC else 4096
-if a.initial_slope_disk is None: a.initial_slope_disk = 0 if MALLOC else 32768
+# Body bytes dominate large-object fills; estimates based only on the main
+# 15 KB workload would let the preflight admit a cache larger than host RAM.
+if a.initial_slope_ram is None: a.initial_slope_ram = max(17000, a.body_size + 2000) if MALLOC else 4096
+if a.initial_slope_disk is None: a.initial_slope_disk = 0 if MALLOC else max(32768, a.body_size + 4096)
 POP = max(int(x) for x in a.checkpoints.split(',')) if a.type == 'sizing' else (a.objects + a.new_objects if a.type == 'cold-purge' else a.objects)
 HOT_LIMIT = a.objects if a.type == 'cold-purge' else 0
 phase = 'startup'
@@ -391,12 +397,12 @@ def drv_wait(label, pr):
 def forbid(on):
     ctl('/forbid?on=' + ('1' if on else '0'), post=True)
 
-def read_hits(label, spec, workers=64, bitmap=False):
+def read_hits(label, spec, workers=None, bitmap=False):
     """Reads keys that must all be cached: the origin refuses every fetch."""
     f0 = fetchstats()['forbidden']
     forbid(True)
     try:
-        s = drv(label, 'read', set=spec, workers=workers, bitmap=(str(R/f'{label}.bitmap') if bitmap else None))
+        s = drv(label, 'read', set=spec, workers=a.verify_workers if workers is None else workers, bitmap=(str(R/f'{label}.bitmap') if bitmap else None))
     finally:
         forbid(False)
     s['origin_fetches_refused'] = fetchstats()['forbidden']-f0
@@ -654,7 +660,7 @@ def checkpoint(label, n, prev, fill_label):
     return res
 
 def warm_hot(label):
-    return read_hits(label, 'hot', workers=64)
+    return read_hits(label, 'hot')
 
 def warm_cohort(label, spec):
     """Two passes with a drain between them: pass 1 reloads cold HO_F_STUB
@@ -724,7 +730,7 @@ def paced(label, rate, set_, measure, settle=None, purge_after=None, **extra):
         quiet_window = (st, mf, en)
     try:
         pr = drv_async(label, 'paced', rate=rate, set=set_, start=f'{st:.6f}', measure_from=f'{mf:.6f}', end=f'{en:.6f}',
-                       workers=a.read_workers, side_workers=a.side_workers, refill_workers=a.refill_workers, **extra)
+                       workers=a.read_workers, grow_max=a.read_grow_max, side_workers=a.side_workers, refill_workers=a.refill_workers, **extra)
         s = drv_wait(label, pr)
     finally:
         if purge_after is None:
@@ -759,7 +765,7 @@ def expect_no_fetches(label, s):
         fail(label, 'origin-fetches', origin=s['origin_since_mark'])
 
 def fill_and_verify(n):
-    """Fresh store to n objects, drained and verified, for the 1M runs."""
+    """Fresh store to n objects, drained and verified before measured reads."""
     h = headroom(0, n, a.initial_slope_ram, a.initial_slope_disk)
     wjson('headroom-fill.json', h)
     if not h['ok']:
@@ -767,7 +773,9 @@ def fill_and_verify(n):
     s = fill('fill', n, 0)
     if s.get('guard_stopped'):
         fail('fill', 'guard-stopped', reason=s.get('guard_reason'), filled_to=s.get('filled_to')); return False
-    drain('fill-drain')
+    dr = drain('fill-drain')
+    if not dr['drained']:
+        fail('fill', 'not-drained', busy=dr['busy']); return False
     tn, last = ten('fill-ten')
     inv = inventory('fill', n, last['vsc'])
     if not inv['ok']:
