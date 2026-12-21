@@ -25,7 +25,7 @@ server s1 {
 	txresp -hdr "X-Gen: 1" -body "e-1"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M" \
 	-arg "-pban_lurker_sleep=0.01" \
@@ -50,75 +50,75 @@ client c1 {
 } -run
 
 server s1 -wait
-vinyl v1 -expect HOGAN.hogan.c_persist == 5
-vinyl v1 -expect HOGAN.hogan.c_meta_update == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 5
+vcache v1 -expect HOGAN.hogan.c_meta_update == 0
 
-vinyl v1 -stop
-vinyl v1 -start
+vcache v1 -stop
+vcache v1 -start
 
-vinyl v1 -expect HOGAN.hogan.c_restored == 5
-vinyl v1 -expect HOGAN.hogan.c_restore_newest == 5
-vinyl v1 -expect HOGAN.hogan.c_restore_skip == 0
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.c_meta_update == 5
+vcache v1 -expect HOGAN.hogan.c_restored == 5
+vcache v1 -expect HOGAN.hogan.c_restore_newest == 5
+vcache v1 -expect HOGAN.hogan.c_restore_skip == 0
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_meta_update == 5
 # The expiry thread's OEV_TTLCHG for each restored object finds the record
 # it already has.
-vinyl v1 -expect HOGAN.hogan.c_meta_skip == 5
+vcache v1 -expect HOGAN.hogan.c_meta_skip == 5
 # The old placeholder is retired once BAN_Compile() lets go of the list at
 # the end of the start.
-vinyl v1 -expect MAIN.bans == 1
+vcache v1 -expect MAIN.bans == 1
 
 client c1 {
 	txreq -url "/a"
 	rxresp
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.body == "a-1"
 	txreq -url "/b"
 	rxresp
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	txreq -url "/c"
 	rxresp
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	txreq -url "/d"
 	rxresp
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	txreq -url "/e"
 	rxresp
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.body == "e-1"
 } -run
 
-vinyl v1 -expect MAIN.backend_req == 0
-vinyl v1 -expect MAIN.bans_tested == 0
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.c_meta_update == 5
-vinyl v1 -expect HOGAN.hogan.c_meta_skip == 5
+vcache v1 -expect MAIN.backend_req == 0
+vcache v1 -expect MAIN.bans_tested == 0
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_meta_update == 5
+vcache v1 -expect HOGAN.hogan.c_meta_skip == 5
 
-vinyl v1 -stop
-vinyl v1 -start
+vcache v1 -stop
+vcache v1 -start
 
-vinyl v1 -expect HOGAN.hogan.c_restored == 5
-vinyl v1 -expect HOGAN.hogan.c_restore_newest == 5
-vinyl v1 -expect HOGAN.hogan.c_restore_skip == 0
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.c_meta_update == 5
+vcache v1 -expect HOGAN.hogan.c_restored == 5
+vcache v1 -expect HOGAN.hogan.c_restore_newest == 5
+vcache v1 -expect HOGAN.hogan.c_restore_skip == 0
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_meta_update == 5
 
 client c1 {
 	txreq -url "/a"
 	rxresp
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.body == "a-1"
 	txreq -url "/c"
 	rxresp
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.body == "c-1"
 	txreq -url "/e"
 	rxresp
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.body == "e-1"
 } -run
 
-vinyl v1 -expect MAIN.backend_req == 0
-vinyl v1 -expect HOGAN.hogan.c_meta_update == 5
+vcache v1 -expect MAIN.backend_req == 0
+vcache v1 -expect HOGAN.hogan.c_meta_update == 5
 
-vinyl v1 -vsc HOGAN.*
+vcache v1 -vsc HOGAN.*

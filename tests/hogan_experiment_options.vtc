@@ -3,7 +3,7 @@ vtest "hogan: the RocksDB tuning options have their defaults, are checked, reach
 # Values that make no sense are refused at start.
 shell {
 	check() {
-		if out=$(timeout 20 vinyld -F -n ${tmpdir}/bad -a 127.0.0.1:0 \
+		if out=$(timeout 20 ${vcache_daemon} -F -n ${tmpdir}/bad -a 127.0.0.1:0 \
 		    -b none -E ${libhogan} \
 		    -s "hogan=hogan,${tmpdir}/bad.db,16M,$1" 2>&1); then
 			echo "accepted: $1" >&2
@@ -33,14 +33,14 @@ shell {
 # no command line shows, and each of them changed by its option.
 # HOGAN_EXPERIMENT_SUITE changes them, so the bare store is checked
 # only in a build without it.
-# -j none, as the vinyl instances below have: where a vinyl user exists, as
-# after installing Vinyl's packages, the cache process would run as that
+# -j none, as the instances below have: where a service user exists, as
+# after installing engine packages, the cache process would run as that
 # user and could not open a store inside the test's private directory.
 shell {
 	n=0
 	running() {
 		n=$((n + 1))
-		timeout 30 vinyld -j none -F -n ${tmpdir}/run$n -a 127.0.0.1:0 \
+		timeout 30 ${vcache_daemon} -j none -F -n ${tmpdir}/run$n -a 127.0.0.1:0 \
 		    -b none -E ${libhogan} \
 		    -s "hogan=hogan,${tmpdir}/run$n.db,16M$1" \
 		    > ${tmpdir}/run$n.out 2>&1 &
@@ -73,7 +73,7 @@ server s1 {
 # Values other than the defaults and other than the ones an experiment
 # suite build is likely to start from, so that this also shows a store's
 # own options winning over both.
-vinyl v1 -jail "-jnone" -arg "-E${libhogan}" \
+vcache v1 -jail "-jnone" -arg "-E${libhogan}" \
     -arg "-shogan=hogan,${tmpdir}/h1,16M,memtable=16M,sst_index=fixed,flush_threads=3,small_memtable_div=2,body_memtables=4,read_filter=12,read_pin_l0=1" \
     -vcl+backend { sub vcl_backend_response { set beresp.ttl = 1h; } } -start
 client c1 -connect ${v1_sock} {
@@ -81,8 +81,8 @@ client c1 -connect ${v1_sock} {
 	rxresp
 	expect resp.body == "kept"
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist == 1
-vinyl v1 -stop
+vcache v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -stop
 
 shell {
 	python3 -c '
@@ -113,23 +113,23 @@ for n in ("default", "meta", "fixed", "body", "tag_gen"):
 
 # The same store again: the sync at open meets a log that exists, and the
 # clean stop above lost nothing.
-vinyl v2 -jail "-jnone" -arg "-E${libhogan}" \
+vcache v2 -jail "-jnone" -arg "-E${libhogan}" \
     -arg "-shogan=hogan,${tmpdir}/h1,16M,memtable=16M,sst_index=fixed,flush_threads=3,small_memtable_div=2,body_memtables=4,read_filter=12,read_pin_l0=1" \
     -vcl+backend { sub vcl_backend_response { set beresp.ttl = 1h; } } -start
-vinyl v2 -expect HOGAN.hogan.c_restored == 1
+vcache v2 -expect HOGAN.hogan.c_restored == 1
 client c2 -connect ${v2_sock} {
 	txreq -url /kept
 	rxresp
 	expect resp.body == "kept"
 } -run
-vinyl v2 -expect MAIN.backend_req == 0
-vinyl v2 -stop
+vcache v2 -expect MAIN.backend_req == 0
+vcache v2 -stop
 
 # A store that names none of the options: the defaults reach RocksDB.
-vinyl v4 -jail "-jnone" -arg "-E${libhogan}" \
+vcache v4 -jail "-jnone" -arg "-E${libhogan}" \
     -arg "-shogan=hogan,${tmpdir}/h4,16M,memtable=16M" \
     -vcl { backend none none; } -start
-vinyl v4 -stop
+vcache v4 -stop
 
 shell {
 	test -n "$HOGAN_EXPERIMENT_SUITE" || python3 -c '
@@ -159,10 +159,10 @@ assert all(tb(n)["index_type"] == "kTwoLevelIndexSearch" for n in ("default", "m
 }
 
 # Each of them at its earlier value or off.
-vinyl v3 -jail "-jnone" -arg "-E${libhogan}" \
+vcache v3 -jail "-jnone" -arg "-E${libhogan}" \
     -arg "-shogan=hogan,${tmpdir}/h3,16M,memtable=16M,read_filter=0,read_pin_l0=0,flush_threads=1,small_memtable_div=8,body_memtables=3" \
     -vcl { backend none none; } -start
-vinyl v3 -stop
+vcache v3 -stop
 
 shell {
 	python3 -c '

@@ -9,7 +9,7 @@ server s1 {
 	txresp -hdr "X-Cache-Tags: keep" -body "b"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_reaper_delay=100" \
 	-vcl+backend {
@@ -39,13 +39,13 @@ client c1 {
 } -run
 
 server s1 -wait
-vinyl v1 -expect HOGAN.hogan.c_persist == 2
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.g_objects == 2
+vcache v1 -expect HOGAN.hogan.c_persist == 2
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.g_objects == 2
 
-vinyl v1 -stop
+vcache v1 -stop
 
-vinyl v2 -jail "-jnone" \
+vcache v2 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_reaper_delay=100" \
 	-vcl {
@@ -65,8 +65,8 @@ vinyl v2 -jail "-jnone" \
 		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
 	} -start
 
-vinyl v2 -expect HOGAN.hogan.c_restored == 2
-vinyl v2 -expect HOGAN.hogan.g_tag_registry_bytes > 0
+vcache v2 -expect HOGAN.hogan.c_restored == 2
+vcache v2 -expect HOGAN.hogan.g_tag_registry_bytes > 0
 
 client c2 -connect ${v2_sock} {
 	txreq -req PURGE -url "/" -hdr "X-Purge-Tag: t1"
@@ -74,10 +74,10 @@ client c2 -connect ${v2_sock} {
 	expect resp.status == 200
 } -run
 
-vinyl v2 -expect HOGAN.hogan.c_reaper_pass >= 1
-vinyl v2 -expect HOGAN.hogan.c_reaper_killed == 1
-vinyl v2 -expect HOGAN.hogan.c_delete == 1
-vinyl v2 -expect HOGAN.hogan.g_objects == 1
+vcache v2 -expect HOGAN.hogan.c_reaper_pass >= 1
+vcache v2 -expect HOGAN.hogan.c_reaper_killed == 1
+vcache v2 -expect HOGAN.hogan.c_delete == 1
+vcache v2 -expect HOGAN.hogan.g_objects == 1
 
 client c2 -connect ${v2_sock} {
 	txreq -url "/b"
@@ -85,4 +85,4 @@ client c2 -connect ${v2_sock} {
 	expect resp.body == "b"
 } -run
 
-vinyl v2 -expect MAIN.backend_req == 0
+vcache v2 -expect MAIN.backend_req == 0

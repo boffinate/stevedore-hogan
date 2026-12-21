@@ -19,7 +19,7 @@ server s1 -repeat 20 {
 	txresp -bodylen 900000
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M" \
 	-vcl+backend {
@@ -32,10 +32,10 @@ vinyl v1 -jail "-jnone" \
 shell -exit 0 -expect " 0 errors" {
 	HOGAN_SETTLE="${v1_name} 1" python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} r 0 19 900000 miss
 }
-vinyl v1 -expect HOGAN.hogan.c_persist == 20
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.g_objects == 20
-vinyl v1 -stop
+vcache v1 -expect HOGAN.hogan.c_persist == 20
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.g_objects == 20
+vcache v1 -stop
 
 shell {cp -a ${tmpdir}/hogan.db ${tmpdir}/hogan2.db}
 
@@ -45,7 +45,7 @@ server s1 -repeat 1 {
 	txresp -bodylen 900000
 } -start
 
-vinyl v2 -jail "-jnone" \
+vcache v2 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,objects=12" \
 	-vcl+backend {
@@ -54,10 +54,10 @@ vinyl v2 -jail "-jnone" \
 		set beresp.http.X-Obj = bereq.url;
 	}
 } -start
-vinyl v2 -expect HOGAN.hogan.c_restored == 12
-vinyl v2 -expect HOGAN.hogan.c_restore_capped == 8
-vinyl v2 -expect HOGAN.hogan.c_restore_skip == 0
-vinyl v2 -expect HOGAN.hogan.g_objects == 12
+vcache v2 -expect HOGAN.hogan.c_restored == 12
+vcache v2 -expect HOGAN.hogan.c_restore_capped == 8
+vcache v2 -expect HOGAN.hogan.c_restore_skip == 0
+vcache v2 -expect HOGAN.hogan.g_objects == 12
 
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v2_addr} ${v2_port} r 8 19 900000 hit
@@ -65,11 +65,11 @@ shell -exit 0 -expect " 0 errors" {
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v2_addr} ${v2_port} r 0 0 900000 miss
 }
-vinyl v2 -expect MAIN.backend_req == 1
-vinyl v2 -expect HOGAN.hogan.c_cap_nuke_objects == 1
-vinyl v2 -expect HOGAN.hogan.g_objects == 12
-vinyl v2 -expect HOGAN.hogan.c_reload_fail == 0
-vinyl v2 -stop
+vcache v2 -expect MAIN.backend_req == 1
+vcache v2 -expect HOGAN.hogan.c_cap_nuke_objects == 1
+vcache v2 -expect HOGAN.hogan.g_objects == 12
+vcache v2 -expect HOGAN.hogan.c_reload_fail == 0
+vcache v2 -stop
 
 server s1 -repeat 1 {
 	rxreq
@@ -77,7 +77,7 @@ server s1 -repeat 1 {
 	txresp -bodylen 900000
 } -start
 
-vinyl v3 -jail "-jnone" \
+vcache v3 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan2.db,16M,disk=21M,memtable=64K,queue=1M" \
 	-vcl+backend {
@@ -89,12 +89,12 @@ vinyl v3 -jail "-jnone" \
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v3_addr} ${v3_port} r 7 7 900000 miss
 }
-vinyl v3 -expect HOGAN.hogan.c_disk_full == 1
-vinyl v3 -expect HOGAN.hogan.c_restored == 12
-vinyl v3 -expect HOGAN.hogan.c_restore_capped == 8
-vinyl v3 -expect HOGAN.hogan.g_objects == 12
+vcache v3 -expect HOGAN.hogan.c_disk_full == 1
+vcache v3 -expect HOGAN.hogan.c_restored == 12
+vcache v3 -expect HOGAN.hogan.c_restore_capped == 8
+vcache v3 -expect HOGAN.hogan.g_objects == 12
 shell {
-	b=$(vinylstat -n ${v3_name} -1 -f HOGAN.hogan.g_live_bytes |
+	b=$(${vcache_stat} -n ${v3_name} -1 -f HOGAN.hogan.g_live_bytes |
 	    awk '{print $2}')
 	echo "live $b"
 	test "$b" -gt 10800000 && test "$b" -le 11010048
@@ -103,7 +103,7 @@ shell {
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v3_addr} ${v3_port} r 8 19 900000 hit
 }
-vinyl v3 -expect MAIN.backend_req == 1
-vinyl v3 -expect HOGAN.hogan.c_disk_full == 1
-vinyl v3 -expect HOGAN.hogan.g_objects == 12
-vinyl v3 -expect HOGAN.hogan.c_reload_fail == 0
+vcache v3 -expect MAIN.backend_req == 1
+vcache v3 -expect HOGAN.hogan.c_disk_full == 1
+vcache v3 -expect HOGAN.hogan.g_objects == 12
+vcache v3 -expect HOGAN.hogan.c_reload_fail == 0

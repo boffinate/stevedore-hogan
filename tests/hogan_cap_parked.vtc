@@ -33,20 +33,20 @@ shell {
 	EOV
 }
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=64M,memtable=512K,queue=512K,test_write_gate=${tmpdir}/gate" \
 	-vcl {
 	backend none none;
 } -start
-vinyl v1 -cliok "vcl.load fill ${tmpdir}/fill.vcl"
-vinyl v1 -cliok "vcl.use fill"
-vinyl v1 -cliok "param.set vsl_mask none"
+vcache v1 -cliok "vcl.load fill ${tmpdir}/fill.vcl"
+vcache v1 -cliok "vcl.use fill"
+vcache v1 -cliok "param.set vsl_mask none"
 
 # The start's ban list export is queued like a delete. Let it be written
 # before the gate is shut.
-vinyl v1 -expect HOGAN.hogan.c_ban_export == 1
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_ban_export == 1
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 shell {touch ${tmpdir}/gate}
 
 # /p0's batch is copied, which frees its room, and then held at the gate.
@@ -59,7 +59,7 @@ shell {
 	done
 	exit 1
 }
-vinyl v1 -expect HOGAN.hogan.g_queue_bytes == 0
+vcache v1 -expect HOGAN.hogan.g_queue_bytes == 0
 
 # Nothing frees room while the gate is shut, so of the next nine, two
 # queue and seven are turned away. Every response arrives with the gate
@@ -73,10 +73,10 @@ shell {
 	cat ${tmpdir}/get.*
 	test $(cat ${tmpdir}/get.* | grep -c " 0 errors") -eq 9
 }
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 3
-vinyl v1 -expect HOGAN.hogan.c_queue_full == 7
-vinyl v1 -expect HOGAN.hogan.c_persist == 0
-vinyl v1 -expect HOGAN.hogan.c_disk_full == 0
+vcache v1 -expect HOGAN.hogan.g_queue_items == 3
+vcache v1 -expect HOGAN.hogan.c_queue_full == 7
+vcache v1 -expect HOGAN.hogan.c_persist == 0
+vcache v1 -expect HOGAN.hogan.c_disk_full == 0
 
 shell {
 	# The reserve, not a fixed directory size, decides when saves stop.
@@ -84,7 +84,7 @@ shell {
 	trap 'rm -f ${tmpdir}/gate' EXIT
 	head -c 54525952 /dev/urandom > ${tmpdir}/hogan.db/filler
 	for i in $(seq 100); do
-		set -- $(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes \
+		set -- $(${vcache_stat} -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes \
 		    -f HOGAN.hogan.g_disk_reserve | awk '{v[$1] = $2} END {
 		    print v["HOGAN.hogan.g_disk_bytes"], v["HOGAN.hogan.g_disk_reserve"]}')
 		if test $(($1 + $2)) -ge 67108864; then
@@ -96,18 +96,18 @@ shell {
 	echo "disk bytes $1, reserve $2"
 	exit 1
 }
-vinyl v1 -expect HOGAN.hogan.c_persist == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 0
 shell {rm ${tmpdir}/gate}
 
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.c_persist == 3
-vinyl v1 -expect HOGAN.hogan.c_queue_full == 7
-vinyl v1 -expect HOGAN.hogan.c_late_disk_full == 0
-vinyl v1 -expect HOGAN.hogan.c_write_fail == 0
-vinyl v1 -expect HOGAN.hogan.c_disk_full == 0
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 3
+vcache v1 -expect HOGAN.hogan.c_queue_full == 7
+vcache v1 -expect HOGAN.hogan.c_late_disk_full == 0
+vcache v1 -expect HOGAN.hogan.c_write_fail == 0
+vcache v1 -expect HOGAN.hogan.c_disk_full == 0
 shell {sh ${testdir}/hogan_unsaved_check.sh ${v1_name}}
 shell {
-	b=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes |
+	b=$(${vcache_stat} -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes |
 	    awk '{print $2}')
 	echo "disk bytes $b"
 	test "$b" -lt 67108864

@@ -20,7 +20,7 @@ server s1 {
 	txresp -body "refetched"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-smalloc=malloc,16M" \
 	-arg "-sA=hogan,${tmpdir}/a.db,16M,tags=X-Cache-Tags,test_fetch_end_gate=${tmpdir}/fetch_end" \
@@ -76,9 +76,9 @@ client chit {
 } -run
 
 shell {rm ${tmpdir}/fetch_end}
-vinyl v1 -expect MAIN.backend_req == 2
-vinyl v1 -expect HOGAN.A.c_tag_reject == 0
-vinyl v1 -expect HOGAN.A.g_tag_reject_held == 0
+vcache v1 -expect MAIN.backend_req == 2
+vcache v1 -expect HOGAN.A.c_tag_reject == 0
+vcache v1 -expect HOGAN.A.g_tag_reject_held == 0
 
 client cafter {
 	txreq -url "/a"
@@ -86,4 +86,4 @@ client cafter {
 	expect resp.body == "old"
 	expect resp.http.X-Restarts == "0"
 } -run
-vinyl v1 -expect MAIN.backend_req == 2
+vcache v1 -expect MAIN.backend_req == 2

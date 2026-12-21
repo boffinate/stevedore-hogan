@@ -27,36 +27,36 @@ shell {
 	EOV
 }
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,64M" \
 	-vcl {
 	backend none none;
 } -start
-vinyl v1 -cliok "vcl.load fill ${tmpdir}/fill.vcl"
-vinyl v1 -cliok "vcl.use fill"
-vinyl v1 -cliok "param.set vsl_mask none"
+vcache v1 -cliok "vcl.load fill ${tmpdir}/fill.vcl"
+vcache v1 -cliok "vcl.use fill"
+vcache v1 -cliok "param.set vsl_mask none"
 
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_churn.py ${v1_addr} ${v1_port} \
 	    ${tmpdir}/body.bin ${tmpdir}/urls.json fill 8 3000
 }
-vinyl v1 -expect HOGAN.hogan.c_persist == 3000
-vinyl v1 -stop
+vcache v1 -expect HOGAN.hogan.c_persist == 3000
+vcache v1 -stop
 
-vinyl v1 -start
-vinyl v1 -stop
+vcache v1 -start
+vcache v1 -stop
 
-vinyl v1 -start
-vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 0
-vinyl v1 -expect HOGAN.hogan.c_restored == 3000
-vinyl v1 -expect HOGAN.hogan.c_restore_skip == 0
-vinyl v1 -cliok "param.set vsl_mask none"
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.g_unclean_wipe == 0
+vcache v1 -expect HOGAN.hogan.c_restored == 3000
+vcache v1 -expect HOGAN.hogan.c_restore_skip == 0
+vcache v1 -cliok "param.set vsl_mask none"
 
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_churn.py ${v1_addr} ${v1_port} \
 	    ${tmpdir}/body.bin ${tmpdir}/urls.json check
 }
-vinyl v1 -expect MAIN.backend_req == 0
+vcache v1 -expect MAIN.backend_req == 0
 
 shell {kill $(cat ${tmpdir}/origin.pid)}

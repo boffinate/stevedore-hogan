@@ -40,7 +40,7 @@ server s2 -repeat 2 {
 	txresp -bodylen 614400
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M" \
 	-arg "-pfeature=+esi_disable_xml_check" \
@@ -86,39 +86,39 @@ client cgp {
 	expect resp.body == "G1gz-include-oneG2gz-include-twoG3gz-include-threeG4"
 } -run
 
-vinyl v1 -expect HOGAN.hogan.c_persist == 8
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 8
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 
 client cpush1 {
 	txreq -url "/push1"
 	rxresp
 	expect resp.bodylen == 614400
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist == 9
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 9
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 client cpush2 {
 	txreq -url "/push2"
 	rxresp
 	expect resp.bodylen == 614400
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist == 10
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.g_stub == 9
+vcache v1 -expect HOGAN.hogan.c_persist == 10
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.g_stub == 9
 
 client cg -run
-vinyl v1 -expect HOGAN.hogan.c_attr_reload == 4
+vcache v1 -expect HOGAN.hogan.c_attr_reload == 4
 client cp -run
-vinyl v1 -expect HOGAN.hogan.c_attr_reload == 8
+vcache v1 -expect HOGAN.hogan.c_attr_reload == 8
 client cgp -run
 client cg -run
 client cp -run
 
 server s1 -wait
-vinyl v1 -vsc HOGAN.*
-vinyl v1 -expect HOGAN.hogan.c_attr_reload == 8
-vinyl v1 -expect HOGAN.hogan.c_attr_reload_body == 8
-vinyl v1 -expect MAIN.esi_errors == 0
-vinyl v1 -expect MAIN.backend_req == 10
-vinyl v1 -expect HOGAN.hogan.c_reload_fail == 0
-vinyl v1 -expect HOGAN.hogan.c_fail == 0
-vinyl v1 -expect MAIN.n_lru_nuked == 0
+vcache v1 -vsc HOGAN.*
+vcache v1 -expect HOGAN.hogan.c_attr_reload == 8
+vcache v1 -expect HOGAN.hogan.c_attr_reload_body == 8
+vcache v1 -expect MAIN.esi_errors == 0
+vcache v1 -expect MAIN.backend_req == 10
+vcache v1 -expect HOGAN.hogan.c_reload_fail == 0
+vcache v1 -expect HOGAN.hogan.c_fail == 0
+vcache v1 -expect MAIN.n_lru_nuked == 0

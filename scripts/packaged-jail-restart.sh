@@ -3,9 +3,9 @@
 #
 #   packaged-jail-restart.sh <directory holding libhogan.so and libvmod_hogan.so>
 #
-# Starts vinyld the way the package's service does: as root with the default
-# jail, so the cache process runs as the vinyl user. The vtc suite cannot
-# cover this, because every test there starts vinyld with -j none.
+# Uses the selected SDK and the normal Unix jail, so the cache worker runs
+# as HOGAN_JAIL_USER (default: the engine name). VTCs disable the jail and
+# cannot exercise the store directory permissions required by a service.
 #
 # Fills a tagged store through the documented VCL, stops with SIGTERM,
 # starts again with the origin gone, and expects every object back from the
@@ -13,6 +13,9 @@
 
 set -eu
 
+HOGAN_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+. "$HOGAN_DIR/scripts/vcache-env.sh"
+HOGAN_JAIL_USER=${HOGAN_JAIL_USER:-$HOGAN_ENGINE}
 OUT=$1
 OBJECTS=40
 CACHE=127.0.0.1:18080
@@ -76,7 +79,7 @@ sub vcl_backend_refresh { if (hogan.stale()) { return (retry); } }
 EOF
 
 start() {
-	vinyld -F -n "$T/n" -a "$CACHE" -f "$T/jail.vcl" \
+	"$VCACHE_DAEMON" -F -n "$T/n" -a "$CACHE" -f "$T/jail.vcl" \
 	    -E "$OUT/libhogan.so" \
 	    -s "hogan=hogan,$STORE,64M,tags=X-Cache-Tags" \
 	    >> "$T/vinyld.log" 2>&1 &
@@ -100,7 +103,7 @@ stop() {
 }
 
 counter() {
-	vinylstat -n "$T/n" -1 -f "HOGAN.hogan.$1" | awk '{ print $2 }'
+	"$VCACHE_STAT" -n "$T/n" -1 -f "HOGAN.hogan.$1" | awk '{ print $2 }'
 }
 
 expect_counter() {
@@ -128,15 +131,15 @@ fetch_all() {
 
 # As docs/building.md tells an administrator to.
 rm -rf "$STORE"
-install -d -o vinyl -g vinyl "$STORE"
+install -d -o "$HOGAN_JAIL_USER" -g "$(id -gn "$HOGAN_JAIL_USER")" "$STORE"
 
 python3 "$T/origin.py" "$ORIGIN_PORT" &
 ORIGIN=$!
 
 start
 child_user=$(ps -o user= --ppid "$MGT" | sort -u | tr '\n' ' ')
-[ "$child_user" = "vinyl " ] ||
-    fail "the cache process runs as '$child_user', not as vinyl"
+[ "$child_user" = "$HOGAN_JAIL_USER " ] ||
+    fail "the cache process runs as '$child_user', not as $HOGAN_JAIL_USER"
 fetch_all fill
 expect_counter c_persist "$OBJECTS"
 expect_counter g_queue_items 0
@@ -151,4 +154,4 @@ expect_counter c_restored "$OBJECTS"
 fetch_all "after the restart, origin gone"
 stop
 
-echo "=== packaged jail restart: ok, cache process ran as vinyl, $OBJECTS of $OBJECTS objects served from the store after a restart"
+echo "=== packaged jail restart: ok, cache process ran as $HOGAN_JAIL_USER, $OBJECTS of $OBJECTS objects served from the store after a restart"

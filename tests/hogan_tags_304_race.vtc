@@ -19,7 +19,7 @@ server s1 {
     txresp -hdr "X-Cache-Tags: foo" -body "new"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
     -arg "-E${libhogan}" \
     -arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags" \
     -vcl+backend {
@@ -48,7 +48,7 @@ client cfill {
     rxresp
     expect resp.body == "old"
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -expect HOGAN.hogan.c_persist == 1
 delay 1.2
 client crefresh {
     txreq -url "/a"
@@ -69,5 +69,5 @@ client chit {
     expect resp.body == "new"
 } -run
 server s1 -wait
-vinyl v1 -expect HOGAN.hogan.c_tag_reject > 0
-vinyl v1 -expect MAIN.backend_req == 3
+vcache v1 -expect HOGAN.hogan.c_tag_reject > 0
+vcache v1 -expect MAIN.backend_req == 3

@@ -5,7 +5,7 @@ server s1 -repeat 35 {
 	txresp -bodylen 200000
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,4M,disk=64M,memtable=512K,queue=512K" \
 	-arg "-p lru_interval=0" \
@@ -18,18 +18,18 @@ vinyl v1 -jail "-jnone" \
 		set beresp.http.X-Obj = bereq.url;
 	}
 } -start
-vinyl v1 -cliok "param.set vsl_mask none"
+vcache v1 -cliok "param.set vsl_mask none"
 
 shell -exit 0 -expect "20 requests, 0 hits, 0 errors" {
 	HOGAN_SETTLE="${v1_name} 1" python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} s 1 20 200000 miss
 }
-vinyl v1 -expect HOGAN.hogan.c_persist == 20
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 20
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 
 shell {
 	head -c 58720256 /dev/urandom > ${tmpdir}/hogan.db/filler
 	for i in $(seq 100); do
-		b=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes | awk '{print $2}')
+		b=$(${vcache_stat} -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes | awk '{print $2}')
 		test "$b" -gt 60000000 && exit 0
 		sleep 0.1
 	done
@@ -38,13 +38,13 @@ shell {
 shell -exit 0 -expect "15 requests, 0 hits, 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} u 1 15 200000 miss
 }
-vinyl v1 -expect HOGAN.hogan.c_unsaved_kept == 15
-vinyl v1 -expect HOGAN.hogan.c_unsaved_evict == 0
+vcache v1 -expect HOGAN.hogan.c_unsaved_kept == 15
+vcache v1 -expect HOGAN.hogan.c_unsaved_evict == 0
 
 shell {
 	rm ${tmpdir}/hogan.db/filler
 	for i in $(seq 100); do
-		b=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes | awk '{print $2}')
+		b=$(${vcache_stat} -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes | awk '{print $2}')
 		test "$b" -lt 20000000 && exit 0
 		sleep 0.1
 	done
@@ -57,9 +57,9 @@ loop 5 {
 		python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} s 1 8 200000 hit
 	}
 }
-vinyl v1 -expect HOGAN.hogan.c_reload == 8
-vinyl v1 -expect HOGAN.hogan.c_unsaved_evict >= 1
-vinyl v1 -expect MAIN.backend_req == 35
-vinyl v1 -expect MAIN.fetch_failed == 0
-vinyl v1 -expect HOGAN.hogan.c_fail == 0
+vcache v1 -expect HOGAN.hogan.c_reload == 8
+vcache v1 -expect HOGAN.hogan.c_unsaved_evict >= 1
+vcache v1 -expect MAIN.backend_req == 35
+vcache v1 -expect MAIN.fetch_failed == 0
+vcache v1 -expect HOGAN.hogan.c_fail == 0
 shell {sh ${testdir}/hogan_unsaved_check.sh ${v1_name}}

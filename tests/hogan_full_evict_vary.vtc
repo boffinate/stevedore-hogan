@@ -76,7 +76,7 @@ server s2 -repeat 2 {
 	txresp -bodylen 614400
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M" \
 	-vcl+backend {
@@ -138,130 +138,130 @@ client c1 {
 	# Vinyl serves a client without gzip from the gzip variant.
 	txreq -url "/gz"
 	rxresp
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.http.Content-Encoding == <undef>
 	expect resp.body == "gzip me please, gzip me please"
 } -run
 
-vinyl v1 -expect HOGAN.hogan.c_persist == 13
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 13
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 
 client cp1 {
 	txreq -url "/push1"
 	rxresp
 	expect resp.bodylen == 614400
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist == 14
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 14
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 client cp2 {
 	txreq -url "/push2"
 	rxresp
 	expect resp.bodylen == 614400
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist == 15
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.g_stub == 14
+vcache v1 -expect HOGAN.hogan.c_persist == 15
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.g_stub == 14
 
 client c3 {
 	txreq -url "/u1" -hdr "X-Variant: d"
 	rxresp
-	expect resp.http.X-Vinyl !~ " "
+	expect resp.http.${vcache_header} !~ " "
 	expect resp.body == "body /u1 d"
 } -run
-vinyl v1 -expect HOGAN.hogan.c_attr_reload == 0
+vcache v1 -expect HOGAN.hogan.c_attr_reload == 0
 
 client c2 {
 	txreq -url "/u4" -hdr "X-Variant: c"
 	rxresp
 	expect resp.status == 200
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.http.X-Echo == "/u4 c"
 	expect resp.body == "body /u4 c"
 	txreq -url "/u4" -hdr "X-Variant: b"
 	rxresp
 	expect resp.status == 200
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.http.X-Echo == "/u4 b"
 	expect resp.body == "body /u4 b"
 	txreq -url "/u4" -hdr "X-Variant: a"
 	rxresp
 	expect resp.status == 200
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.http.X-Echo == "/u4 a"
 	expect resp.body == "body /u4 a"
 	txreq -url "/u3" -hdr "X-Variant: c"
 	rxresp
 	expect resp.status == 200
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.http.X-Echo == "/u3 c"
 	expect resp.body == "body /u3 c"
 	txreq -url "/u3" -hdr "X-Variant: b"
 	rxresp
 	expect resp.status == 200
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.http.X-Echo == "/u3 b"
 	expect resp.body == "body /u3 b"
 	txreq -url "/u3" -hdr "X-Variant: a"
 	rxresp
 	expect resp.status == 200
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.http.X-Echo == "/u3 a"
 	expect resp.body == "body /u3 a"
 	txreq -url "/u2" -hdr "X-Variant: c"
 	rxresp
 	expect resp.status == 200
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.http.X-Echo == "/u2 c"
 	expect resp.body == "body /u2 c"
 	txreq -url "/u2" -hdr "X-Variant: b"
 	rxresp
 	expect resp.status == 200
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.http.X-Echo == "/u2 b"
 	expect resp.body == "body /u2 b"
 	txreq -url "/u2" -hdr "X-Variant: a"
 	rxresp
 	expect resp.status == 200
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.http.X-Echo == "/u2 a"
 	expect resp.body == "body /u2 a"
 	txreq -url "/u1" -hdr "X-Variant: c"
 	rxresp
 	expect resp.status == 200
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.http.X-Echo == "/u1 c"
 	expect resp.body == "body /u1 c"
 	txreq -url "/u1" -hdr "X-Variant: b"
 	rxresp
 	expect resp.status == 200
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.http.X-Echo == "/u1 b"
 	expect resp.body == "body /u1 b"
 	txreq -url "/u1" -hdr "X-Variant: a"
 	rxresp
 	expect resp.status == 200
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.http.X-Echo == "/u1 a"
 	expect resp.body == "body /u1 a"
 	txreq -url "/gz"
 	rxresp
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.http.Content-Encoding == <undef>
 	expect resp.body == "gzip me please, gzip me please"
 	txreq -url "/gz" -hdr "Accept-Encoding: gzip"
 	rxresp
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.http.Content-Encoding == "gzip"
 	gunzip
 	expect resp.body == "gzip me please, gzip me please"
 } -run
 
 server s1 -wait
-vinyl v1 -vsc HOGAN.*
-vinyl v1 -expect HOGAN.hogan.c_attr_reload == 13
-vinyl v1 -expect HOGAN.hogan.c_attr_reload_body == 13
-vinyl v1 -expect MAIN.cache_hit == 15
-vinyl v1 -expect MAIN.backend_req == 16
-vinyl v1 -expect HOGAN.hogan.c_reload_fail == 0
-vinyl v1 -expect HOGAN.hogan.c_fail == 0
-vinyl v1 -expect MAIN.n_lru_nuked == 0
+vcache v1 -vsc HOGAN.*
+vcache v1 -expect HOGAN.hogan.c_attr_reload == 13
+vcache v1 -expect HOGAN.hogan.c_attr_reload_body == 13
+vcache v1 -expect MAIN.cache_hit == 15
+vcache v1 -expect MAIN.backend_req == 16
+vcache v1 -expect HOGAN.hogan.c_reload_fail == 0
+vcache v1 -expect HOGAN.hogan.c_fail == 0
+vcache v1 -expect MAIN.n_lru_nuked == 0

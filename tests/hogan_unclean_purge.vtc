@@ -14,7 +14,7 @@ server s1 {
 	txresp -hdr "X-Gen: 1" -body "q-1"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,linger=1000000" \
 	-vcl+backend {
@@ -37,8 +37,8 @@ client c1 {
 	expect resp.body == "q-1"
 } -run
 server s1 -wait
-vinyl v1 -expect HOGAN.hogan.c_persist == 2
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 2
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 
 client c1 {
 	txreq -req PURGE -url "/p"
@@ -47,11 +47,11 @@ client c1 {
 } -run
 
 # The object is freed, and its delete is queued, not written.
-vinyl v1 -expect MAIN.n_object == 1
-vinyl v1 -expect HOGAN.hogan.g_queue_items > 0
-vinyl v1 -expect HOGAN.hogan.c_delete == 0
+vcache v1 -expect MAIN.n_object == 1
+vcache v1 -expect HOGAN.hogan.g_queue_items > 0
+vcache v1 -expect HOGAN.hogan.c_delete == 0
 shell {kill -9 $(pgrep -P ${v1_pid})}
-vinyl v1 -wait-stopped
+vcache v1 -wait-stopped
 
 server s1 {
 	rxreq
@@ -62,10 +62,10 @@ server s1 {
 	txresp -hdr "X-Gen: 2" -body "q-2"
 } -start
 
-vinyl v1 -start
-vinyl v1 -expect HOGAN.hogan.g_loaded == 1
-vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 1
-vinyl v1 -expect HOGAN.hogan.c_restored == 0
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.g_loaded == 1
+vcache v1 -expect HOGAN.hogan.g_unclean_wipe == 1
+vcache v1 -expect HOGAN.hogan.c_restored == 0
 
 client c1 {
 	txreq -url "/p"
@@ -78,7 +78,7 @@ client c1 {
 	expect resp.body == "q-2"
 } -run
 server s1 -wait
-vinyl v1 -expect MAIN.backend_req == 2
+vcache v1 -expect MAIN.backend_req == 2
 
-vinyl v1 -vsc HOGAN.*
-vinyl v1 -expectexit 0x40
+vcache v1 -vsc HOGAN.*
+vcache v1 -expectexit 0x40

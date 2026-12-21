@@ -14,7 +14,7 @@ server s1 {
 	txresp -status 304 -hdr {ETag: "one"} -nolen
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
     -arg "-sother=malloc,16M" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags" \
@@ -55,6 +55,6 @@ client c1 {
 } -run
 
 server s1 -wait
-vinyl v1 -expect MAIN.fetch_304 == 1
-vinyl v1 -expect MAIN.backend_req == 2
-vinyl v1 -vsc HOGAN.*
+vcache v1 -expect MAIN.fetch_304 == 1
+vcache v1 -expect MAIN.backend_req == 2
+vcache v1 -vsc HOGAN.*

@@ -22,7 +22,7 @@ server s1 {
 	txresp -body "keep-1"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,test_write_fail=${tmpdir}/wfail,test_restore_unclean=1" \
 	-arg "-pban_lurker_sleep=0.01" \
@@ -42,23 +42,23 @@ client c1 {
 	expect resp.body == "keep-1"
 } -run
 server s1 -wait
-vinyl v1 -expect HOGAN.hogan.c_persist == 2
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.c_ban_export == 1
+vcache v1 -expect HOGAN.hogan.c_persist == 2
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_ban_export == 1
 
 shell {touch ${tmpdir}/wfail}
-vinyl v1 -cliok "ban req.url == /none"
-vinyl v1 -cliok "ban obj.http.X-Kill == yes"
-vinyl v1 -expect MAIN.bans_lurker_obj_killed == 1
+vcache v1 -cliok "ban req.url == /none"
+vcache v1 -cliok "ban obj.http.X-Kill == yes"
+vcache v1 -expect MAIN.bans_lurker_obj_killed == 1
 # The placeholder and the obj.http ban.
-vinyl v1 -expect MAIN.bans_completed == 2
+vcache v1 -expect MAIN.bans_completed == 2
 # /kill is freed and its delete queued; its batch fails.
-vinyl v1 -expect HOGAN.hogan.g_objects == 1
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 1
-vinyl v1 -expect HOGAN.hogan.c_write_fail > 0
-vinyl v1 -expect HOGAN.hogan.c_delete == 0
+vcache v1 -expect HOGAN.hogan.g_objects == 1
+vcache v1 -expect HOGAN.hogan.g_queue_items == 1
+vcache v1 -expect HOGAN.hogan.c_write_fail > 0
+vcache v1 -expect HOGAN.hogan.c_delete == 0
 
-vinyl v1 -stop
+vcache v1 -stop
 # The marker stays; test_restore_unclean restores the store anyway, to show
 # what reached disk.
 shell {test -f ${tmpdir}/hogan.db/hogan.open}
@@ -70,8 +70,8 @@ server s1 {
 	txresp -hdr "X-Kill: yes" -body "kill-2"
 } -start
 
-vinyl v1 -start
-vinyl v1 -expect HOGAN.hogan.c_restored == 2
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.c_restored == 2
 
 client c1 {
 	txreq -url "/kill"
@@ -80,6 +80,6 @@ client c1 {
 	txreq -url "/keep"
 	rxresp
 	expect resp.body == "keep-1"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 } -run
 server s1 -wait

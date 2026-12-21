@@ -43,7 +43,7 @@ server s1 {
 	txresp -hdr "X-Cache-Tags: foo" -body "v6-cached"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags" \
 	-vcl+backend {
@@ -74,7 +74,7 @@ client c1 {
 	expect resp.status == 200
 } -run
 
-vinyl v1 -expect MAIN.backend_req == 1
+vcache v1 -expect MAIN.backend_req == 1
 
 client cpurge {
 	txreq -req PURGE -hdr "X-Purge-Tag: foo"
@@ -110,8 +110,8 @@ barrier b_release sync
 
 client c_storm -wait
 
-vinyl v1 -expect MAIN.s_pass == 1
-vinyl v1 -expect HOGAN.hogan.c_tag_reject == 3
+vcache v1 -expect MAIN.s_pass == 1
+vcache v1 -expect HOGAN.hogan.c_tag_reject == 3
 
 client cafter {
 	txreq -url "/a"
@@ -128,5 +128,5 @@ client cafter {
 } -run
 
 server s1 -wait
-vinyl v1 -expect MAIN.backend_req == 6
-vinyl v1 -expect MAIN.s_pass == 1
+vcache v1 -expect MAIN.backend_req == 6
+vcache v1 -expect MAIN.s_pass == 1

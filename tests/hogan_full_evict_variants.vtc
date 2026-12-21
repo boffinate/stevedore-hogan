@@ -46,7 +46,7 @@ server s2 -repeat 2 {
 	txresp -bodylen 614400
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M" \
 	-vcl+backend {
@@ -64,130 +64,130 @@ client c1 {
 	txreq -url "/m" -hdr "X-A: a" -hdr "X-B: 1"
 	rxresp
 	expect resp.status == 200
-	expect resp.http.X-Vinyl !~ " "
+	expect resp.http.${vcache_header} !~ " "
 	expect resp.http.X-Variant == "a1"
 	expect resp.body == "variant a1"
 	txreq -url "/m" -hdr "X-A: a" -hdr "X-B: 2"
 	rxresp
 	expect resp.status == 200
-	expect resp.http.X-Vinyl !~ " "
+	expect resp.http.${vcache_header} !~ " "
 	expect resp.http.X-Variant == "a2"
 	expect resp.body == "variant a2"
 	txreq -url "/m" -hdr "X-A: b" -hdr "X-B: 1"
 	rxresp
 	expect resp.status == 200
-	expect resp.http.X-Vinyl !~ " "
+	expect resp.http.${vcache_header} !~ " "
 	expect resp.http.X-Variant == "b1"
 	expect resp.body == "variant b1"
 	txreq -url "/m" -hdr "X-A: b" -hdr "X-B: 2"
 	rxresp
 	expect resp.status == 200
-	expect resp.http.X-Vinyl !~ " "
+	expect resp.http.${vcache_header} !~ " "
 	expect resp.http.X-Variant == "b2"
 	expect resp.body == "variant b2"
 	txreq -url "/m" -hdr "X-A: a"
 	rxresp
 	expect resp.status == 200
-	expect resp.http.X-Vinyl !~ " "
+	expect resp.http.${vcache_header} !~ " "
 	expect resp.http.X-Variant == "a-"
 	expect resp.body == "variant a-"
 	txreq -url "/m" -hdr "X-A: c" -hdr "X-B: 1"
 	rxresp
 	expect resp.status == 200
-	expect resp.http.X-Vinyl !~ " "
+	expect resp.http.${vcache_header} !~ " "
 	expect resp.http.X-Variant == "c1"
 	expect resp.body == "variant c1"
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist == 6
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 6
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 
 client cp1 {
 	txreq -url "/push1"
 	rxresp
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist == 7
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 7
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 client cp2 {
 	txreq -url "/push2"
 	rxresp
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist == 8
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.g_stub == 7
+vcache v1 -expect HOGAN.hogan.c_persist == 8
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.g_stub == 7
 
 client c2 {
 	txreq -url "/m" -hdr "X-A: a" -hdr "X-B: 1"
 	rxresp
 	expect resp.status == 200
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.http.X-Variant == "a1"
 	expect resp.body == "variant a1"
 	txreq -url "/m" -hdr "X-A: a" -hdr "X-B: 2"
 	rxresp
 	expect resp.status == 200
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.http.X-Variant == "a2"
 	expect resp.body == "variant a2"
 	txreq -url "/m" -hdr "X-A: b" -hdr "X-B: 1"
 	rxresp
 	expect resp.status == 200
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.http.X-Variant == "b1"
 	expect resp.body == "variant b1"
 } -run
-vinyl v1 -expect HOGAN.hogan.c_attr_reload == 3
-vinyl v1 -expect HOGAN.hogan.c_attr_reload_body == 3
-vinyl v1 -expect HOGAN.hogan.g_stub == 4
+vcache v1 -expect HOGAN.hogan.c_attr_reload == 3
+vcache v1 -expect HOGAN.hogan.c_attr_reload_body == 3
+vcache v1 -expect HOGAN.hogan.g_stub == 4
 
-vinyl v1 -cliok "ban req.url == /m && obj.http.X-Kill == yes"
+vcache v1 -cliok "ban req.url == /m && obj.http.X-Kill == yes"
 
 client c3 {
 	txreq -url "/m" -hdr "X-A: c" -hdr "X-B: 1"
 	rxresp
 	expect resp.status == 200
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.http.X-Variant == "c1"
 	expect resp.body == "variant c1"
 	txreq -url "/m" -hdr "X-A: a" -hdr "X-B: 1"
 	rxresp
 	expect resp.status == 200
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.http.X-Variant == "a1"
 	expect resp.body == "variant a1"
 	txreq -url "/m" -hdr "X-A: a"
 	rxresp
 	expect resp.status == 200
-	expect resp.http.X-Vinyl !~ " "
+	expect resp.http.${vcache_header} !~ " "
 	expect resp.http.X-Variant == "a-"
 	expect resp.body == "variant a- again"
 	txreq -url "/m" -hdr "X-A: b" -hdr "X-B: 2"
 	rxresp
 	expect resp.status == 200
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.http.X-Variant == "b2"
 	expect resp.body == "variant b2"
 	txreq -url "/m" -hdr "X-A: a" -hdr "X-B: 2"
 	rxresp
 	expect resp.status == 200
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.http.X-Variant == "a2"
 	expect resp.body == "variant a2"
 	txreq -url "/m" -hdr "X-A: b" -hdr "X-B: 1"
 	rxresp
 	expect resp.status == 200
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.http.X-Variant == "b1"
 	expect resp.body == "variant b1"
 } -run
 
 server s1 -wait
-vinyl v1 -vsc HOGAN.*
+vcache v1 -vsc HOGAN.*
 # The three stubs had their headers read for the ban check; the two that
 # survived it then read their bodies on their own.
-vinyl v1 -expect HOGAN.hogan.c_attr_reload == 6
-vinyl v1 -expect HOGAN.hogan.c_attr_reload_body == 3
-vinyl v1 -expect MAIN.bans_obj_killed == 1
-vinyl v1 -expect MAIN.backend_req == 9
-vinyl v1 -expect HOGAN.hogan.c_reload_fail == 0
-vinyl v1 -expect HOGAN.hogan.c_fail == 0
-vinyl v1 -expect MAIN.n_lru_nuked == 0
+vcache v1 -expect HOGAN.hogan.c_attr_reload == 6
+vcache v1 -expect HOGAN.hogan.c_attr_reload_body == 3
+vcache v1 -expect MAIN.bans_obj_killed == 1
+vcache v1 -expect MAIN.backend_req == 9
+vcache v1 -expect HOGAN.hogan.c_reload_fail == 0
+vcache v1 -expect HOGAN.hogan.c_fail == 0
+vcache v1 -expect MAIN.n_lru_nuked == 0

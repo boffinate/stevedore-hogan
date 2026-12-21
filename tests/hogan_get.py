@@ -8,13 +8,13 @@ Requests /PREFIX<i> for every i from FIRST to LAST, one after another on
 one connection. Each response must be a 200 whose X-Obj header (set by the
 VCL from bereq.url) is the URL asked for and whose body is BODYLEN bytes.
 With "hit" or "miss", each must also be one: a hit carries two
-transaction ids in X-Vinyl, a miss one. With "purge", each request is a
-PURGE instead, and only its status is checked, so the VCL must answer
+transaction IDs in the selected engine header, a miss one. With "purge",
+each request is a PURGE instead, and only its status is checked, so the VCL must answer
 PURGE with return (purge). Prints a summary and exits 1 on any error, so a
 VTC `shell` step fails.
 
 With HOGAN_SETTLE="NAME COUNT" in the environment, waits after every
-COUNT requests until the save queue of the cache with vinylstat name NAME
+COUNT requests until the save queue of the cache with instance name NAME
 is empty. A finished fetch whose save finds the queue full is not saved,
 and a test client outruns the writer, so a fill whose every object must be
 saved sends at most half a queue= between waits, leaving room for a save
@@ -27,6 +27,9 @@ import subprocess
 import sys
 import time
 
+VCACHE_STAT = os.environ.get("HOGAN_VCACHE_STAT", "vinylstat")
+VCACHE_HEADER = os.environ.get("HOGAN_VCACHE_HEADER", "X-Vinyl")
+
 
 def settle_wait(name):
     """Waits until no save bytes are queued; False after 60 s.
@@ -36,7 +39,7 @@ def settle_wait(name):
     empty = 0
     for _ in range(3000):
         out = subprocess.run(
-            ["vinylstat", "-n", name, "-1", "-f", "HOGAN.*.g_queue_bytes"],
+            [VCACHE_STAT, "-n", name, "-1", "-f", "HOGAN.*.g_queue_bytes"],
             stdout=subprocess.PIPE, universal_newlines=True).stdout
         if all(line.split()[1] == "0" for line in out.splitlines()
                if line.strip()):
@@ -75,7 +78,7 @@ def main():
                      headers={"Host": "127.0.0.1"})
         resp = conn.getresponse()
         data = resp.read()
-        hit = len((resp.getheader("X-Vinyl") or "").split()) == 2
+        hit = len((resp.getheader(VCACHE_HEADER) or "").split()) == 2
         hits += hit
         if resp.status != 200:
             errors.append("%s: status %d" % (url, resp.status))

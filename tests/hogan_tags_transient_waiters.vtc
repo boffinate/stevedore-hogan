@@ -26,7 +26,7 @@ server s1 {
 	txresp -hdr "X-Cache-Tags: foo" -hdr "X-Gen: 2" -body "gen-2"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=128M,memtable=256K,queue=256K,tags=X-Cache-Tags" \
 	-arg "-prush_exponent=2" \
@@ -133,9 +133,9 @@ client cw4 -wait
 client cw5 -wait
 client cw6 -wait
 server s1 -wait
-vinyl v1 -expect MAIN.backend_req == 2
-vinyl v1 -expect HOGAN.hogan.c_too_big == 1
-vinyl v1 -expect HOGAN.hogan.c_tag_reject == 1
+vcache v1 -expect MAIN.backend_req == 2
+vcache v1 -expect HOGAN.hogan.c_too_big == 1
+vcache v1 -expect HOGAN.hogan.c_tag_reject == 1
 
 client cafter {
 	loop 10 {
@@ -145,5 +145,5 @@ client cafter {
 		delay 0.2
 	}
 } -run
-vinyl v1 -expect HOGAN.hogan.g_tag_reject_held == 0
-vinyl v1 -expect MAIN.backend_req == 2
+vcache v1 -expect HOGAN.hogan.g_tag_reject_held == 0
+vcache v1 -expect MAIN.backend_req == 2

@@ -5,7 +5,7 @@ vtest "hogan: generation publication releases reservations before sync"
 # mutex must be free: later fetches use IDs above that generation and older
 # matching fetches are rejected by the published view.
 shell {touch ${tmpdir}/gate}
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
     -arg "-E${libhogan}" \
     -arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_tag_gen_gate=${tmpdir}/gate" \
     -vcl {
@@ -32,4 +32,4 @@ shell {
 }
 shell {rm ${tmpdir}/gate}
 client cpurge -wait
-vinyl v1 -expect HOGAN.hogan.c_tag_purge_complete == 1
+vcache v1 -expect HOGAN.hogan.c_tag_purge_complete == 1

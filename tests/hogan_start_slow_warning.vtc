@@ -7,7 +7,7 @@ vtest "hogan: a slow start says how close it came to the manager's limit"
 # is 6 s and test_load_gate holds the loader for 3.5 s.
 #
 # The manager's stderr, where it repeats what the child writes there, goes
-# to a file for the test to read. vtest runs vinyld through the shell, so
+# to a file for the test to read. vtest runs the cache daemon through the shell, so
 # the redirection can be passed with -arg.
 
 server s1 -repeat 3 {
@@ -15,7 +15,7 @@ server s1 -repeat 3 {
 	txresp -body "one"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,test_load_gate=${tmpdir}/gate" \
 	-arg "2>>${tmpdir}/manager.err" \
@@ -34,14 +34,14 @@ client c1 {
 	rxresp
 } -run
 server s1 -wait
-vinyl v1 -expect HOGAN.hogan.c_persist == 3
-vinyl v1 -stop
+vcache v1 -expect HOGAN.hogan.c_persist == 3
+vcache v1 -stop
 
 # A start that was not slow said nothing.
 shell -expect "restored 0 objects" {cat ${tmpdir}/manager.err}
 shell {! grep -q 'opening the store took' ${tmpdir}/manager.err}
 
-vinyl v1 -cliok "param.set cli_timeout 6"
+vcache v1 -cliok "param.set cli_timeout 6"
 shell {touch ${tmpdir}/gate}
 shell {
 	(
@@ -53,9 +53,9 @@ shell {
 		rm ${tmpdir}/gate
 	) </dev/null >/dev/null 2>&1 &
 }
-vinyl v1 -start
-vinyl v1 -expect HOGAN.hogan.c_restored == 3
-vinyl v1 -cliok "param.set cli_timeout 60"
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.c_restored == 3
+vcache v1 -cliok "param.set cli_timeout 60"
 
 shell {
 	grep 'opening the store took' ${tmpdir}/manager.err

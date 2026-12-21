@@ -18,7 +18,7 @@ server s1 {
 	txresp -hdr "X-Cache-Tags: foo" -body "a-2"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M,tags=X-Cache-Tags" \
 	-vcl+backend {
@@ -45,13 +45,13 @@ client c1 {
 } -run
 # An object that is not saved yet cannot be evicted, and the second fill
 # does not fit beside the first.
-vinyl v1 -expect HOGAN.hogan.c_persist == 2
+vcache v1 -expect HOGAN.hogan.c_persist == 2
 client c1 {
 	txreq -url "/fill/2"
 	rxresp
 } -run
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.c_attr_evict > 0
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_attr_evict > 0
 
 client c1 {
 	txreq -url "/invalidate"
@@ -66,5 +66,5 @@ client c1 {
 } -run
 
 server s1 -wait
-vinyl v1 -expect MAIN.backend_req == 4
-vinyl v1 -vsc HOGAN.*
+vcache v1 -expect MAIN.backend_req == 4
+vcache v1 -vsc HOGAN.*

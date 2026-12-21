@@ -11,7 +11,7 @@ server s1 {
     txresp -hdr "X-Cache-Tags: foo" -body "new"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
     -arg "-E${libhogan}" \
     -arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags" \
     -vcl+backend {
@@ -54,4 +54,4 @@ client cpurge {
 barrier b_release sync
 client cheld -wait
 server s1 -wait
-vinyl v1 -expect MAIN.backend_req == 2
+vcache v1 -expect MAIN.backend_req == 2

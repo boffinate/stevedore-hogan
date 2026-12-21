@@ -5,7 +5,7 @@ server s1 -repeat 9 {
 	txresp -bodylen 1000
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_reaper_delay=100,objects=6" \
 	-vcl+backend {
@@ -39,9 +39,9 @@ shell -exit 0 -expect " 0 errors" {
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} drop 0 2 1000 miss
 }
-vinyl v1 -expect HOGAN.hogan.c_persist == 6
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.g_objects == 6
+vcache v1 -expect HOGAN.hogan.c_persist == 6
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.g_objects == 6
 
 client c1 {
 	txreq -req PURGE -url "/" -hdr "X-Purge-Tag: drop"
@@ -49,22 +49,22 @@ client c1 {
 	expect resp.status == 200
 } -run
 
-vinyl v1 -expect HOGAN.hogan.c_reaper_pass >= 1
-vinyl v1 -expect HOGAN.hogan.c_reaper_killed == 3
-vinyl v1 -expect HOGAN.hogan.g_objects == 3
+vcache v1 -expect HOGAN.hogan.c_reaper_pass >= 1
+vcache v1 -expect HOGAN.hogan.c_reaper_killed == 3
+vcache v1 -expect HOGAN.hogan.g_objects == 3
 
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} new 0 2 1000 miss
 }
 server s1 -wait
-vinyl v1 -expect HOGAN.hogan.c_persist == 9
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.g_objects == 6
+vcache v1 -expect HOGAN.hogan.c_persist == 9
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.g_objects == 6
 
-vinyl v1 -expect MAIN.backend_req == 9
+vcache v1 -expect MAIN.backend_req == 9
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} keep 0 2 1000 hit
 }
-vinyl v1 -expect MAIN.backend_req == 9
-vinyl v1 -expect HOGAN.hogan.c_cap_nuke_objects == 0
-vinyl v1 -expect MAIN.n_lru_nuked == 0
+vcache v1 -expect MAIN.backend_req == 9
+vcache v1 -expect HOGAN.hogan.c_cap_nuke_objects == 0
+vcache v1 -expect MAIN.n_lru_nuked == 0

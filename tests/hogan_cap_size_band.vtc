@@ -18,7 +18,7 @@ server s1 {
 	txresp -bodylen 450000
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=64M,memtable=512K,queue=512K" \
 	-vcl+backend {
@@ -30,7 +30,7 @@ vinyl v1 -jail "-jnone" \
 
 delay 3
 shell {
-	set -- $(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes \
+	set -- $(${vcache_stat} -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes \
 	    -f HOGAN.hogan.g_disk_reserve |
 	    awk '{ v[$1] = $2 } END { print v["HOGAN.hogan.g_disk_bytes"],
 		v["HOGAN.hogan.g_disk_reserve"] }')
@@ -39,8 +39,8 @@ shell {
 	head -c $f /dev/urandom > ${tmpdir}/hogan.db/filler
 }
 delay 3
-vinyl v1 -expect HOGAN.hogan.c_disk_full == 0
-vinyl v1 -expect HOGAN.hogan.c_disk_compact_stopped == 0
+vcache v1 -expect HOGAN.hogan.c_disk_full == 0
+vcache v1 -expect HOGAN.hogan.c_disk_compact_stopped == 0
 
 client c1 {
 	txreq -url "/small"
@@ -50,7 +50,7 @@ client c1 {
 	rxresp
 	expect resp.bodylen == 450000
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist == 1
-vinyl v1 -expect HOGAN.hogan.c_disk_full == 1
-vinyl v1 -expect HOGAN.hogan.c_disk_compact_stopped >= 1
-vinyl v1 -expect MAIN.fetch_failed == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -expect HOGAN.hogan.c_disk_full == 1
+vcache v1 -expect HOGAN.hogan.c_disk_compact_stopped >= 1
+vcache v1 -expect MAIN.fetch_failed == 0

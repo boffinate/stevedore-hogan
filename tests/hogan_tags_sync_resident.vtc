@@ -16,7 +16,7 @@ server s1 {
     txresp -hdr "X-Cache-Tags: foo" -body "target-new"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
     -arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_tag_gen_gate=${tmpdir}/gate" \
     -vcl+backend {
@@ -41,8 +41,8 @@ client cfill {
     rxresp
     expect resp.body == "other"
 } -run
-vinyl v1 -expect HOGAN.hogan.c_tag_save == 2
-vinyl v1 -expect HOGAN.hogan.g_tag_pending_bytes == 0
+vcache v1 -expect HOGAN.hogan.c_tag_save == 2
+vcache v1 -expect HOGAN.hogan.g_tag_pending_bytes == 0
 client cseed {
     txreq -req PURGE -hdr "X-Purge-Tag: unused"
     rxresp
@@ -129,9 +129,9 @@ PYTHON
 shell {rm -f ${tmpdir}/gate}
 client cpurge -wait
 shell {if test -e ${tmpdir}/hits-blocked; then echo HOGAN_SYNC_READER_BLOCKED; exit 1; fi}
-vinyl v1 -expect HOGAN.hogan.c_tag_stale_read_resident == 0
-vinyl v1 -expect HOGAN.hogan.c_tag_stale_resident == 2
-vinyl v1 -expect MAIN.backend_req == 3
+vcache v1 -expect HOGAN.hogan.c_tag_stale_read_resident == 0
+vcache v1 -expect HOGAN.hogan.c_tag_stale_resident == 2
+vcache v1 -expect MAIN.backend_req == 3
 
 client cafter {
     txreq -url "/target"
@@ -142,5 +142,5 @@ client cafter {
     expect resp.body == "other"
 } -run
 server s1 -wait
-vinyl v1 -expect MAIN.backend_req == 3
-vinyl v1 -expect HOGAN.hogan.c_tag_purge_complete == 2
+vcache v1 -expect MAIN.backend_req == 3
+vcache v1 -expect HOGAN.hogan.c_tag_purge_complete == 2

@@ -39,7 +39,7 @@ server s2 {
 	chunkedlen 0
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,4M,memtable=512K,queue=512K" \
 	-vcl+backend {
@@ -60,13 +60,13 @@ vinyl v1 -jail "-jnone" \
 		set beresp.http.X-Obj = bereq.url;
 	}
 } -start
-vinyl v1 -cliok "param.set vsl_mask none"
+vcache v1 -cliok "param.set vsl_mask none"
 
 shell -exit 0 -expect " 0 errors" {
 	HOGAN_SETTLE="${v1_name} 1" python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} s 1 10 200000 miss
 }
-vinyl v1 -expect HOGAN.hogan.c_persist == 10
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 10
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 
 client c1 {
 	txreq -url "/p1"
@@ -101,8 +101,8 @@ client c4 {
 	expect resp.bodylen == 1000000
 } -start
 barrier b2 sync
-vinyl v1 -expect HOGAN.hogan.c_evict >= 1
-vinyl v1 -expect HOGAN.hogan.c_fail == 0
+vcache v1 -expect HOGAN.hogan.c_evict >= 1
+vcache v1 -expect HOGAN.hogan.c_fail == 0
 
 # The status is 200 if delivery started before the fetch failed, else 503.
 client cx {
@@ -110,22 +110,22 @@ client cx {
 	rxresphdrs
 	expect resp.status ~ "^(200|503)$"
 } -run
-vinyl v1 -expect MAIN.fetch_failed == 1
-vinyl v1 -expect HOGAN.hogan.c_fail >= 1
-vinyl v1 -expect MAIN.n_lru_limited >= 1
-vinyl v1 -expect MAIN.n_lru_nuked == 0
-vinyl v1 -expect HOGAN.hogan.c_delete == 0
+vcache v1 -expect MAIN.fetch_failed == 1
+vcache v1 -expect HOGAN.hogan.c_fail >= 1
+vcache v1 -expect MAIN.n_lru_limited >= 1
+vcache v1 -expect MAIN.n_lru_nuked == 0
+vcache v1 -expect HOGAN.hogan.c_delete == 0
 
 barrier b1 sync
 client c1 -wait
 client c2 -wait
 client c3 -wait
 client c4 -wait
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 
 shell -exit 0 -expect "10 hits, 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} s 1 10 200000 hit
 }
-vinyl v1 -expect MAIN.backend_req == 15
-vinyl v1 -expect MAIN.n_lru_nuked == 0
-vinyl v1 -expect HOGAN.hogan.c_delete == 0
+vcache v1 -expect MAIN.backend_req == 15
+vcache v1 -expect MAIN.n_lru_nuked == 0
+vcache v1 -expect HOGAN.hogan.c_delete == 0

@@ -52,7 +52,7 @@ server s1 {
 	txresp -hdr "Vary: Accept-Language" -body "bonjour"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,64M" \
 	-vcl+backend {
@@ -71,12 +71,12 @@ vinyl v1 -jail "-jnone" \
 shell -match "^miss chunked$" {
 	curl -sf -H "Host: 127.0.0.1" -D ${tmpdir}/h -o ${tmpdir}/o http://${v1_addr}:${v1_port}/chunked &&
 	cmp ${tmpdir}/o ${tmpdir}/chunked.bin &&
-	grep -qiE '^x-vinyl: [0-9]+\s*$' ${tmpdir}/h && echo miss chunked
+	grep -qiE '^${vcache_header}: [0-9]+\s*$' ${tmpdir}/h && echo miss chunked
 }
 shell -match "^miss cl$" {
 	curl -sf -H "Host: 127.0.0.1" -D ${tmpdir}/h -o ${tmpdir}/o http://${v1_addr}:${v1_port}/cl &&
 	cmp ${tmpdir}/o ${tmpdir}/cl.bin &&
-	grep -qiE '^x-vinyl: [0-9]+\s*$' ${tmpdir}/h && echo miss cl
+	grep -qiE '^${vcache_header}: [0-9]+\s*$' ${tmpdir}/h && echo miss cl
 }
 
 client c1 {
@@ -104,13 +104,13 @@ client c1 {
 } -run
 
 server s1 -wait
-vinyl v1 -expect HOGAN.hogan.c_persist == 8
-vinyl v1 -expect HOGAN.hogan.c_persist_fail == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 8
+vcache v1 -expect HOGAN.hogan.c_persist_fail == 0
 
 shell -match "^hit chunked$" {
 	curl -sf -H "Host: 127.0.0.1" -D ${tmpdir}/h -o ${tmpdir}/o http://${v1_addr}:${v1_port}/chunked &&
 	cmp ${tmpdir}/o ${tmpdir}/chunked.bin &&
-	grep -qiE '^x-vinyl: [0-9]+ [0-9]+' ${tmpdir}/h && echo hit chunked
+	grep -qiE '^${vcache_header}: [0-9]+ [0-9]+' ${tmpdir}/h && echo hit chunked
 }
 
 client c2 {
@@ -141,31 +141,31 @@ client c2 {
 
 	txreq -url "/vary" -hdr "Accept-Language: fr"
 	rxresp
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.body == "bonjour"
 } -run
 
-vinyl v1 -expect MAIN.cache_miss == 8
-vinyl v1 -expect MAIN.n_object == 8
+vcache v1 -expect MAIN.cache_miss == 8
+vcache v1 -expect MAIN.n_object == 8
 
-vinyl v1 -stop
-vinyl v1 -start
+vcache v1 -stop
+vcache v1 -start
 
 # The loader runs in the background; wait for it before any request.
-vinyl v1 -expect HOGAN.hogan.c_restored == 8
-vinyl v1 -expect HOGAN.hogan.c_restore_skip == 0
-vinyl v1 -expect HOGAN.hogan.g_ondisk == 8
-vinyl v1 -expect MAIN.n_object == 8
+vcache v1 -expect HOGAN.hogan.c_restored == 8
+vcache v1 -expect HOGAN.hogan.c_restore_skip == 0
+vcache v1 -expect HOGAN.hogan.g_ondisk == 8
+vcache v1 -expect MAIN.n_object == 8
 
 shell -match "^hit chunked$" {
 	curl -sf -H "Host: 127.0.0.1" -D ${tmpdir}/h -o ${tmpdir}/o http://${v1_addr}:${v1_port}/chunked &&
 	cmp ${tmpdir}/o ${tmpdir}/chunked.bin &&
-	grep -qiE '^x-vinyl: [0-9]+ [0-9]+' ${tmpdir}/h && echo hit chunked
+	grep -qiE '^${vcache_header}: [0-9]+ [0-9]+' ${tmpdir}/h && echo hit chunked
 }
 shell -match "^hit cl$" {
 	curl -sf -H "Host: 127.0.0.1" -D ${tmpdir}/h -o ${tmpdir}/o http://${v1_addr}:${v1_port}/cl &&
 	cmp ${tmpdir}/o ${tmpdir}/cl.bin &&
-	grep -qiE '^x-vinyl: [0-9]+ [0-9]+' ${tmpdir}/h && echo hit cl
+	grep -qiE '^${vcache_header}: [0-9]+ [0-9]+' ${tmpdir}/h && echo hit cl
 }
 
 client c3 {
@@ -186,30 +186,30 @@ client c3 {
 
 	txreq -url "/dogzip"
 	rxresp
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.bodylen == 20000
 
 	txreq -url "/esi"
 	rxresp
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.body == "<a>included<b>"
 
 	txreq -url "/vary" -hdr "Accept-Language: en"
 	rxresp
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.body == "hello"
 
 	txreq -url "/vary" -hdr "Accept-Language: fr"
 	rxresp
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.body == "bonjour"
 } -run
 
-vinyl v1 -expect MAIN.backend_req == 0
-vinyl v1 -expect MAIN.cache_miss == 0
-vinyl v1 -expect HOGAN.hogan.c_reload == 8
-vinyl v1 -expect HOGAN.hogan.c_reload_fail == 0
-vinyl v1 -expect HOGAN.hogan.g_ondisk == 0
-vinyl v1 -expect HOGAN.hogan.g_resident == 8
+vcache v1 -expect MAIN.backend_req == 0
+vcache v1 -expect MAIN.cache_miss == 0
+vcache v1 -expect HOGAN.hogan.c_reload == 8
+vcache v1 -expect HOGAN.hogan.c_reload_fail == 0
+vcache v1 -expect HOGAN.hogan.g_ondisk == 0
+vcache v1 -expect HOGAN.hogan.g_resident == 8
 
-vinyl v1 -vsc HOGAN.*
+vcache v1 -vsc HOGAN.*

@@ -11,7 +11,7 @@ server s1 {
 	txresp -body "a"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-p feature=+no_coredump" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M" \
@@ -40,8 +40,8 @@ client c1 {
 } -run
 
 server s1 -wait
-vinyl v1 -expect HOGAN.hogan.c_persist == 1
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 
 client c1 {
 	txreq -req PURGE -url "/a"
@@ -49,12 +49,12 @@ client c1 {
 	expect resp.status == 200
 } -run
 
-vinyl v1 -expect HOGAN.hogan.c_delete == 1
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_delete == 1
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 
-vinyl v1 -stop
-vinyl v1 -start
-vinyl v1 -expect HOGAN.hogan.c_restored == 0
+vcache v1 -stop
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.c_restored == 0
 
 server s1 {
 	rxreq
@@ -68,7 +68,7 @@ client c1 {
 	expect resp.body == "b"
 } -run
 
-vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -expect HOGAN.hogan.c_persist == 1
 
 client c1 {
 	txreq -url "/b" -hdr "X-Panic: 1"
@@ -76,6 +76,6 @@ client c1 {
 } -run
 
 delay 0.5
-vinyl v1 -cliexpect "Hogan = 0x[0-9a-f]+ .id=1048577, " "panic.show"
-vinyl v1 -cliok "panic.clear"
-vinyl v1 -expectexit 0x40
+vcache v1 -cliexpect "Hogan = 0x[0-9a-f]+ .id=1048577, " "panic.show"
+vcache v1 -cliok "panic.clear"
+vcache v1 -expectexit 0x40

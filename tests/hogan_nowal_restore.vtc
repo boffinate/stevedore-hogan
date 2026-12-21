@@ -18,7 +18,7 @@ server s1 {
 	txresp -hdr "X-Gen: 1" -body "c-1"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M" \
 	-vcl+backend {
@@ -39,8 +39,8 @@ client c1 {
 	expect resp.body == "c-1"
 } -run
 server s1 -wait
-vinyl v1 -expect HOGAN.hogan.c_persist == 3
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 3
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 
 # Only in the memtables: no blob file, and nothing in the log.
 shell {
@@ -51,20 +51,20 @@ shell {
 	done
 }
 
-vinyl v1 -stop
+vcache v1 -stop
 shell {test ! -e ${tmpdir}/hogan.db/hogan.open}
 shell {test -n "$(ls ${tmpdir}/hogan.db/*.blob)"}
-vinyl v1 -start
-vinyl v1 -expect HOGAN.hogan.g_loaded == 1
-vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 0
-vinyl v1 -expect HOGAN.hogan.c_restored == 3
-vinyl v1 -expect HOGAN.hogan.c_restore_skip == 0
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.g_loaded == 1
+vcache v1 -expect HOGAN.hogan.g_unclean_wipe == 0
+vcache v1 -expect HOGAN.hogan.c_restored == 3
+vcache v1 -expect HOGAN.hogan.c_restore_skip == 0
 
 client c1 {
 	txreq -url "/a"
 	rxresp
 	expect resp.http.X-Gen == "1"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.body == "a-1"
 	txreq -url "/b"
 	rxresp
@@ -75,7 +75,7 @@ client c1 {
 	expect resp.http.X-Gen == "1"
 	expect resp.body == "c-1"
 } -run
-vinyl v1 -expect MAIN.backend_req == 0
-vinyl v1 -expect HOGAN.hogan.c_reload_fail == 0
+vcache v1 -expect MAIN.backend_req == 0
+vcache v1 -expect HOGAN.hogan.c_reload_fail == 0
 
-vinyl v1 -vsc HOGAN.*
+vcache v1 -vsc HOGAN.*

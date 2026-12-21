@@ -13,7 +13,7 @@ server s1 {
 	txresp -hdr "X-Cache-Tags: foo" -body "a-2"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_write_gate=${tmpdir}/gate" \
 	-vcl+backend {
@@ -60,7 +60,7 @@ client cqueued {
 	rxresp
 	expect resp.body == "a-1"
 } -run
-vinyl v1 -expect HOGAN.hogan.c_tag_stale_queued == 1
+vcache v1 -expect HOGAN.hogan.c_tag_stale_queued == 1
 
 client cpurge {
 	txreq -url "/invalidate" -hdr "X-Purge-Tag: foo"
@@ -76,5 +76,5 @@ client c1 {
 } -run
 
 server s1 -wait
-vinyl v1 -expect MAIN.backend_req == 2
-vinyl v1 -vsc HOGAN.*
+vcache v1 -expect MAIN.backend_req == 2
+vcache v1 -vsc HOGAN.*

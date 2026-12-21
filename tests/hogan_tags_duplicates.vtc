@@ -6,7 +6,7 @@ server s1 {
 	txresp -hdr "X-Cache-Tags: foo, foo, bar, foo" -body "old"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags" \
 	-vcl+backend {
@@ -31,16 +31,16 @@ client c1 {
 } -run
 
 server s1 -wait
-vinyl v1 -expect HOGAN.hogan.c_persist == 1
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -stop
+vcache v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -stop
 server s1 {
     rxreq
     expect req.url == "/dup"
     txresp -hdr "X-Cache-Tags: foo" -body "new"
 } -start
-vinyl v1 -start
-vinyl v1 -expect HOGAN.hogan.c_restored == 1
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.c_restored == 1
 
 client c1 {
 	txreq -url "/invalidate"
@@ -52,5 +52,5 @@ client c1 {
 } -run
 
 server s1 -wait
-vinyl v1 -expect MAIN.backend_req == 1
-vinyl v1 -vsc HOGAN.*
+vcache v1 -expect MAIN.backend_req == 1
+vcache v1 -vsc HOGAN.*

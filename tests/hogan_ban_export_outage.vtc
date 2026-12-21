@@ -15,7 +15,7 @@ server s1 {
 	txresp -body "o-1"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,test_write_fail=${tmpdir}/wfail,test_ban_fail=${tmpdir}/banfail,test_restore_unclean=1" \
 	-vcl+backend {
@@ -30,32 +30,32 @@ client c1 {
 	expect resp.body == "o-1"
 } -run
 server s1 -wait
-vinyl v1 -expect HOGAN.hogan.c_persist == 1
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.c_ban_export == 1
+vcache v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_ban_export == 1
 
 shell {touch ${tmpdir}/wfail ${tmpdir}/banfail}
-vinyl v1 -cliok "ban req.url == /x1"
-vinyl v1 -expect HOGAN.hogan.c_write_fail > 0
-vinyl v1 -cliok "ban req.url == /x2"
-vinyl v1 -cliok "ban req.url == /x3"
-vinyl v1 -expect HOGAN.hogan.c_ban_fail == 3
-vinyl v1 -expect HOGAN.hogan.c_ban_export_skip == 1
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 2
+vcache v1 -cliok "ban req.url == /x1"
+vcache v1 -expect HOGAN.hogan.c_write_fail > 0
+vcache v1 -cliok "ban req.url == /x2"
+vcache v1 -cliok "ban req.url == /x3"
+vcache v1 -expect HOGAN.hogan.c_ban_fail == 3
+vcache v1 -expect HOGAN.hogan.c_ban_export_skip == 1
+vcache v1 -expect HOGAN.hogan.g_queue_items == 2
 
 shell {rm ${tmpdir}/wfail ${tmpdir}/banfail}
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.c_ban_export == 3
-vinyl v1 -expect HOGAN.hogan.c_ban_export_skip == 1
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_ban_export == 3
+vcache v1 -expect HOGAN.hogan.c_ban_export_skip == 1
 
 shell {touch ${tmpdir}/wfail}
-vinyl v1 -stop
+vcache v1 -stop
 # The marker stays; test_restore_unclean restores the store anyway, to show
 # what reached disk.
 shell {test -f ${tmpdir}/hogan.db/hogan.open}
 shell {rm ${tmpdir}/wfail}
-vinyl v1 -start
-vinyl v1 -expect HOGAN.hogan.c_restored == 1
-vinyl v1 -cliexpect "req.url == /x1" "ban.list"
-vinyl v1 -cliexpect "req.url == /x2" "ban.list"
-vinyl v1 -cliexpect "req.url == /x3" "ban.list"
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.c_restored == 1
+vcache v1 -cliexpect "req.url == /x1" "ban.list"
+vcache v1 -cliexpect "req.url == /x2" "ban.list"
+vcache v1 -cliexpect "req.url == /x3" "ban.list"

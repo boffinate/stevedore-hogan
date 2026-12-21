@@ -9,7 +9,7 @@ server s1 {
 	txresp -hdr "X-Cache-Tags: t2" -body "second"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/v1store.db,16M,tags=X-Cache-Tags,test_reaper_delay=100,test_write_fail=${tmpdir}/wfail" \
 	-vcl+backend {
@@ -35,8 +35,8 @@ client c1 {
 	expect resp.body == "old"
 } -run
 
-vinyl v1 -expect HOGAN.hogan.c_persist == 1
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 
 shell {touch ${tmpdir}/wfail}
 
@@ -48,7 +48,7 @@ client c1 {
 
 server s1 -wait
 
-vinyl v1 -expect HOGAN.hogan.c_write_fail >= 1
+vcache v1 -expect HOGAN.hogan.c_write_fail >= 1
 
 # Tag generations bypass the failing object writer.
 
@@ -60,16 +60,16 @@ client c1 {
 
 delay 0.4
 
-vinyl v1 -expect HOGAN.hogan.c_reaper_killed == 0
-vinyl v1 -expect HOGAN.hogan.c_reaper_pass == 0
+vcache v1 -expect HOGAN.hogan.c_reaper_killed == 0
+vcache v1 -expect HOGAN.hogan.c_reaper_pass == 0
 
 shell {rm ${tmpdir}/wfail}
 
-vinyl v1 -expect HOGAN.hogan.c_reaper_killed == 1
-vinyl v1 -expect HOGAN.hogan.c_reaper_pass >= 1
-vinyl v1 -expect HOGAN.hogan.g_objects == 1
+vcache v1 -expect HOGAN.hogan.c_reaper_killed == 1
+vcache v1 -expect HOGAN.hogan.c_reaper_pass >= 1
+vcache v1 -expect HOGAN.hogan.g_objects == 1
 
-vinyl v1 -stop
+vcache v1 -stop
 
 server s1 {
 	rxreq
@@ -80,7 +80,7 @@ server s1 {
 	txresp -hdr "X-Cache-Tags: t2" -body "second"
 } -start
 
-vinyl v2 -jail "-jnone" \
+vcache v2 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/v2store.db,16M,tags=X-Cache-Tags,test_reaper_delay=100,test_write_fail=${tmpdir}/wfail2" \
 	-vcl+backend {
@@ -106,8 +106,8 @@ client c2 -connect ${v2_sock} {
 	expect resp.body == "old"
 } -run
 
-vinyl v2 -expect HOGAN.hogan.c_persist == 1
-vinyl v2 -expect HOGAN.hogan.g_queue_items == 0
+vcache v2 -expect HOGAN.hogan.c_persist == 1
+vcache v2 -expect HOGAN.hogan.g_queue_items == 0
 
 shell {touch ${tmpdir}/wfail2}
 
@@ -119,7 +119,7 @@ client c2 -connect ${v2_sock} {
 
 server s1 -wait
 
-vinyl v2 -expect HOGAN.hogan.c_write_fail >= 1
+vcache v2 -expect HOGAN.hogan.c_write_fail >= 1
 
 # Tag generations bypass the failing object writer.
 
@@ -131,9 +131,9 @@ client c2 -connect ${v2_sock} {
 
 delay 0.4
 
-vinyl v2 -expect HOGAN.hogan.c_reaper_killed == 0
-vinyl v2 -expect HOGAN.hogan.c_reaper_pass == 0
+vcache v2 -expect HOGAN.hogan.c_reaper_killed == 0
+vcache v2 -expect HOGAN.hogan.c_reaper_pass == 0
 
-vinyl v2 -stop
+vcache v2 -stop
 
 shell {rm ${tmpdir}/wfail2}

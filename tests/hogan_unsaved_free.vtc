@@ -43,7 +43,7 @@ server s3 {
 	delay 0.5
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-p shortlived=1" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=32M,memtable=256K,queue=256K" \
@@ -76,7 +76,7 @@ vinyl v1 -jail "-jnone" \
 shell {
 	head -c 27262976 /dev/urandom > ${tmpdir}/hogan.db/filler
 	for i in $(seq 50); do
-		b=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes |
+		b=$(${vcache_stat} -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes |
 		    awk '{print $2}')
 		test "$b" -gt 30000000 && exit 0
 		sleep 0.1
@@ -90,8 +90,8 @@ client c1 {
 	rxresp
 	expect resp.bodylen == 10000
 } -run
-vinyl v1 -expect HOGAN.hogan.c_unsaved_kept == 1
-vinyl v1 -expect HOGAN.hogan.g_unsaved_bytes > 10000
+vcache v1 -expect HOGAN.hogan.c_unsaved_kept == 1
+vcache v1 -expect HOGAN.hogan.g_unsaved_bytes > 10000
 shell {sh ${testdir}/hogan_unsaved_check.sh ${v1_name} wait}
 
 client c1 {
@@ -99,31 +99,31 @@ client c1 {
 	rxresp
 	expect resp.bodylen == 10000
 } -run
-vinyl v1 -expect HOGAN.hogan.c_unsaved_kept == 2
-vinyl v1 -expect HOGAN.hogan.g_unsaved_bytes > 10000
+vcache v1 -expect HOGAN.hogan.c_unsaved_kept == 2
+vcache v1 -expect HOGAN.hogan.g_unsaved_bytes > 10000
 client c1 {
 	txreq -req PURGE -url "/p"
 	rxresp
 	expect resp.status == 200
 } -run
-vinyl v1 -expect HOGAN.hogan.g_unsaved_bytes == 0
+vcache v1 -expect HOGAN.hogan.g_unsaved_bytes == 0
 
 client c1 {
 	txreq -url "/f"
 	rxresphdrs
 	expect resp.status == 200
 } -run
-vinyl v1 -expect MAIN.fetch_failed == 1
-vinyl v1 -expect HOGAN.hogan.c_unsaved_dropped == 1
+vcache v1 -expect MAIN.fetch_failed == 1
+vcache v1 -expect HOGAN.hogan.c_unsaved_dropped == 1
 
 client c1 {
 	txreq -url "/n"
 	rxresp
 	expect resp.status == 503
 } -run
-vinyl v1 -expect MAIN.fetch_failed == 2
-vinyl v1 -expect HOGAN.hogan.c_unsaved_dropped == 2
-vinyl v1 -expect HOGAN.hogan.c_disk_full == 4
+vcache v1 -expect MAIN.fetch_failed == 2
+vcache v1 -expect HOGAN.hogan.c_unsaved_dropped == 2
+vcache v1 -expect HOGAN.hogan.c_disk_full == 4
 shell {sh ${testdir}/hogan_unsaved_check.sh ${v1_name} wait}
 
 server s4 {
@@ -138,7 +138,7 @@ server s4 {
 	txresp -bodylen 10000
 } -start
 
-vinyl v2 -jail "-jnone" \
+vcache v2 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan2.db,16M,disk=32M,memtable=256K,queue=256K,objects=1,test_free_delay=3000000" \
 	-vcl {
@@ -151,7 +151,7 @@ vinyl v2 -jail "-jnone" \
 shell {
 	head -c 27262976 /dev/urandom > ${tmpdir}/hogan2.db/filler
 	for i in $(seq 50); do
-		b=$(vinylstat -n ${v2_name} -1 -f HOGAN.hogan.g_disk_bytes |
+		b=$(${vcache_stat} -n ${v2_name} -1 -f HOGAN.hogan.g_disk_bytes |
 		    awk '{print $2}')
 		test "$b" -gt 30000000 && exit 0
 		sleep 0.1
@@ -164,11 +164,11 @@ client c2 -connect ${v2_sock} {
 	rxresp
 	expect resp.bodylen == 10000
 } -run
-vinyl v2 -expect HOGAN.hogan.c_unsaved_kept == 1
+vcache v2 -expect HOGAN.hogan.c_unsaved_kept == 1
 shell {
 	rm ${tmpdir}/hogan2.db/filler
 	for i in $(seq 50); do
-		b=$(vinylstat -n ${v2_name} -1 -f HOGAN.hogan.g_disk_bytes |
+		b=$(${vcache_stat} -n ${v2_name} -1 -f HOGAN.hogan.g_disk_bytes |
 		    awk '{print $2}')
 		test "$b" -lt 20000000 && exit 0
 		sleep 0.1
@@ -191,7 +191,7 @@ client c2 -connect ${v2_sock} {
 } -start
 shell {
 	for i in $(seq 100); do
-		set -- $(vinylstat -n ${v2_name} -1 \
+		set -- $(${vcache_stat} -n ${v2_name} -1 \
 		    -f HOGAN.hogan.g_unsaved_bytes \
 		    -f HOGAN.hogan.g_nuked_pending | awk '{ v[$1] = $2 } END {
 			print v["HOGAN.hogan.g_unsaved_bytes"],
@@ -204,11 +204,11 @@ shell {
 	exit 1
 }
 client c2 -wait
-vinyl v2 -expect HOGAN.hogan.c_cap_nuke_objects == 2
-vinyl v2 -expect MAIN.n_lru_nuked == 2
+vcache v2 -expect HOGAN.hogan.c_cap_nuke_objects == 2
+vcache v2 -expect MAIN.n_lru_nuked == 2
 shell {
 	for i in $(seq 150); do
-		set -- $(vinylstat -n ${v2_name} -1 \
+		set -- $(${vcache_stat} -n ${v2_name} -1 \
 		    -f HOGAN.hogan.g_unsaved_bytes \
 		    -f HOGAN.hogan.g_nuked_pending | awk '{ s += $2 }
 			END { print s }')
@@ -217,5 +217,5 @@ shell {
 	done
 	exit 1
 }
-vinyl v2 -expect HOGAN.hogan.g_objects == 1
+vcache v2 -expect HOGAN.hogan.g_objects == 1
 shell {sh ${testdir}/hogan_unsaved_check.sh ${v2_name} wait}

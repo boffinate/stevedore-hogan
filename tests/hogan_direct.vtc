@@ -89,7 +89,7 @@ server s1 {
 	txresp -hdr "X-Obj: 23" -bodyfrom ${tmpdir}/body.bin
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,2M,memtable=1M,direct_reads=1" \
 	-vcl+backend {
@@ -270,8 +270,8 @@ client c1 {
 } -run
 
 server s1 -wait
-vinyl v1 -expect HOGAN.hogan.c_persist == 24
-vinyl v1 -expect HOGAN.hogan.c_evict > 0
+vcache v1 -expect HOGAN.hogan.c_persist == 24
+vcache v1 -expect HOGAN.hogan.c_evict > 0
 
 # Every object again: all hits, bodies read back from RocksDB.
 client c2 {
@@ -280,7 +280,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "0"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o1"
@@ -288,7 +288,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "1"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o2"
@@ -296,7 +296,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "2"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o3"
@@ -304,7 +304,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "3"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o4"
@@ -312,7 +312,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "4"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o5"
@@ -320,7 +320,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "5"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o6"
@@ -328,7 +328,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "6"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o7"
@@ -336,7 +336,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "7"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o8"
@@ -344,7 +344,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "8"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o9"
@@ -352,7 +352,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "9"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o10"
@@ -360,7 +360,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "10"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o11"
@@ -368,7 +368,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "11"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o12"
@@ -376,7 +376,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "12"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o13"
@@ -384,7 +384,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "13"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o14"
@@ -392,7 +392,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "14"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o15"
@@ -400,7 +400,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "15"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o16"
@@ -408,7 +408,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "16"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o17"
@@ -416,7 +416,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "17"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o18"
@@ -424,7 +424,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "18"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o19"
@@ -432,7 +432,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "19"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o20"
@@ -440,7 +440,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "20"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o21"
@@ -448,7 +448,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "21"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o22"
@@ -456,7 +456,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "22"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o23"
@@ -464,15 +464,15 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "23"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 } -run
 
-vinyl v1 -expect MAIN.backend_req == 24
-vinyl v1 -expect MAIN.n_lru_nuked == 0
-vinyl v1 -expect HOGAN.hogan.c_reload > 0
-vinyl v1 -expect HOGAN.hogan.c_reload_fail == 0
+vcache v1 -expect MAIN.backend_req == 24
+vcache v1 -expect MAIN.n_lru_nuked == 0
+vcache v1 -expect HOGAN.hogan.c_reload > 0
+vcache v1 -expect HOGAN.hogan.c_reload_fail == 0
 
 # RocksDB records the option it opened with.
 shell -match "use_direct_reads=true" {
@@ -511,14 +511,14 @@ shell -exit 0 -match "blob_direct=[1-9]" {
 	echo "blob_direct=$direct"
 }
 
-vinyl v1 -vsc HOGAN.*
+vcache v1 -vsc HOGAN.*
 
-vinyl v2 -jail "-jnone" \
+vcache v2 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan2.db,16M" \
 	-vcl+backend {} -start
 
-vinyl v3 -jail "-jnone" \
+vcache v3 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan3.db,16M,direct_reads=0" \
 	-vcl+backend {} -start

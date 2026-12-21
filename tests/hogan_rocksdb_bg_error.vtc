@@ -15,7 +15,7 @@ server s1 {
 	}
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,memtable=256K" \
 	-vcl+backend {
@@ -29,11 +29,11 @@ client c1 {
 	rxresp
 	expect resp.bodylen == 1000
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist == 1
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 delay 1.5
-vinyl v1 -expect HOGAN.hogan.c_rocksdb_bg_errors == 0
-shell {! vinyllog -n ${v1_name} -d -g raw -i Error | grep -q "RocksDB background"}
+vcache v1 -expect HOGAN.hogan.c_rocksdb_bg_errors == 0
+shell {! ${vcache_log} -n ${v1_name} -d -g raw -i Error | grep -q "RocksDB background"}
 
 shell {
 	cd ${tmpdir}/hogan.db
@@ -68,7 +68,7 @@ client c1 {
 
 shell {
 	for i in $(seq 200); do
-		e=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.c_rocksdb_bg_errors |
+		e=$(${vcache_stat} -n ${v1_name} -1 -f HOGAN.hogan.c_rocksdb_bg_errors |
 		    awk '{print $2}')
 		test "$e" -gt 0 && exit 0
 		sleep 0.1
@@ -76,10 +76,10 @@ shell {
 	echo "c_rocksdb_bg_errors $e"
 	exit 1
 }
-vinyl v1 -expect HOGAN.hogan.c_rocksdb_bg_errors > 0
+vcache v1 -expect HOGAN.hogan.c_rocksdb_bg_errors > 0
 shell {grep -q "Accumulated background error counts" ${tmpdir}/hogan.db/LOG}
 shell -match "RocksDB background flushes or compactions failed: [1-9][0-9]* since start" {
-	vinyllog -n ${v1_name} -d -g raw -i Error
+	${vcache_log} -n ${v1_name} -d -g raw -i Error
 }
 
-vinyl v1 -stop
+vcache v1 -stop

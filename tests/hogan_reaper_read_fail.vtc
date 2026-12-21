@@ -12,7 +12,7 @@ server s1 {
 	txresp -hdr "X-Cache-Tags: keep" -body "live"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_reaper_delay=1000,test_reaper_pending_cap=2,test_tag_gen_read_fail=${tmpdir}/rg_fail" \
 	-vcl+backend {
@@ -45,9 +45,9 @@ client c1 {
 } -run
 
 server s1 -wait
-vinyl v1 -expect HOGAN.hogan.c_persist == 3
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.g_objects == 3
+vcache v1 -expect HOGAN.hogan.c_persist == 3
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.g_objects == 3
 
 shell { touch ${tmpdir}/rg_fail }
 
@@ -63,11 +63,11 @@ client c1 {
 	expect resp.status == 200
 } -run
 
-vinyl v1 -expect HOGAN.hogan.c_reaper_pass == 1
-vinyl v1 -expect HOGAN.hogan.c_reaper_overflow == 1
-vinyl v1 -expect HOGAN.hogan.c_tag_gen_read_fail > 0
-vinyl v1 -expect HOGAN.hogan.c_reaper_killed == 0
-vinyl v1 -expect HOGAN.hogan.g_objects == 3
+vcache v1 -expect HOGAN.hogan.c_reaper_pass == 1
+vcache v1 -expect HOGAN.hogan.c_reaper_overflow == 1
+vcache v1 -expect HOGAN.hogan.c_tag_gen_read_fail > 0
+vcache v1 -expect HOGAN.hogan.c_reaper_killed == 0
+vcache v1 -expect HOGAN.hogan.g_objects == 3
 
 shell { rm ${tmpdir}/rg_fail }
 
@@ -83,10 +83,10 @@ client c1 {
 	expect resp.status == 200
 } -run
 
-vinyl v1 -expect HOGAN.hogan.c_reaper_pass >= 2
-vinyl v1 -expect HOGAN.hogan.c_reaper_overflow == 2
-vinyl v1 -expect HOGAN.hogan.c_reaper_killed == 2
-vinyl v1 -expect HOGAN.hogan.g_objects == 1
+vcache v1 -expect HOGAN.hogan.c_reaper_pass >= 2
+vcache v1 -expect HOGAN.hogan.c_reaper_overflow == 2
+vcache v1 -expect HOGAN.hogan.c_reaper_killed == 2
+vcache v1 -expect HOGAN.hogan.g_objects == 1
 
 client c1 {
 	txreq -url "/live"
@@ -94,4 +94,4 @@ client c1 {
 	expect resp.body == "live"
 } -run
 
-vinyl v1 -expect MAIN.backend_req == 3
+vcache v1 -expect MAIN.backend_req == 3

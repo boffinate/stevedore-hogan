@@ -19,7 +19,7 @@ server s1 -repeat 20 {
 	txresp -bodylen 1000
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,objects=100" \
 	-vcl+backend {
@@ -31,27 +31,27 @@ vinyl v1 -jail "-jnone" \
 } -start
 
 # A first start on an empty store has no figures.
-vinyl v1 -expect HOGAN.hogan.g_loaded == 1
-vinyl v1 -expect HOGAN.hogan.g_restore_scan == 2
+vcache v1 -expect HOGAN.hogan.g_loaded == 1
+vcache v1 -expect HOGAN.hogan.g_restore_scan == 2
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} p 0 19 1000 miss
 }
-vinyl v1 -expect HOGAN.hogan.c_persist == 20
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -stop
+vcache v1 -expect HOGAN.hogan.c_persist == 20
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -stop
 shell {grep -q '; objects 20; ' ${tmpdir}/hogan.db/hogan.closed}
 
 # Same limit: skipped, and everything comes back. The start removes the
 # file, which only the next clean stop writes again.
-vinyl v1 -start
-vinyl v1 -expect HOGAN.hogan.g_restore_scan == 1
-vinyl v1 -expect HOGAN.hogan.c_restored == 20
-vinyl v1 -expect HOGAN.hogan.c_restore_capped == 0
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.g_restore_scan == 1
+vcache v1 -expect HOGAN.hogan.c_restored == 20
+vcache v1 -expect HOGAN.hogan.c_restore_capped == 0
 shell {test ! -f ${tmpdir}/hogan.db/hogan.closed}
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} p 0 19 1000 hit
 }
-vinyl v1 -expect MAIN.backend_req == 0
+vcache v1 -expect MAIN.backend_req == 0
 
 # Two deletes and two saves: the count must follow both.
 client c1 {
@@ -60,7 +60,7 @@ client c1 {
 	txreq -req PURGE -url "/p1"
 	rxresp
 } -run
-vinyl v1 -expect HOGAN.hogan.c_delete == 2
+vcache v1 -expect HOGAN.hogan.c_delete == 2
 server s1 -repeat 2 {
 	rxreq
 	txresp -bodylen 1000
@@ -68,25 +68,25 @@ server s1 -repeat 2 {
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} q 0 1 1000 miss
 }
-vinyl v1 -expect HOGAN.hogan.c_persist == 2
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -stop
+vcache v1 -expect HOGAN.hogan.c_persist == 2
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -stop
 shell {grep -q '; objects 20; ' ${tmpdir}/hogan.db/hogan.closed}
 
 # A limit the store just fits: skipped.
-vinyl v2 -jail "-jnone" \
+vcache v2 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,objects=20" \
 	-vcl+backend {
 	sub vcl_backend_response { set beresp.ttl = 1h; }
 } -start
-vinyl v2 -expect HOGAN.hogan.g_restore_scan == 1
-vinyl v2 -expect HOGAN.hogan.c_restored == 20
-vinyl v2 -expect HOGAN.hogan.c_restore_capped == 0
-vinyl v2 -stop
+vcache v2 -expect HOGAN.hogan.g_restore_scan == 1
+vcache v2 -expect HOGAN.hogan.c_restored == 20
+vcache v2 -expect HOGAN.hogan.c_restore_capped == 0
+vcache v2 -stop
 
 # A lower limit than the last run's: the scan runs and drops the oldest.
-vinyl v3 -jail "-jnone" \
+vcache v3 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,objects=19" \
 	-vcl+backend {
@@ -96,67 +96,67 @@ vinyl v3 -jail "-jnone" \
 		set beresp.http.X-Obj = bereq.url;
 	}
 } -start
-vinyl v3 -expect HOGAN.hogan.g_restore_scan == 4
-vinyl v3 -expect HOGAN.hogan.c_restored == 19
-vinyl v3 -expect HOGAN.hogan.c_restore_capped == 1
+vcache v3 -expect HOGAN.hogan.g_restore_scan == 4
+vcache v3 -expect HOGAN.hogan.c_restored == 19
+vcache v3 -expect HOGAN.hogan.c_restore_capped == 1
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v3_addr} ${v3_port} p 3 19 1000 hit
 }
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v3_addr} ${v3_port} q 0 1 1000 hit
 }
-vinyl v3 -expect MAIN.backend_req == 0
-vinyl v3 -stop
+vcache v3 -expect MAIN.backend_req == 0
+vcache v3 -stop
 shell {grep -q '; objects 19; ' ${tmpdir}/hogan.db/hogan.closed}
 
 # Limits off, then on again: a run without limits still records the store.
-vinyl v4 -jail "-jnone" \
+vcache v4 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M" \
 	-vcl+backend {
 	sub vcl_backend_response { set beresp.ttl = 1h; }
 } -start
-vinyl v4 -expect HOGAN.hogan.g_restore_scan == 0
-vinyl v4 -expect HOGAN.hogan.c_restored == 19
-vinyl v4 -stop
+vcache v4 -expect HOGAN.hogan.g_restore_scan == 0
+vcache v4 -expect HOGAN.hogan.c_restored == 19
+vcache v4 -stop
 shell {grep -q '; objects 19; ' ${tmpdir}/hogan.db/hogan.closed}
 
-vinyl v3 -start
-vinyl v3 -expect HOGAN.hogan.g_restore_scan == 1
-vinyl v3 -expect HOGAN.hogan.c_restored == 19
-vinyl v3 -stop
+vcache v3 -start
+vcache v3 -expect HOGAN.hogan.g_restore_scan == 1
+vcache v3 -expect HOGAN.hogan.c_restored == 19
+vcache v3 -stop
 
 # No figures: the scan runs, and finds nothing to drop.
 shell {rm ${tmpdir}/hogan.db/hogan.closed}
-vinyl v3 -start
-vinyl v3 -expect HOGAN.hogan.g_restore_scan == 2
-vinyl v3 -expect HOGAN.hogan.c_restored == 19
-vinyl v3 -expect HOGAN.hogan.c_restore_capped == 0
-vinyl v3 -stop
+vcache v3 -start
+vcache v3 -expect HOGAN.hogan.g_restore_scan == 2
+vcache v3 -expect HOGAN.hogan.c_restored == 19
+vcache v3 -expect HOGAN.hogan.c_restore_capped == 0
+vcache v3 -stop
 
 # Unreadable figures.
 shell {printf 'hogan store stopped cleanly; objects 1\n' > ${tmpdir}/hogan.db/hogan.closed}
-vinyl v3 -start
-vinyl v3 -expect HOGAN.hogan.g_restore_scan == 3
-vinyl v3 -expect HOGAN.hogan.c_restored == 19
-vinyl v3 -stop
+vcache v3 -start
+vcache v3 -expect HOGAN.hogan.g_restore_scan == 3
+vcache v3 -expect HOGAN.hogan.c_restored == 19
+vcache v3 -stop
 
 # Figures from an earlier stop, put back after a run that wrote to the
 # store: they fit the limit, but no longer describe the store.
 shell {cp ${tmpdir}/hogan.db/hogan.closed ${tmpdir}/old.closed}
-vinyl v3 -start
-vinyl v3 -expect HOGAN.hogan.g_restore_scan == 1
+vcache v3 -start
+vcache v3 -expect HOGAN.hogan.g_restore_scan == 1
 client c3 -connect ${v3_sock} {
 	txreq -req PURGE -url "/p3"
 	rxresp
 } -run
-vinyl v3 -expect HOGAN.hogan.c_delete == 1
-vinyl v3 -stop
+vcache v3 -expect HOGAN.hogan.c_delete == 1
+vcache v3 -stop
 shell {grep -q '; objects 18; ' ${tmpdir}/hogan.db/hogan.closed}
 shell {cp ${tmpdir}/old.closed ${tmpdir}/hogan.db/hogan.closed}
-vinyl v3 -start
-vinyl v3 -expect HOGAN.hogan.g_restore_scan == 3
-vinyl v3 -expect HOGAN.hogan.c_restored == 18
+vcache v3 -start
+vcache v3 -expect HOGAN.hogan.g_restore_scan == 3
+vcache v3 -expect HOGAN.hogan.c_restored == 18
 
 # A clean stop that cannot write its figures: a directory in the way of
 # the new file makes the write fail, and the earlier figures put back while
@@ -165,13 +165,13 @@ shell {
 	mkdir ${tmpdir}/hogan.db/hogan.closed.new
 	cp ${tmpdir}/old.closed ${tmpdir}/hogan.db/hogan.closed
 }
-vinyl v3 -stop
+vcache v3 -stop
 shell {cmp ${tmpdir}/old.closed ${tmpdir}/hogan.db/hogan.closed}
 shell {rmdir ${tmpdir}/hogan.db/hogan.closed.new}
-vinyl v3 -start
-vinyl v3 -expect HOGAN.hogan.g_unclean_wipe == 0
-vinyl v3 -expect HOGAN.hogan.g_restore_scan == 3
-vinyl v3 -expect HOGAN.hogan.c_restored == 18
+vcache v3 -start
+vcache v3 -expect HOGAN.hogan.g_unclean_wipe == 0
+vcache v3 -expect HOGAN.hogan.g_restore_scan == 3
+vcache v3 -expect HOGAN.hogan.c_restored == 18
 
 # Three new objects take objects=19 over, and Vinyl nukes two. A nuked
 # object leaves the counts for the caps at once but its records stay on
@@ -185,33 +185,33 @@ server s1 -repeat 3 {
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v3_addr} ${v3_port} n 0 2 1000 miss
 }
-vinyl v3 -expect HOGAN.hogan.c_cap_nuke_objects == 2
-vinyl v3 -expect HOGAN.hogan.c_persist == 3
-vinyl v3 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v3 -stop
+vcache v3 -expect HOGAN.hogan.c_cap_nuke_objects == 2
+vcache v3 -expect HOGAN.hogan.c_persist == 3
+vcache v3 -expect HOGAN.hogan.g_queue_items == 0
+vcache v3 -stop
 shell {grep -q '; objects 19; ' ${tmpdir}/hogan.db/hogan.closed}
 shell {sed 's/.*; bytes //' ${tmpdir}/hogan.db/hogan.closed > ${tmpdir}/bytes}
 
 # A start after a clean stop that is killed: the store is emptied, and the
 # figures of the stop before it are not used.
-vinyl v3 -start
-vinyl v3 -expect HOGAN.hogan.g_restore_scan == 1
-vinyl v3 -expect HOGAN.hogan.c_restored == 19
+vcache v3 -start
+vcache v3 -expect HOGAN.hogan.g_restore_scan == 1
+vcache v3 -expect HOGAN.hogan.c_restored == 19
 shell {
-	b=$(vinylstat -n ${v3_name} -1 -f HOGAN.hogan.g_live_bytes |
+	b=$(${vcache_stat} -n ${v3_name} -1 -f HOGAN.hogan.g_live_bytes |
 	    awk '{print $2}')
 	echo "live $b, recorded $(cat ${tmpdir}/bytes)"
 	test "$b" = "$(cat ${tmpdir}/bytes)"
 }
 shell {kill -9 $(pgrep -P ${v3_pid})}
-vinyl v3 -wait-stopped
-vinyl v3 -start
-vinyl v3 -expect HOGAN.hogan.g_unclean_wipe == 1
-vinyl v3 -expect HOGAN.hogan.g_restore_scan == 3
-vinyl v3 -expect HOGAN.hogan.c_restored == 0
-vinyl v3 -stop
+vcache v3 -wait-stopped
+vcache v3 -start
+vcache v3 -expect HOGAN.hogan.g_unclean_wipe == 1
+vcache v3 -expect HOGAN.hogan.g_restore_scan == 3
+vcache v3 -expect HOGAN.hogan.c_restored == 0
+vcache v3 -stop
 # The manager exits with 0x40 once its child has died abnormally.
-vinyl v3 -expectexit 0x40
+vcache v3 -expectexit 0x40
 
 # Part two, disk=.
 server s1 -repeat 20 {
@@ -219,7 +219,7 @@ server s1 -repeat 20 {
 	txresp -bodylen 900000
 } -start
 
-vinyl v5 -jail "-jnone" \
+vcache v5 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan2.db,16M" \
 	-vcl+backend {
@@ -231,40 +231,40 @@ vinyl v5 -jail "-jnone" \
 shell -exit 0 -expect " 0 errors" {
 	HOGAN_SETTLE="${v5_name} 1" python3 -I ${testdir}/hogan_get.py ${v5_addr} ${v5_port} r 0 19 900000 miss
 }
-vinyl v5 -expect HOGAN.hogan.c_persist == 20
-vinyl v5 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v5 -stop
+vcache v5 -expect HOGAN.hogan.c_persist == 20
+vcache v5 -expect HOGAN.hogan.g_queue_items == 0
+vcache v5 -stop
 
 # disk=64M keeps live bytes to 32 MiB: the 18 MB fit.
-vinyl v6 -jail "-jnone" \
+vcache v6 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan2.db,16M,disk=64M,memtable=64K,queue=1M" \
 	-vcl+backend {
 	sub vcl_backend_response { set beresp.ttl = 1h; }
 } -start
-vinyl v6 -expect HOGAN.hogan.g_restore_scan == 1
-vinyl v6 -expect HOGAN.hogan.c_restored == 20
-vinyl v6 -expect HOGAN.hogan.c_restore_capped == 0
-vinyl v6 -stop
+vcache v6 -expect HOGAN.hogan.g_restore_scan == 1
+vcache v6 -expect HOGAN.hogan.c_restored == 20
+vcache v6 -expect HOGAN.hogan.c_restore_capped == 0
+vcache v6 -stop
 
 # disk=21M keeps them to 10.5 MiB: the scan runs and keeps the newest 12.
-vinyl v7 -jail "-jnone" \
+vcache v7 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan2.db,16M,disk=21M,memtable=64K,queue=1M" \
 	-vcl+backend {
 	sub vcl_backend_response { set beresp.ttl = 1h; }
 } -start
-vinyl v7 -expect HOGAN.hogan.g_restore_scan == 4
-vinyl v7 -expect HOGAN.hogan.c_restored == 12
-vinyl v7 -expect HOGAN.hogan.c_restore_capped == 8
+vcache v7 -expect HOGAN.hogan.g_restore_scan == 4
+vcache v7 -expect HOGAN.hogan.c_restored == 12
+vcache v7 -expect HOGAN.hogan.c_restore_capped == 8
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v7_addr} ${v7_port} r 8 19 900000 hit
 }
-vinyl v7 -expect MAIN.backend_req == 0
-vinyl v7 -stop
+vcache v7 -expect MAIN.backend_req == 0
+vcache v7 -stop
 
 # What is left fits.
-vinyl v7 -start
-vinyl v7 -expect HOGAN.hogan.g_restore_scan == 1
-vinyl v7 -expect HOGAN.hogan.c_restored == 12
-vinyl v7 -expect HOGAN.hogan.c_restore_capped == 0
+vcache v7 -start
+vcache v7 -expect HOGAN.hogan.g_restore_scan == 1
+vcache v7 -expect HOGAN.hogan.c_restored == 12
+vcache v7 -expect HOGAN.hogan.c_restore_capped == 0

@@ -41,28 +41,28 @@ shell {
 	EOV
 }
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,4M,memtable=512K,queue=512K" \
 	-vcl {
 	backend none none;
 } -start
-vinyl v1 -cliok "vcl.load fill ${tmpdir}/fill.vcl"
-vinyl v1 -cliok "vcl.use fill"
-vinyl v1 -cliok "param.set vsl_mask none"
+vcache v1 -cliok "vcl.load fill ${tmpdir}/fill.vcl"
+vcache v1 -cliok "vcl.use fill"
+vcache v1 -cliok "param.set vsl_mask none"
 
 shell -exit 0 -expect " 0 errors" {
 	HOGAN_SETTLE="${v1_name} 1" python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} s 0 29 200000 miss
 }
-vinyl v1 -expect HOGAN.hogan.c_persist == 30
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.c_stop_unsaved == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 30
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_stop_unsaved == 0
 
 shell {
 	urls=$(for i in $(seq 0 39); do printf '/u%d ' $i; done)
 	python3 -I ${testdir}/hogan_stop_client.py ${v1_addr} ${v1_port} \
 	    after ${tmpdir}/ready ${tmpdir}/origin \
-	    "vinylstat -n ${v1_name} -1 > ${tmpdir}/stats && sh ${testdir}/hogan_unsaved_check.sh ${v1_name}" \
+	    "${vcache_stat} -n ${v1_name} -1 > ${tmpdir}/stats && sh ${testdir}/hogan_unsaved_check.sh ${v1_name}" \
 	    GET $urls </dev/null >${tmpdir}/client.out 2>&1 &
 	echo $! > ${tmpdir}/client.pid
 	for i in $(seq 300); do
@@ -73,7 +73,7 @@ shell {
 	exit 1
 }
 
-vinyl v1 -stop
+vcache v1 -stop
 
 shell -exit 0 -expect "40 requests after the warning, statuses 200, 0 errors" {
 	for i in $(seq 300); do
@@ -99,15 +99,15 @@ shell {
 	test ! -e ${tmpdir}/hogan.db/hogan.open
 }
 
-vinyl v1 -start
-vinyl v1 -expect HOGAN.hogan.g_loaded == 1
-vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 0
-vinyl v1 -expect HOGAN.hogan.c_restored == 30
-vinyl v1 -expect HOGAN.hogan.c_restore_skip == 0
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.g_loaded == 1
+vcache v1 -expect HOGAN.hogan.g_unclean_wipe == 0
+vcache v1 -expect HOGAN.hogan.c_restored == 30
+vcache v1 -expect HOGAN.hogan.c_restore_skip == 0
 
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} s 0 29 200000 hit
 }
-vinyl v1 -expect MAIN.backend_req == 0
+vcache v1 -expect MAIN.backend_req == 0
 
 shell {kill $(cat ${tmpdir}/origin.pid)}

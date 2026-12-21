@@ -29,7 +29,7 @@ server s1 {
 	txresp -bodyfrom ${tmpdir}/big.bin
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M" \
 	-arg "-pfeature=+esi_disable_xml_check" \
@@ -53,7 +53,7 @@ client c1 {
 	expect resp.body == "P1include-oneP2include-twoP3"
 	txreq -url "/parent"
 	rxresp
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.body == "P1include-oneP2include-twoP3"
 } -run
 
@@ -66,34 +66,34 @@ client c2 {
 	expect resp.body == "P1include-oneP2include-twoP3"
 } -run
 
-vinyl v1 -expect HOGAN.hogan.c_persist == 3
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 3
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 
 client c3 {
 	txreq -url "/big1"
 	rxresp
 	expect resp.bodylen == 614400
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist == 4
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 4
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 client c3 {
 	txreq -url "/big2"
 	rxresp
 	expect resp.bodylen == 614400
 } -run
 
-vinyl v1 -expect HOGAN.hogan.c_evict >= 3
+vcache v1 -expect HOGAN.hogan.c_evict >= 3
 
 client c2 -run
 client c1 -run
 
 server s1 -wait
-vinyl v1 -vsc HOGAN.*
-vinyl v1 -expect HOGAN.hogan.c_reload >= 3
-vinyl v1 -expect HOGAN.hogan.c_reload_fail == 0
-vinyl v1 -expect HOGAN.hogan.c_fail == 0
-vinyl v1 -expect MAIN.n_lru_nuked == 0
-vinyl v1 -expect MAIN.esi_errors == 0
+vcache v1 -vsc HOGAN.*
+vcache v1 -expect HOGAN.hogan.c_reload >= 3
+vcache v1 -expect HOGAN.hogan.c_reload_fail == 0
+vcache v1 -expect HOGAN.hogan.c_fail == 0
+vcache v1 -expect MAIN.n_lru_nuked == 0
+vcache v1 -expect MAIN.esi_errors == 0
 
 server s1 {
 	rxreq
@@ -108,12 +108,12 @@ client c4 {
 } -run
 
 server s1 -wait
-vinyl v1 -expect HOGAN.hogan.c_persist == 6
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 6
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 
-vinyl v1 -stop
-vinyl v1 -start
-vinyl v1 -expect HOGAN.hogan.c_restored == 6
+vcache v1 -stop
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.c_restored == 6
 
 client c2 -run
 client c1 -run
@@ -129,9 +129,9 @@ client c4 {
 	expect resp.body == "lm"
 } -run
 
-vinyl v1 -vsc HOGAN.*
-vinyl v1 -expect MAIN.backend_req == 0
-vinyl v1 -expect HOGAN.hogan.c_reload >= 3
-vinyl v1 -expect HOGAN.hogan.c_reload_fail == 0
-vinyl v1 -expect HOGAN.hogan.c_fail == 0
-vinyl v1 -expect MAIN.esi_errors == 0
+vcache v1 -vsc HOGAN.*
+vcache v1 -expect MAIN.backend_req == 0
+vcache v1 -expect HOGAN.hogan.c_reload >= 3
+vcache v1 -expect HOGAN.hogan.c_reload_fail == 0
+vcache v1 -expect HOGAN.hogan.c_fail == 0
+vcache v1 -expect MAIN.esi_errors == 0

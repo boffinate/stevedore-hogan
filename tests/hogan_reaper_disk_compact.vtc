@@ -11,7 +11,7 @@ server s1 {
 	txresp -hdr "X-Cache-Tags: keep" -body "live"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_reaper_delay=100,disk=128M,memtable=256K,queue=1M,min_blob=0,blob_gc=1,test_compact_idle=1" \
 	-vcl+backend {
@@ -42,16 +42,16 @@ client c1 {
 } -run
 
 server s1 -wait
-vinyl v1 -expect HOGAN.hogan.c_persist == 121
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.g_objects == 121
+vcache v1 -expect HOGAN.hogan.c_persist == 121
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.g_objects == 121
 
-vinyl v1 -expect HOGAN.hogan.c_disk_full == 0
-vinyl v1 -expect HOGAN.hogan.c_delete == 0
-vinyl v1 -expect HOGAN.hogan.g_disk_bytes > 60000000
-vinyl v1 -expect HOGAN.hogan.c_disk_compact == 0
+vcache v1 -expect HOGAN.hogan.c_disk_full == 0
+vcache v1 -expect HOGAN.hogan.c_delete == 0
+vcache v1 -expect HOGAN.hogan.g_disk_bytes > 60000000
+vcache v1 -expect HOGAN.hogan.c_disk_compact == 0
 shell {
-	vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes |
+	${vcache_stat} -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes |
 	    awk '{print $2}' > ${tmpdir}/before
 }
 
@@ -61,25 +61,25 @@ client c1 {
 	expect resp.status == 200
 } -run
 
-vinyl v1 -expect HOGAN.hogan.c_reaper_pass >= 1
-vinyl v1 -expect HOGAN.hogan.c_reaper_killed == 120
-vinyl v1 -expect HOGAN.hogan.c_delete == 120
-vinyl v1 -expect HOGAN.hogan.g_objects == 1
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_reaper_pass >= 1
+vcache v1 -expect HOGAN.hogan.c_reaper_killed == 120
+vcache v1 -expect HOGAN.hogan.c_delete == 120
+vcache v1 -expect HOGAN.hogan.g_objects == 1
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 
 # Compaction runs asynchronously and the directory scan can lag the request.
 shell {
 	read before < ${tmpdir}/before
 	for i in $(seq 300); do
-		b=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes | awk '{print $2}')
+		b=$(${vcache_stat} -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes | awk '{print $2}')
 		test "$b" -lt $((before / 2)) && exit 0
 		sleep 0.1
 	done
 	echo "disk bytes $before -> $b"
 	exit 1
 }
-vinyl v1 -expect HOGAN.hogan.c_disk_compact > 0
-vinyl v1 -expect HOGAN.hogan.c_write_fail == 0
+vcache v1 -expect HOGAN.hogan.c_disk_compact > 0
+vcache v1 -expect HOGAN.hogan.c_write_fail == 0
 
 client c1 {
 	txreq -url "/live"
@@ -87,4 +87,4 @@ client c1 {
 	expect resp.body == "live"
 } -run
 
-vinyl v1 -expect MAIN.backend_req == 121
+vcache v1 -expect MAIN.backend_req == 121

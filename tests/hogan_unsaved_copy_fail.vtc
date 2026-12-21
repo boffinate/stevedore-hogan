@@ -9,7 +9,7 @@ server s2 {
 	txresp -bodylen 2000000
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,4M,memtable=512K,queue=512K,tags=X-Cache-Tags,test_tag_save_fail=${tmpdir}/tagfail" \
 	-vcl+backend {
@@ -27,7 +27,7 @@ vinyl v1 -jail "-jnone" \
 		set beresp.http.X-Obj = bereq.url;
 	}
 } -start
-vinyl v1 -cliok "param.set vsl_mask none"
+vcache v1 -cliok "param.set vsl_mask none"
 
 shell {touch ${tmpdir}/tagfail}
 shell -exit 0 -expect "15 failed copies checked" {
@@ -35,7 +35,7 @@ shell -exit 0 -expect "15 failed copies checked" {
 		python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} k $i $i 200000 miss
 		failed=0
 		for attempt in $(seq 200); do
-			failed=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.c_persist_fail | awk '{print $2}')
+			failed=$(${vcache_stat} -n ${v1_name} -1 -f HOGAN.hogan.c_persist_fail | awk '{print $2}')
 			test "$failed" -eq "$i" && break
 			sleep 0.01
 		done
@@ -43,13 +43,13 @@ shell -exit 0 -expect "15 failed copies checked" {
 	done
 	echo "15 failed copies checked"
 }
-vinyl v1 -expect HOGAN.hogan.c_persist_fail == 15
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.c_persist == 0
-vinyl v1 -expect HOGAN.hogan.g_resident == 0
-vinyl v1 -expect HOGAN.hogan.g_unsaved_bytes >= 3000000
-vinyl v1 -expect HOGAN.hogan.g_objects == 0
-vinyl v1 -expect HOGAN.hogan.g_tag_pending_bytes == 0
+vcache v1 -expect HOGAN.hogan.c_persist_fail == 15
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 0
+vcache v1 -expect HOGAN.hogan.g_resident == 0
+vcache v1 -expect HOGAN.hogan.g_unsaved_bytes >= 3000000
+vcache v1 -expect HOGAN.hogan.g_objects == 0
+vcache v1 -expect HOGAN.hogan.g_tag_pending_bytes == 0
 shell {rm ${tmpdir}/tagfail}
 
 client c1 {
@@ -58,12 +58,12 @@ client c1 {
 	expect resp.status == 200
 	expect resp.bodylen == 2000000
 } -run
-vinyl v1 -expect HOGAN.hogan.c_unsaved_evict >= 1
-vinyl v1 -expect HOGAN.hogan.c_persist == 1
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect MAIN.fetch_failed == 0
-vinyl v1 -expect MAIN.n_lru_nuked == 0
-vinyl v1 -expect HOGAN.hogan.c_fail == 0
+vcache v1 -expect HOGAN.hogan.c_unsaved_evict >= 1
+vcache v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect MAIN.fetch_failed == 0
+vcache v1 -expect MAIN.n_lru_nuked == 0
+vcache v1 -expect HOGAN.hogan.c_fail == 0
 shell -exit 0 -expect "0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} k 1 15 0 purge
 }

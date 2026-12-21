@@ -40,7 +40,7 @@ server s1 {
 	    -hdr "X-Gen: 3" -body "gen-3"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan1.db,16M,tags=X-Cache-Tags" \
 	-arg "-pmax_restarts=2" \
@@ -78,27 +78,27 @@ client c1b {
 	rxresp
 	expect resp.status == 503
 } -start
-vinyl v1 -expect MAIN.busy_sleep == 1
+vcache v1 -expect MAIN.busy_sleep == 1
 client cpurge1 -run
 barrier b_release sync
 
 barrier b_ready sync
-vinyl v1 -expect MAIN.busy_sleep == 2
+vcache v1 -expect MAIN.busy_sleep == 2
 client cpurge1 -run
 barrier b_release sync
 
 barrier b_ready sync
-vinyl v1 -expect MAIN.busy_sleep == 3
+vcache v1 -expect MAIN.busy_sleep == 3
 client cpurge1 -run
 barrier b_release sync
 
 client c1a -wait
 client c1b -wait
 server s1 -wait
-vinyl v1 -expect MAIN.backend_req == 3
-vinyl v1 -expect MAIN.backend_fail == 0
-vinyl v1 -expect MAIN.s_pass == 0
-vinyl v1 -expect HOGAN.hogan.c_tag_reject == 3
+vcache v1 -expect MAIN.backend_req == 3
+vcache v1 -expect MAIN.backend_fail == 0
+vcache v1 -expect MAIN.s_pass == 0
+vcache v1 -expect HOGAN.hogan.c_tag_reject == 3
 
 server s2 {
 	rxreq
@@ -133,7 +133,7 @@ server s2 {
 	txresp -hdr "X-Cache-Tags: foo" -hdr "X-Gen: 5" -body "gen-5"
 } -start
 
-vinyl v2 -jail "-jnone" \
+vcache v2 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan2.db,16M,tags=X-Cache-Tags" \
 	-arg "-pmax_restarts=2" \
@@ -184,12 +184,12 @@ client c2b -connect ${v2_sock} {
 	expect resp.http.X-Gen ~ "^[34]$"
 	expect resp.http.X-Restarts == "2"
 } -start
-vinyl v2 -expect MAIN.busy_sleep == 1
+vcache v2 -expect MAIN.busy_sleep == 1
 client cpurge2 -run
 barrier b_release sync
 
 barrier b_ready sync
-vinyl v2 -expect MAIN.busy_sleep == 2
+vcache v2 -expect MAIN.busy_sleep == 2
 client cpurge2 -run
 barrier b_release sync
 
@@ -200,10 +200,10 @@ barrier b_release sync
 
 client c2a -wait
 client c2b -wait
-vinyl v2 -expect MAIN.backend_req == 4
-vinyl v2 -expect MAIN.s_pass == 2
-vinyl v2 -expect MAIN.busy_sleep == 2
-vinyl v2 -expect HOGAN.hogan.c_tag_reject == 2
+vcache v2 -expect MAIN.backend_req == 4
+vcache v2 -expect MAIN.s_pass == 2
+vcache v2 -expect MAIN.busy_sleep == 2
+vcache v2 -expect HOGAN.hogan.c_tag_reject == 2
 
 client c2after -connect ${v2_sock} {
 	txreq -url "/a"
@@ -217,5 +217,5 @@ client c2after -connect ${v2_sock} {
 	expect resp.http.X-Restarts == "0"
 } -run
 server s2 -wait
-vinyl v2 -expect MAIN.backend_req == 5
-vinyl v2 -expect MAIN.s_pass == 2
+vcache v2 -expect MAIN.backend_req == 5
+vcache v2 -expect MAIN.s_pass == 2

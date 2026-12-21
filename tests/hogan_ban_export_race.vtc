@@ -21,7 +21,7 @@ server s1 {
 	txresp -body "b-1"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-pcli_limit=512k" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,memtable=64K,test_ban_fail=${tmpdir}/banfail,test_export_delay=2000000,test_restore_unclean=1" \
@@ -53,14 +53,14 @@ client c0 {
 	expect resp.body == "b-1"
 } -run
 server s1 -wait
-vinyl v1 -expect HOGAN.hogan.c_persist == 1
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -cliok "ban req.url == /keep"
+vcache v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -cliok "ban req.url == /keep"
 
-vinyl v1 -stop
-vinyl v1 -start
-vinyl v1 -expect HOGAN.hogan.c_restored == 1
-vinyl v1 -expect HOGAN.hogan.c_ban_export == 1
+vcache v1 -stop
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.c_restored == 1
+vcache v1 -expect HOGAN.hogan.c_ban_export == 1
 
 shell {touch ${tmpdir}/banfail}
 client c1 {
@@ -68,7 +68,7 @@ client c1 {
 	rxresp
 	expect resp.status == 200
 } -start
-vinyl v1 -expect HOGAN.hogan.c_ban_fail == 1
+vcache v1 -expect HOGAN.hogan.c_ban_fail == 1
 
 # c1 now waits in the export, with ban_mtx free.
 shell {rm ${tmpdir}/banfail}
@@ -77,19 +77,19 @@ client c2 {
 	rxresp
 	expect resp.status == 200
 } -run
-vinyl v1 -expect HOGAN.hogan.c_ban_export == 1
+vcache v1 -expect HOGAN.hogan.c_ban_export == 1
 client c1 -wait
 
-vinyl v1 -expect HOGAN.hogan.c_ban_export == 2
-vinyl v1 -expect HOGAN.hogan.c_ban_export_skip == 0
-vinyl v1 -expect HOGAN.hogan.c_ban_fail == 1
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_ban_export == 2
+vcache v1 -expect HOGAN.hogan.c_ban_export_skip == 0
+vcache v1 -expect HOGAN.hogan.c_ban_fail == 1
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 
 shell {
 	before=$(grep -ciE '\[default\].*flush' ${tmpdir}/hogan.db/LOG || true)
 	pad=$(python3 -c 'print("x" * 3000)')
 	for i in $(seq 1 40); do
-		vinyladm -n ${v1_name} ban "req.url == /pad-$i-$pad" >/dev/null
+		${vcache_adm} -n ${v1_name} ban "req.url == /pad-$i-$pad" >/dev/null
 	done
 	for n in $(seq 1 100); do
 		now=$(grep -ciE '\[default\].*flush' ${tmpdir}/hogan.db/LOG || true)
@@ -102,7 +102,7 @@ shell {
 
 # v1_pid is the manager; its only child is the cache process.
 shell {kill -9 $(pgrep -P ${v1_pid})}
-vinyl v1 -wait-stopped
+vcache v1 -wait-stopped
 # The marker stays; test_restore_unclean restores the store anyway, to show
 # what reached disk.
 shell {test -f ${tmpdir}/hogan.db/hogan.open}
@@ -113,12 +113,12 @@ server s1 {
 	txresp -body "b-2"
 } -start
 
-vinyl v1 -start
-vinyl v1 -expect HOGAN.hogan.c_restored == 1
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.c_restored == 1
 
 # The first ban comes from the export, the second from its own key.
-vinyl v1 -cliexpect "req.url == /a" "ban.list"
-vinyl v1 -cliexpect "req.url == /b" "ban.list"
+vcache v1 -cliexpect "req.url == /a" "ban.list"
+vcache v1 -cliexpect "req.url == /b" "ban.list"
 
 client c0 {
 	txreq -url "/b"
@@ -128,4 +128,4 @@ client c0 {
 server s1 -wait
 
 # The manager exits with 0x40 once its child has died abnormally.
-vinyl v1 -expectexit 0x40
+vcache v1 -expectexit 0x40

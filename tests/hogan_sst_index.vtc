@@ -1,7 +1,7 @@
 vtest "hogan: SST index layouts share a cache and survive changes across restart"
 
 shell -err -expect "sst_index must be binary, fixed or partitioned" {
-	exec timeout 20 vinyld -F -n ${tmpdir}/bad -a 127.0.0.1:0 -b none \
+	exec timeout 20 ${vcache_daemon} -F -n ${tmpdir}/bad -a 127.0.0.1:0 -b none \
 	    -E ${libhogan} -s hogan=hogan,${tmpdir}/bad.db,16M,memtable=64K,sst_index=fixed,sst_index=wrong
 }
 
@@ -10,7 +10,7 @@ server s1 -repeat 3003 {
 	txresp -body "persisted"
 } -start
 
-vinyl v1 -jail "-jnone" -arg "-E${libhogan}" \
+vcache v1 -jail "-jnone" -arg "-E${libhogan}" \
     -arg "-shogan=hogan,${tmpdir}/hogan.db,16M,memtable=64K,sst_index=binary" \
     -vcl+backend { sub vcl_backend_response { set beresp.ttl = 1h; set beresp.http.X-Obj = bereq.url; } } -start
 client c1 -connect ${v1_sock} {
@@ -21,7 +21,7 @@ client c1 -connect ${v1_sock} {
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} binaryfill 0 999 9 miss
 }
-vinyl v1 -expect HOGAN.hogan.c_persist == 1001
+vcache v1 -expect HOGAN.hogan.c_persist == 1001
 shell {
 	for n in $(seq 1 100); do
 		if grep -iE '\[fixed\].*flush' ${tmpdir}/hogan.db/LOG >/dev/null && ls ${tmpdir}/hogan.db/*.sst >/dev/null 2>&1; then exit 0; fi
@@ -30,12 +30,12 @@ shell {
 	echo "fixed column family did not flush an SST" >&2
 	exit 1
 }
-vinyl v1 -stop
+vcache v1 -stop
 
-vinyl v2 -jail "-jnone" -arg "-E${libhogan}" \
+vcache v2 -jail "-jnone" -arg "-E${libhogan}" \
     -arg "-shogan=hogan,${tmpdir}/hogan.db,16M,memtable=64K,sst_index=fixed,read_filter=10" \
     -vcl+backend { sub vcl_backend_response { set beresp.ttl = 1h; set beresp.http.X-Obj = bereq.url; } } -start
-vinyl v2 -expect HOGAN.hogan.c_restored == 1001
+vcache v2 -expect HOGAN.hogan.c_restored == 1001
 client c2 -connect ${v2_sock} {
 	txreq -url /binary
 	rxresp
@@ -44,11 +44,11 @@ client c2 -connect ${v2_sock} {
 	rxresp
 	expect resp.body == "persisted"
 } -run
-vinyl v2 -expect MAIN.backend_req == 1
+vcache v2 -expect MAIN.backend_req == 1
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v2_addr} ${v2_port} fixedfill 0 999 9 miss
 }
-vinyl v2 -expect HOGAN.hogan.c_persist == 1001
+vcache v2 -expect HOGAN.hogan.c_persist == 1001
 shell {
 	for n in $(seq 1 100); do
 		if grep -iE '\[fixed\].*flush' ${tmpdir}/hogan.db/LOG >/dev/null && ls ${tmpdir}/hogan.db/*.sst >/dev/null 2>&1; then exit 0; fi
@@ -57,16 +57,16 @@ shell {
 	echo "fixed column family did not flush an SST" >&2
 	exit 1
 }
-vinyl v2 -stop
+vcache v2 -stop
 
 shell {
 	python3 -c 'import configparser,glob; p=configparser.ConfigParser(); p.read(sorted(glob.glob("${tmpdir}/hogan.db/OPTIONS-*"))[-1]); names=["default","meta","fixed","body","tag_gen"]; sections=[p["TableOptions/BlockBasedTable " + chr(34) + n + chr(34)] for n in names]; assert [s["index_type"] for s in sections] == ["kBinarySearch", "kBinarySearch", "kTwoLevelIndexSearch", "kBinarySearch", "kBinarySearch"]; assert [s["partition_filters"] for s in sections] == ["false", "false", "true", "false", "false"]; assert all(s["metadata_block_size"] == "4096" and s["pin_top_level_index_and_filter"] == "true" for s in sections)'
 }
 
-vinyl v3 -jail "-jnone" -arg "-E${libhogan}" \
+vcache v3 -jail "-jnone" -arg "-E${libhogan}" \
     -arg "-shogan=hogan,${tmpdir}/hogan.db,16M,memtable=64K,sst_index=partitioned,read_filter=10" \
     -vcl+backend { sub vcl_backend_response { set beresp.ttl = 1h; set beresp.http.X-Obj = bereq.url; } } -start
-vinyl v3 -expect HOGAN.hogan.c_restored == 2002
+vcache v3 -expect HOGAN.hogan.c_restored == 2002
 client c3 -connect ${v3_sock} {
 	txreq -url /binary
 	rxresp
@@ -78,11 +78,11 @@ client c3 -connect ${v3_sock} {
 	rxresp
 	expect resp.body == "persisted"
 } -run
-vinyl v3 -expect MAIN.backend_req == 1
+vcache v3 -expect MAIN.backend_req == 1
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v3_addr} ${v3_port} partitionedfill 0 999 9 miss
 }
-vinyl v3 -expect HOGAN.hogan.c_persist == 1001
+vcache v3 -expect HOGAN.hogan.c_persist == 1001
 shell {
 	for n in $(seq 1 100); do
 		if grep -iE '\[fixed\].*flush' ${tmpdir}/hogan.db/LOG >/dev/null && ls ${tmpdir}/hogan.db/*.sst >/dev/null 2>&1; then exit 0; fi
@@ -91,15 +91,15 @@ shell {
 	echo "fixed column family did not flush an SST" >&2
 	exit 1
 }
-vinyl v3 -stop
+vcache v3 -stop
 shell {
 	python3 -c 'import configparser,glob,json; p=configparser.ConfigParser(); p.read(sorted(glob.glob("${tmpdir}/hogan.db/OPTIONS-*"))[-1]); names=["default","meta","fixed","body","tag_gen"]; sections=[p["TableOptions/BlockBasedTable " + chr(34) + n + chr(34)] for n in names]; assert all(s["index_type"] == "kTwoLevelIndexSearch" and s["partition_filters"] == "true" and s["metadata_block_size"] == "4096" and s["pin_top_level_index_and_filter"] == "true" for s in sections); log=open("${tmpdir}/hogan.db/LOG").read(); assert "partition_filters: 1" in log; created=[json.loads(l.split("EVENT_LOG_v1 ",1)[1]) for l in log.splitlines() if "table_file_creation" in l and "EVENT_LOG_v1 " in l]; assert any(e.get("table_properties",{}).get("index_partitions",0) > 0 and e.get("table_properties",{}).get("top_level_index_size",0) > 0 for e in created)'
 }
 
-vinyl v4 -jail "-jnone" -arg "-E${libhogan}" \
+vcache v4 -jail "-jnone" -arg "-E${libhogan}" \
     -arg "-shogan=hogan,${tmpdir}/hogan.db,16M,memtable=64K,sst_index=binary" \
     -vcl+backend { sub vcl_backend_response { set beresp.ttl = 1h; set beresp.http.X-Obj = bereq.url; } } -start
-vinyl v4 -expect HOGAN.hogan.c_restored == 3003
+vcache v4 -expect HOGAN.hogan.c_restored == 3003
 client c4 -connect ${v4_sock} {
 	txreq -url /binary
 	rxresp
@@ -111,7 +111,7 @@ client c4 -connect ${v4_sock} {
 	rxresp
 	expect resp.body == "persisted"
 } -run
-vinyl v4 -expect MAIN.backend_req == 0
+vcache v4 -expect MAIN.backend_req == 0
 
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v4_addr} ${v4_port} binaryfill 0 499 9 hit
@@ -122,7 +122,7 @@ shell -exit 0 -expect " 0 errors" {
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v4_addr} ${v4_port} partitionedfill 0 499 9 hit
 }
-vinyl v4 -stop
+vcache v4 -stop
 shell {
 	python3 -c 'import configparser,glob; p=configparser.ConfigParser(); p.read(sorted(glob.glob("${tmpdir}/hogan.db/OPTIONS-*"))[-1]); names=["default","meta","fixed","body","tag_gen"]; sections=[p["TableOptions/BlockBasedTable " + chr(34) + n + chr(34)] for n in names]; assert all(s["index_type"] == "kBinarySearch" and s["partition_filters"] == "false" for s in sections)'
 }

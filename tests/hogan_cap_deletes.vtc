@@ -38,7 +38,7 @@ shell {
 	EOV
 }
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-pban_lurker_age=0" \
 	-arg "-pban_lurker_sleep=0.01" \
@@ -46,17 +46,17 @@ vinyl v1 -jail "-jnone" \
 	-vcl {
 	backend none none;
 } -start
-vinyl v1 -cliok "vcl.load fill ${tmpdir}/fill.vcl"
-vinyl v1 -cliok "vcl.use fill"
-vinyl v1 -cliok "param.set vsl_mask none"
+vcache v1 -cliok "vcl.load fill ${tmpdir}/fill.vcl"
+vcache v1 -cliok "vcl.use fill"
+vcache v1 -cliok "param.set vsl_mask none"
 
 shell -exit 0 -expect " 0 errors" {
 	HOGAN_SETTLE="${v1_name} 1" python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} d 0 219 200000 miss
 }
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.c_disk_full == 0
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_disk_full == 0
 shell {
-	vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes \
+	${vcache_stat} -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes \
 	    -f HOGAN.hogan.c_disk_compact | awk '{ v[$1] = $2 } END {
 		print v["HOGAN.hogan.g_disk_bytes"],
 		    v["HOGAN.hogan.c_disk_compact"] }' > ${tmpdir}/before
@@ -65,15 +65,15 @@ shell {
 	test "$b0" -gt 30000000
 }
 
-vinyl v1 -cliok "ban obj.http.X-Tag == go"
-vinyl v1 -expect MAIN.bans_lurker_obj_killed == 147
-vinyl v1 -expect HOGAN.hogan.g_objects == 20
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -cliok "ban obj.http.X-Tag == go"
+vcache v1 -expect MAIN.bans_lurker_obj_killed == 147
+vcache v1 -expect HOGAN.hogan.g_objects == 20
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 
 shell {
 	read b0 r0 < ${tmpdir}/before
 	for i in $(seq 300); do
-		set -- $(vinylstat -n ${v1_name} -1 \
+		set -- $(${vcache_stat} -n ${v1_name} -1 \
 		    -f HOGAN.hogan.g_disk_bytes -f HOGAN.hogan.c_disk_compact |
 		    awk '{ v[$1] = $2 } END {
 			print v["HOGAN.hogan.g_disk_bytes"],
@@ -85,8 +85,8 @@ shell {
 	echo "disk bytes $b0 -> $b, requests $r0 -> $r"
 	test "$r" -gt "$r0" && test "$b" -lt $((b0 / 2))
 }
-vinyl v1 -expect HOGAN.hogan.c_disk_full == 0
-vinyl v1 -expect HOGAN.hogan.c_write_fail == 0
+vcache v1 -expect HOGAN.hogan.c_disk_full == 0
+vcache v1 -expect HOGAN.hogan.c_write_fail == 0
 
 # The 20 kept are still there.
 shell -exit 0 -expect " 0 errors" {

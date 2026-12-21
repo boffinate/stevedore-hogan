@@ -1,28 +1,28 @@
-# Builds libhogan.so, a Vinyl extension loaded with `vinyld -E`, and
+# Builds libhogan.so, an engine extension loaded with the daemon's -E, and
 # libvmod_hogan.so.
 #
-#   make -C <hogan-src> VINYLSRC=<vinyl source tree> \
-#       VINYLBUILD=<vinyl out-of-tree build dir> \
+#   make -C <hogan-src> VCACHESRC=<engine source tree> \
+#       VCACHEBUILD=<engine out-of-tree build dir> \
 #       ROCKSDB=<directory printed by scripts/build-rocksdb.sh> \
 #       [CFLAGS=...] [O=<outdir>] [HOGAN_DEBUG=1]
 #
-# VINYLBUILD may equal VINYLSRC for an in-tree Vinyl build. The library is
-# written to $(O)/libhogan.so; O defaults to this directory. Objects and the
+# VCACHEBUILD may equal VCACHESRC for an in-tree engine build.
+# VINYLSRC and VINYLBUILD remain accepted for existing build callers.
+# The library is written to $(O)/libhogan.so; O defaults to this directory. Objects and the
 # generated VSC_hogan.[ch] go to $(O)/.build/.
 #
 # RocksDB is linked into libhogan.so from the static archive under ROCKSDB,
-# and none of its symbols are exported: vinyld loads extensions with
+# and none of its symbols are exported: the daemon loads extensions with
 # RTLD_GLOBAL, where they could meet another RocksDB in the process. A
-# shared RocksDB of hogan's own is not an option either, because vinyld may
+# shared RocksDB of hogan's own is not an option either, because the daemon may
 # load a copy of the extension from its working directory, away from any
 # library installed next to the original.
 #
-# Vinyl does not install the storage headers and does not check an
-# extension's version at load time, so build against the exact Vinyl tree
-# whose vinyld will load the library.
+# Neither engine installs the storage headers or checks extension versions
+# at load time, so build against the exact engine tree that loads the library.
 
-VINYLSRC	?= $(error set VINYLSRC to the Vinyl source tree)
-VINYLBUILD	?= $(VINYLSRC)
+VCACHESRC	?= $(if $(VINYLSRC),$(VINYLSRC),$(error set VCACHESRC to the engine source tree))
+VCACHEBUILD	?= $(if $(VINYLBUILD),$(VINYLBUILD),$(VCACHESRC))
 ROCKSDB		?= $(error set ROCKSDB to the directory printed by scripts/build-rocksdb.sh)
 O		?= $(CURDIR)
 
@@ -34,8 +34,8 @@ HOGAN_SRCDIR	:= $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 BUILDDIR	:= $(O)/.build
 LIB		:= $(O)/libhogan.so
 VMOD		:= $(O)/libvmod_hogan.so
-VMODTOOL	:= $(VINYLSRC)/lib/libvcc/vmodtool.py
-VSCTOOL		:= $(VINYLSRC)/lib/libvsc/vsctool.py
+VMODTOOL	?= $(VCACHESRC)/lib/libvcc/vmodtool.py
+VSCTOOL		?= $(VCACHESRC)/lib/libvsc/vsctool.py
 MAP		:= $(HOGAN_SRCDIR)src/libhogan.map
 CHECK		:= $(HOGAN_SRCDIR)scripts/check-build.sh
 CHECKED		:= $(BUILDDIR)/checked
@@ -51,7 +51,7 @@ ifneq ($(BUILT_SHA256),$(ROCKSDB_SHA256))
 $(error $(ROCKSDB) was built from sha256 $(BUILT_SHA256), rocksdb.pin says $(ROCKSDB_SHA256))
 endif
 
-# The warning set mirrors what Vinyl's --enable-developer-warnings picks
+# The warning set mirrors what --enable-developer-warnings picks
 # with GCC, so hogan holds itself to the same bar as the code it links into.
 WFLAGS		:= -Wall -Werror -Wextra -Wcast-align -Wchar-subscripts \
 		   -Wempty-body -Wformat -Wformat-y2k -Wformat-zero-length \
@@ -62,18 +62,18 @@ WFLAGS		:= -Wall -Werror -Wextra -Wcast-align -Wchar-subscripts \
 		   -Wunused-result -Wunused-but-set-variable -Wwrite-strings \
 		   -Wno-sign-compare
 
-INCLUDES	:= -I$(BUILDDIR) \
+INCLUDES	:= $(VCACHEAPI_CFLAGS) -I$(BUILDDIR) \
 		   -I$(ROCKSDB)/include \
-		   -I$(VINYLBUILD) \
-		   -I$(VINYLBUILD)/include \
-		   -I$(VINYLBUILD)/bin/vinyld \
-		   -I$(VINYLBUILD)/lib/libvsc \
-		   -I$(VINYLSRC)/include \
-		   -I$(VINYLSRC)/bin/vinyld \
-		   -I$(VINYLSRC)/lib/libvsc
+		   -I$(VCACHEBUILD) \
+		   -I$(VCACHEBUILD)/include \
+		   -I$(VCACHEBUILD)/bin/vinyld \
+		   -I$(VCACHEBUILD)/lib/libvsc \
+		   -I$(VCACHESRC)/include \
+		   -I$(VCACHESRC)/bin/vinyld \
+		   -I$(VCACHESRC)/lib/libvsc
 
 # HOGAN_DEBUG=1 adds checks meant for test builds: every attribute hogan
-# serves from its own copy is compared with Vinyl's. Kept apart from CFLAGS
+# serves from its own copy is compared with the engine's. Kept apart from CFLAGS
 # so that setting CFLAGS on the command line does not drop it.
 ifeq ($(HOGAN_DEBUG),1)
 DEBUG_DEFS	:= -DHOGAN_DEBUG
@@ -86,7 +86,7 @@ ifneq ($(HOGAN_EXPERIMENT_SUITE),)
 DEBUG_DEFS	+= -DHOGAN_EXPERIMENT_SUITE='"$(HOGAN_EXPERIMENT_SUITE)"'
 endif
 
-# NOT_IN_A_VMOD: hogan links into vinyld like a built-in stevedore and
+# NOT_IN_A_VMOD: hogan links into the daemon like a built-in stevedore and
 # needs the same view of the private headers (VSC_main.h for worker stats).
 ALL_CFLAGS	:= $(CFLAGS) $(DEBUG_DEFS) -std=gnu11 -fPIC -pthread \
 		   -DNOT_IN_A_VMOD $(WFLAGS) $(INCLUDES)
@@ -97,9 +97,8 @@ LDLIBS		:= $(ROCKSDB)/lib/librocksdb.a $(BUILT_LIBS) -lstdc++ -lm
 
 OBJS		:= $(BUILDDIR)/hogan_storage.o $(BUILDDIR)/hogan_tags.o $(BUILDDIR)/hogan_generations.o $(BUILDDIR)/hogan_tag_filter.o $(BUILDDIR)/hogan_vary.o $(BUILDDIR)/VSC_hogan.o
 
-# Rebuild when the compiler, flags, Vinyl tree or RocksDB directory change.
-# A library built against another Vinyl tree would load and then misbehave,
-# because Vinyl does not check an extension's version.
+# Rebuild when the compiler, flags, engine tree or RocksDB directory change.
+# The daemon cannot reject a stevedore built against a different private ABI.
 FLAGS_STAMP	:= $(BUILDDIR)/flags
 FLAGS_NOW	:= $(CC) $(ALL_CFLAGS) $(LDFLAGS) $(LDLIBS)
 $(shell mkdir -p $(BUILDDIR))

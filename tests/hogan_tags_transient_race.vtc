@@ -27,7 +27,7 @@ server s1 {
 	txresp -hdr "X-Cache-Tags: foo" -hdr "X-Gen: 2" -bodylen 1800000
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=128M,memtable=256K,queue=256K,tags=X-Cache-Tags" \
 	-vcl+backend {
@@ -75,6 +75,6 @@ client cpurge {
 barrier b_release sync
 client coriginator -wait
 server s1 -wait
-vinyl v1 -expect MAIN.backend_req == 2
-vinyl v1 -expect HOGAN.hogan.c_too_big == 2
-vinyl v1 -expect HOGAN.hogan.c_tag_reject == 1
+vcache v1 -expect MAIN.backend_req == 2
+vcache v1 -expect HOGAN.hogan.c_too_big == 2
+vcache v1 -expect HOGAN.hogan.c_tag_reject == 1

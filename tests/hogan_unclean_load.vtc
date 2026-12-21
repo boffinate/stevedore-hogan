@@ -12,7 +12,7 @@ server s1 -repeat 3 {
 	txresp -hdr "X-Gen: 1" -body "one"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,test_load_gate=${tmpdir}/gate" \
 	-vcl+backend {
@@ -30,14 +30,14 @@ client c1 {
 	rxresp
 } -run
 server s1 -wait
-vinyl v1 -expect HOGAN.hogan.c_persist == 3
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -stop
+vcache v1 -expect HOGAN.hogan.c_persist == 3
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -stop
 
 # The loader waits before its second object. The manager's start does not
 # return until the child is killed, so what the child shows while it
 # restores is recorded in the background.
-vinyl v1 -cliok "param.set cli_timeout 5"
+vcache v1 -cliok "param.set cli_timeout 5"
 shell {touch ${tmpdir}/gate}
 shell {
 	(
@@ -46,20 +46,20 @@ shell {
 			sleep 0.01
 		done
 		test -f ${tmpdir}/gate.held || exit 1
-		vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_loaded \
+		${vcache_stat} -n ${v1_name} -1 -f HOGAN.hogan.g_loaded \
 		    -f HOGAN.hogan.g_unclean_wipe | awk '{print $1, $2}' \
 		    > ${tmpdir}/during
 		test -f ${tmpdir}/hogan.db/hogan.open && echo marker >> ${tmpdir}/during
 	) </dev/null >/dev/null 2>&1 &
 }
-vinyl v1 -clierr 400 "start"
+vcache v1 -clierr 400 "start"
 shell -expect "HOGAN.hogan.g_loaded 0" {cat ${tmpdir}/during}
 shell -expect "HOGAN.hogan.g_unclean_wipe 0" {cat ${tmpdir}/during}
 shell -expect "marker" {cat ${tmpdir}/during}
 shell {test -f ${tmpdir}/hogan.db/hogan.open}
 # The manager stops the child with SIGQUIT, which Vinyl reports as a panic.
-vinyl v1 -cliok "panic.clear"
-vinyl v1 -cliok "param.set cli_timeout 60"
+vcache v1 -cliok "panic.clear"
+vcache v1 -cliok "param.set cli_timeout 60"
 shell {rm ${tmpdir}/gate}
 
 server s1 -repeat 3 {
@@ -67,10 +67,10 @@ server s1 -repeat 3 {
 	txresp -hdr "X-Gen: 2" -body "two"
 } -start
 
-vinyl v1 -start
-vinyl v1 -expect HOGAN.hogan.g_loaded == 1
-vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 1
-vinyl v1 -expect HOGAN.hogan.c_restored == 0
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.g_loaded == 1
+vcache v1 -expect HOGAN.hogan.g_unclean_wipe == 1
+vcache v1 -expect HOGAN.hogan.c_restored == 0
 
 client c1 {
 	txreq -url "/a"
@@ -84,9 +84,9 @@ client c1 {
 	expect resp.http.X-Gen == "2"
 } -run
 server s1 -wait
-vinyl v1 -expect MAIN.backend_req == 3
+vcache v1 -expect MAIN.backend_req == 3
 
-vinyl v1 -vsc HOGAN.*
+vcache v1 -vsc HOGAN.*
 
 # The manager exits with 0x40 once its child has died abnormally.
-vinyl v1 -expectexit 0x40
+vcache v1 -expectexit 0x40

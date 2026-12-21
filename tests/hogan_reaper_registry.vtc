@@ -23,7 +23,7 @@ server s1 {
 	txresp -hdr "X-Cache-Tags: alpha,beta" -body "keep"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/h1.db,16M,tags=X-Cache-Tags" \
 	-arg "-pshortlived=0" \
@@ -59,9 +59,9 @@ client c1 {
 	expect resp.body == "plain"
 } -run
 
-vinyl v1 -expect HOGAN.hogan.c_persist == 1
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.g_tag_registry_bytes == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.g_tag_registry_bytes == 0
 
 # Tagged short-TTL object increments the registry, then returns it to 0 on expiry.
 client c1 {
@@ -70,14 +70,14 @@ client c1 {
 	expect resp.body == "short"
 } -run
 
-vinyl v1 -expect HOGAN.hogan.c_persist == 2
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.g_tag_registry_bytes > 0
+vcache v1 -expect HOGAN.hogan.c_persist == 2
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.g_tag_registry_bytes > 0
 
 delay 3
-vinyl v1 -expect MAIN.n_expired == 1
-vinyl v1 -expect HOGAN.hogan.c_delete == 1
-vinyl v1 -expect HOGAN.hogan.g_tag_registry_bytes == 0
+vcache v1 -expect MAIN.n_expired == 1
+vcache v1 -expect HOGAN.hogan.c_delete == 1
+vcache v1 -expect HOGAN.hogan.g_tag_registry_bytes == 0
 
 # Purge the untagged object, then persist one tagged object for the restart test.
 client c1 {
@@ -90,14 +90,14 @@ client c1 {
 } -run
 
 server s1 -wait
-vinyl v1 -expect HOGAN.hogan.c_persist == 3
-vinyl v1 -expect HOGAN.hogan.c_delete == 2
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.g_tag_registry_bytes > 0
-vinyl v1 -stop
+vcache v1 -expect HOGAN.hogan.c_persist == 3
+vcache v1 -expect HOGAN.hogan.c_delete == 2
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.g_tag_registry_bytes > 0
+vcache v1 -stop
 
 # Restart on the same db with explicit reaper=on: loader must restore and register.
-vinyl v2 -jail "-jnone" \
+vcache v2 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/h1.db,16M,tags=X-Cache-Tags,reaper=on" \
 	-vcl {
@@ -114,8 +114,8 @@ vinyl v2 -jail "-jnone" \
 		}
 	} -start
 
-vinyl v2 -expect HOGAN.hogan.c_restored == 1
-vinyl v2 -expect HOGAN.hogan.g_tag_registry_bytes > 0
+vcache v2 -expect HOGAN.hogan.c_restored == 1
+vcache v2 -expect HOGAN.hogan.g_tag_registry_bytes > 0
 
 client c2 -connect ${v2_sock} {
 	txreq -url "/keep"
@@ -126,10 +126,10 @@ client c2 -connect ${v2_sock} {
 	expect resp.status == 200
 } -run
 
-vinyl v2 -expect HOGAN.hogan.c_delete == 1
-vinyl v2 -expect HOGAN.hogan.g_tag_registry_bytes == 0
-vinyl v2 -vsc HOGAN.*
-vinyl v2 -stop
+vcache v2 -expect HOGAN.hogan.c_delete == 1
+vcache v2 -expect HOGAN.hogan.g_tag_registry_bytes == 0
+vcache v2 -vsc HOGAN.*
+vcache v2 -stop
 
 # With reaper=off, tagged inserts and restarts keep g_tag_registry_bytes == 0.
 server s1 {
@@ -138,7 +138,7 @@ server s1 {
 	txresp -hdr "X-Cache-Tags: alpha,beta" -body "off-body"
 } -start
 
-vinyl v3 -jail "-jnone" \
+vcache v3 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/h3.db,16M,tags=X-Cache-Tags,reaper=off" \
 	-vcl+backend {
@@ -162,12 +162,12 @@ client c3 -connect ${v3_sock} {
 } -run
 
 server s1 -wait
-vinyl v3 -expect HOGAN.hogan.c_persist == 1
-vinyl v3 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v3 -expect HOGAN.hogan.g_tag_registry_bytes == 0
-vinyl v3 -stop
+vcache v3 -expect HOGAN.hogan.c_persist == 1
+vcache v3 -expect HOGAN.hogan.g_queue_items == 0
+vcache v3 -expect HOGAN.hogan.g_tag_registry_bytes == 0
+vcache v3 -stop
 
-vinyl v4 -jail "-jnone" \
+vcache v4 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/h3.db,16M,tags=X-Cache-Tags,reaper=off" \
 	-vcl {
@@ -178,23 +178,23 @@ vinyl v4 -jail "-jnone" \
 		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
 	} -start
 
-vinyl v4 -expect HOGAN.hogan.c_restored == 1
-vinyl v4 -expect HOGAN.hogan.g_tag_registry_bytes == 0
-vinyl v4 -vsc HOGAN.*
-vinyl v4 -stop
+vcache v4 -expect HOGAN.hogan.c_restored == 1
+vcache v4 -expect HOGAN.hogan.g_tag_registry_bytes == 0
+vcache v4 -vsc HOGAN.*
+vcache v4 -stop
 
 # Option validation errors.
 shell -err -expect "reaper= needs tags=" {
-	exec timeout 20 vinyld -F -n ${tmpdir}/v5 -a 127.0.0.1:0 -b none \
+	exec timeout 20 ${vcache_daemon} -F -n ${tmpdir}/v5 -a 127.0.0.1:0 -b none \
 	    -E ${libhogan} -s hogan=hogan,${tmpdir}/h5,16M,reaper=on
 }
 
 shell -err -expect "reaper= needs tags=" {
-	exec timeout 20 vinyld -F -n ${tmpdir}/v6 -a 127.0.0.1:0 -b none \
+	exec timeout 20 ${vcache_daemon} -F -n ${tmpdir}/v6 -a 127.0.0.1:0 -b none \
 	    -E ${libhogan} -s hogan=hogan,${tmpdir}/h6,16M,reaper=off
 }
 
 shell -err -expect "reaper must be on or off" {
-	exec timeout 20 vinyld -F -n ${tmpdir}/v7 -a 127.0.0.1:0 -b none \
+	exec timeout 20 ${vcache_daemon} -F -n ${tmpdir}/v7 -a 127.0.0.1:0 -b none \
 	    -E ${libhogan} -s hogan=hogan,${tmpdir}/h7,16M,tags=X-Cache-Tags,reaper=foo
 }

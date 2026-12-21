@@ -47,14 +47,14 @@ shell {
 	EOV
 }
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M" \
 	-vcl {
 	backend none none;
 } -start
-vinyl v1 -cliok "vcl.load stop ${tmpdir}/stop.vcl"
-vinyl v1 -cliok "vcl.use stop"
+vcache v1 -cliok "vcl.load stop ${tmpdir}/stop.vcl"
+vcache v1 -cliok "vcl.use stop"
 
 client c1 {
 	txreq -url "/a" -hdr "Host: stop.test"
@@ -73,9 +73,9 @@ client c1 {
 	expect resp.http.X-Stopping == "false"
 	expect resp.http.Connection != "close"
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist == 1
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -cliok "param.set vsl_mask none"
+vcache v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -cliok "param.set vsl_mask none"
 
 shell {
 	python3 -I ${testdir}/hogan_stop_client.py ${v1_addr} ${v1_port} \
@@ -93,7 +93,7 @@ shell {
 }
 delay 0.5
 
-vinyl v1 -stop
+vcache v1 -stop
 
 shell -exit 0 -match "8 connections, 8 closed by header, 8 of them stopping, 0 failed.*8 connections, 8 closed by header, 8 of them stopping, 0 failed" {
 	for i in $(seq 300); do
@@ -105,9 +105,9 @@ shell -exit 0 -match "8 connections, 8 closed by header, 8 of them stopping, 0 f
 }
 shell {test ! -e ${tmpdir}/hogan.db/hogan.open}
 
-vinyl v1 -start
-vinyl v1 -expect HOGAN.hogan.g_loaded == 1
-vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 0
-vinyl v1 -expect HOGAN.hogan.c_restored == 1
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.g_loaded == 1
+vcache v1 -expect HOGAN.hogan.g_unclean_wipe == 0
+vcache v1 -expect HOGAN.hogan.c_restored == 1
 
 shell {kill $(cat ${tmpdir}/origin.pid)}

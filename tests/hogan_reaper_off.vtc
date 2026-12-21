@@ -9,7 +9,7 @@ server s1 {
 	txresp -hdr "X-Cache-Tags: t1" -body "fresh"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_reaper_delay=50,reaper=off" \
 	-vcl+backend {
@@ -35,8 +35,8 @@ client c1 {
 	expect resp.body == "old"
 } -run
 
-vinyl v1 -expect HOGAN.hogan.c_persist == 1
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 
 client c1 {
 	txreq -req PURGE -hdr "X-Purge-Tag: drop"
@@ -46,10 +46,10 @@ client c1 {
 
 delay 0.5
 
-vinyl v1 -expect HOGAN.hogan.g_tag_registry_bytes == 0
-vinyl v1 -expect HOGAN.hogan.c_reaper_pass == 0
-vinyl v1 -expect HOGAN.hogan.c_reaper_killed == 0
-vinyl v1 -expect HOGAN.hogan.g_objects == 1
+vcache v1 -expect HOGAN.hogan.g_tag_registry_bytes == 0
+vcache v1 -expect HOGAN.hogan.c_reaper_pass == 0
+vcache v1 -expect HOGAN.hogan.c_reaper_killed == 0
+vcache v1 -expect HOGAN.hogan.g_objects == 1
 
 client c1 {
 	txreq -url "/a"
@@ -60,11 +60,11 @@ client c1 {
 server s1 -wait
 
 shell -err -expect "reaper= needs tags=" {
-	exec timeout 20 vinyld -F -n ${tmpdir}/v5 -a 127.0.0.1:0 -b none \
+	exec timeout 20 ${vcache_daemon} -F -n ${tmpdir}/v5 -a 127.0.0.1:0 -b none \
 	    -E ${libhogan} -s hogan=hogan,${tmpdir}/h5,16M,reaper=on
 }
 
 shell -err -expect "reaper= needs tags=" {
-	exec timeout 20 vinyld -F -n ${tmpdir}/v6 -a 127.0.0.1:0 -b none \
+	exec timeout 20 ${vcache_daemon} -F -n ${tmpdir}/v6 -a 127.0.0.1:0 -b none \
 	    -E ${libhogan} -s hogan=hogan,${tmpdir}/h6,16M,reaper=off
 }

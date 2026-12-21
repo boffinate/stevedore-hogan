@@ -42,7 +42,7 @@ shell {
 }
 
 # The origin's port is only known now, so the real VCL is loaded by hand.
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,24M" \
 	-arg "-pthread_pool_max=200" \
@@ -52,23 +52,23 @@ vinyl v1 -jail "-jnone" \
 	-vcl {
 	backend none none;
 } -start
-vinyl v1 -cliok "vcl.load mixed ${tmpdir}/mixed.vcl"
-vinyl v1 -cliok "vcl.use mixed"
+vcache v1 -cliok "vcl.load mixed ${tmpdir}/mixed.vcl"
+vcache v1 -cliok "vcl.use mixed"
 
 # Every request would otherwise be logged by vtest, overflowing its buffer.
-vinyl v1 -cliok "param.set vsl_mask none"
+vcache v1 -cliok "param.set vsl_mask none"
 
 shell -exit 0 -expect " 0 errors" {
 	env HOGAN_LOAD_SEQUENTIAL=1 python3 -I ${testdir}/hogan_load.py \
 	    ${v1_addr} ${v1_port} ${tmpdir}/body.bin 8000 12 2 8 5 all
 }
 
-vinyl v1 -vsc HOGAN.*
-vinyl v1 -vsc MAIN.bans_lurker_obj_killed
-vinyl v1 -expect HOGAN.hogan.c_fail == 0
-vinyl v1 -expect HOGAN.hogan.c_reload_fail == 0
-vinyl v1 -expect MAIN.n_lru_nuked == 0
-vinyl v1 -expect MAIN.fetch_failed == 0
-vinyl v1 -expect MAIN.bans_lurker_obj_killed > 10000
+vcache v1 -vsc HOGAN.*
+vcache v1 -vsc MAIN.bans_lurker_obj_killed
+vcache v1 -expect HOGAN.hogan.c_fail == 0
+vcache v1 -expect HOGAN.hogan.c_reload_fail == 0
+vcache v1 -expect MAIN.n_lru_nuked == 0
+vcache v1 -expect MAIN.fetch_failed == 0
+vcache v1 -expect MAIN.bans_lurker_obj_killed > 10000
 
 shell {kill $(cat ${tmpdir}/origin.pid)}

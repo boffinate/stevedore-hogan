@@ -8,7 +8,7 @@ server s1 {
     txresp -hdr "X-Cache-Tags: old" -body "old"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
     -arg "-E${libhogan}" \
     -arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_write_gate=${tmpdir}/gate,test_tag_pending_probe=${tmpdir}/probe" \
     -vcl+backend {
@@ -32,8 +32,8 @@ client cold {
     expect resp.body == "old"
 } -run
 server s1 -wait
-vinyl v1 -expect HOGAN.hogan.c_tag_save == 1
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_tag_save == 1
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 
 server s1 {
     rxreq
@@ -54,8 +54,8 @@ client cfill {
     }
 } -run
 server s1 -wait
-vinyl v1 -expect MAIN.backend_req == 130
-vinyl v1 -expect HOGAN.hogan.g_tag_pending_bytes > 0
+vcache v1 -expect MAIN.backend_req == 130
+vcache v1 -expect HOGAN.hogan.g_tag_pending_bytes > 0
 
 shell {touch ${tmpdir}/probe}
 client cdrop {
@@ -66,7 +66,7 @@ client cdrop {
 
 # Registry removal precedes the pending drop, so an inventory decrease cannot
 # prove that this missing-id lookup has completed. Its own counter does.
-vinyl v1 -expect HOGAN.hogan.c_test_tag_pending_drop_miss == 1
+vcache v1 -expect HOGAN.hogan.c_test_tag_pending_drop_miss == 1
 
 # The unused generation defeats the newer-than-history shortcut. This hit
 # therefore looks up the last queued membership while the writer stays gated.
@@ -78,16 +78,16 @@ client chits {
     rxresp
     expect resp.body == "queued"
 } -run
-vinyl v1 -expect HOGAN.hogan.c_tag_stale_queued > 0
+vcache v1 -expect HOGAN.hogan.c_tag_stale_queued > 0
 
 # Release the writer before asserting the monotonic work bound, so a failed
 # regression assertion cannot strand shutdown behind the test gate.
 shell {rm ${tmpdir}/gate}
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.g_tag_pending_bytes == 0
-vinyl v1 -expect HOGAN.hogan.c_tag_save == 130
-vinyl v1 -expect HOGAN.hogan.g_test_tag_pending_lookup_max <= 16
-vinyl v1 -expect HOGAN.hogan.c_persist_fail == 0
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.g_tag_pending_bytes == 0
+vcache v1 -expect HOGAN.hogan.c_tag_save == 130
+vcache v1 -expect HOGAN.hogan.g_test_tag_pending_lookup_max <= 16
+vcache v1 -expect HOGAN.hogan.c_persist_fail == 0
 
 server s1 -repeat 1 {
     rxreq
@@ -103,4 +103,4 @@ client cafter {
     expect resp.body == "fresh"
 } -run
 server s1 -wait
-vinyl v1 -expect MAIN.backend_req == 131
+vcache v1 -expect MAIN.backend_req == 131

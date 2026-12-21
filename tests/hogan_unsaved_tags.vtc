@@ -30,7 +30,7 @@ server s1 {
 	txresp -hdr "X-Cache-Tags: t2" -bodylen 400000
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,4M,disk=128M,memtable=512K,queue=512K,tags=X-Cache-Tags" \
 	-vcl+backend {
@@ -62,7 +62,7 @@ vinyl v1 -jail "-jnone" \
 shell {
 	head -c 134217728 /dev/urandom > ${tmpdir}/hogan.db/filler
 	for i in $(seq 100); do
-		b=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes |
+		b=$(${vcache_stat} -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes |
 		    awk '{print $2}')
 		test "$b" -gt 134000000 && exit 0
 		sleep 0.1
@@ -70,7 +70,7 @@ shell {
 	echo "disk bytes $b"
 	exit 1
 }
-vinyl v1 -expect HOGAN.hogan.g_bytes == 0
+vcache v1 -expect HOGAN.hogan.g_bytes == 0
 
 client c1 {
 	txreq -url "/1"
@@ -89,30 +89,30 @@ client c1 {
 	expect resp.bodylen == 400000
 	expect resp.http.X-Restarts == 0
 } -run
-vinyl v1 -expect MAIN.backend_req == 3
-vinyl v1 -expect HOGAN.hogan.c_disk_full == 3
+vcache v1 -expect MAIN.backend_req == 3
+vcache v1 -expect HOGAN.hogan.c_disk_full == 3
 
 client c1 {
 	txreq -url "/1"
 	rxresp
 	expect resp.bodylen == 400000
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.http.X-Restarts == 0
 	txreq -url "/2"
 	rxresp
 	expect resp.bodylen == 400000
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.http.X-Restarts == 0
 	txreq -url "/3"
 	rxresp
 	expect resp.bodylen == 400000
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.http.X-Restarts == 0
 } -run
-vinyl v1 -expect MAIN.backend_req == 3
-vinyl v1 -expect HOGAN.hogan.g_tag_pending_bytes == 0
-vinyl v1 -expect HOGAN.hogan.c_unsaved_kept == 3
-vinyl v1 -expect HOGAN.hogan.g_unsaved_bytes > 1200000
+vcache v1 -expect MAIN.backend_req == 3
+vcache v1 -expect HOGAN.hogan.g_tag_pending_bytes == 0
+vcache v1 -expect HOGAN.hogan.c_unsaved_kept == 3
+vcache v1 -expect HOGAN.hogan.g_unsaved_bytes > 1200000
 
 client c1 {
 	txreq -req PURGE -url "/" -hdr "X-Purge-Tag: t1"
@@ -122,7 +122,7 @@ client c1 {
 	rxresp
 	expect resp.status == 200
 	expect resp.bodylen == 400000
-	expect resp.http.X-Vinyl !~ " "
+	expect resp.http.${vcache_header} !~ " "
 	txreq -req PURGE -url "/2"
 	rxresp
 	expect resp.status == 200
@@ -130,21 +130,21 @@ client c1 {
 	rxresp
 	expect resp.status == 200
 	expect resp.bodylen == 400000
-	expect resp.http.X-Vinyl !~ " "
+	expect resp.http.${vcache_header} !~ " "
 	txreq -url "/3"
 	rxresp
 	expect resp.bodylen == 400000
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 } -run
-vinyl v1 -expect MAIN.backend_req == 5
-vinyl v1 -expect MAIN.n_lru_nuked == 0
-vinyl v1 -expect MAIN.fetch_failed == 0
-vinyl v1 -expect SMA.Transient.c_req == 0
-vinyl v1 -expect HOGAN.hogan.c_unsaved_evict == 0
+vcache v1 -expect MAIN.backend_req == 5
+vcache v1 -expect MAIN.n_lru_nuked == 0
+vcache v1 -expect MAIN.fetch_failed == 0
+vcache v1 -expect SMA.Transient.c_req == 0
+vcache v1 -expect HOGAN.hogan.c_unsaved_evict == 0
 
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} "" 1 3 0 purge
 }
 shell {sh ${testdir}/hogan_unsaved_check.sh ${v1_name} wait}
-vinyl v1 -expect HOGAN.hogan.g_bytes == 0
-vinyl v1 -expect HOGAN.hogan.g_tag_pending_bytes == 0
+vcache v1 -expect HOGAN.hogan.g_bytes == 0
+vcache v1 -expect HOGAN.hogan.g_tag_pending_bytes == 0

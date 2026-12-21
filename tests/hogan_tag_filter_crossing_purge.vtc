@@ -15,7 +15,7 @@ server s1 {
 	txresp -hdr "X-Cache-Tags: bar" -body "b-v2"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_tag_lookup_gate=${tmpdir}/lkgate,test_tag_gen_fail=${tmpdir}/pgfail,test_tag_gen_gate=${tmpdir}/pggate" \
 	-vcl+backend {
@@ -44,7 +44,7 @@ client cseed {
 	expect resp.status == 200
 } -run
 
-vinyl v1 -expect HOGAN.hogan.g_tag_filter_bytes == 33554432
+vcache v1 -expect HOGAN.hogan.g_tag_filter_bytes == 33554432
 
 # 1. Purge crossing a filter-skipped lookup: hold /a right after the tag filter
 # skips "foo", purge "foo", release lookup gate, and confirm commit_ring forces
@@ -65,8 +65,8 @@ client cpurge_foo {
 
 shell {rm -f ${tmpdir}/lkgate ${tmpdir}/lkgate.held}
 client c_cross -wait
-vinyl v1 -expect HOGAN.hogan.c_tag_filter_skip > 0
-vinyl v1 -expect HOGAN.hogan.c_tag_gen_lookup == 0
+vcache v1 -expect HOGAN.hogan.c_tag_filter_skip > 0
+vcache v1 -expect HOGAN.hogan.c_tag_gen_lookup == 0
 
 # 2. Failed pre-write purge does not corrupt the filter or block unaffected hits.
 shell {touch ${tmpdir}/pgfail}
@@ -110,8 +110,8 @@ client c_after {
 } -run
 
 server s1 -wait
-vinyl v1 -expect MAIN.backend_req == 4
-vinyl v1 -stop
+vcache v1 -expect MAIN.backend_req == 4
+vcache v1 -stop
 
 # 4. Purge crossing an exact cf_tag_gen lookup (forced collision via
 # tag_filter=24): filter skips 0, exact lookup sees absent key and blocks at
@@ -126,7 +126,7 @@ server s1 {
 	txresp -hdr "X-Cache-Tags: foo" -body "a-v2"
 } -start
 
-vinyl v2 -jail "-jnone" \
+vcache v2 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/h2.db,16M,tags=X-Cache-Tags,tag_filter=24,test_tag_lookup_gate=${tmpdir}/lkgate2" \
 	-vcl+backend {
@@ -170,12 +170,12 @@ shell {rm -f ${tmpdir}/lkgate2 ${tmpdir}/lkgate2.held}
 client c_cross2 -wait
 
 server s1 -wait
-vinyl v2 -expect HOGAN.hogan.g_tag_filter_bytes == 24
-vinyl v2 -expect HOGAN.hogan.c_tag_filter_skip == 0
-vinyl v2 -expect HOGAN.hogan.c_tag_gen_lookup == 1
-vinyl v2 -expect HOGAN.hogan.c_tag_gen_match == 0
-vinyl v2 -expect MAIN.backend_req == 2
-vinyl v2 -stop
+vcache v2 -expect HOGAN.hogan.g_tag_filter_bytes == 24
+vcache v2 -expect HOGAN.hogan.c_tag_filter_skip == 0
+vcache v2 -expect HOGAN.hogan.c_tag_gen_lookup == 1
+vcache v2 -expect HOGAN.hogan.c_tag_gen_match == 0
+vcache v2 -expect MAIN.backend_req == 2
+vcache v2 -stop
 
 # 5. Commit-ring wrap (delta > 64): hold lookup at lkgate3 across 65 unrelated
 # purges (must retry cleanly and serve "a-v1" without invalidation), then hold
@@ -190,7 +190,7 @@ server s1 {
 	txresp -hdr "X-Cache-Tags: foo" -body "a-v2"
 } -start
 
-vinyl v3 -jail "-jnone" \
+vcache v3 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/h3.db,16M,tags=X-Cache-Tags,test_tag_lookup_gate=${tmpdir}/lkgate3" \
 	-vcl+backend {
@@ -238,8 +238,8 @@ shell {
 
 shell {rm -f ${tmpdir}/lkgate3 ${tmpdir}/lkgate3.held}
 client c_wrap_fresh -wait
-vinyl v3 -expect HOGAN.hogan.c_tag_digests_checked >= 2
-vinyl v3 -expect MAIN.backend_req == 1
+vcache v3 -expect HOGAN.hogan.c_tag_digests_checked >= 2
+vcache v3 -expect MAIN.backend_req == 1
 
 shell {touch ${tmpdir}/lkgate3}
 client c_wrap_stale -connect ${v3_sock} {
@@ -267,6 +267,6 @@ shell {rm -f ${tmpdir}/lkgate3 ${tmpdir}/lkgate3.held}
 client c_wrap_stale -wait
 
 server s1 -wait
-vinyl v3 -expect HOGAN.hogan.c_tag_gen_match == 1
-vinyl v3 -expect HOGAN.hogan.c_tag_gen_read_fail == 0
-vinyl v3 -expect MAIN.backend_req == 2
+vcache v3 -expect HOGAN.hogan.c_tag_gen_match == 1
+vcache v3 -expect HOGAN.hogan.c_tag_gen_read_fail == 0
+vcache v3 -expect MAIN.backend_req == 2

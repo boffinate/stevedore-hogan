@@ -17,7 +17,7 @@ server s2 {
 	txresp -bodylen 10240
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M,test_write_fail=${tmpdir}/wfail" \
 	-vcl+backend {
@@ -41,13 +41,13 @@ client c1 {
 	rxresp
 	expect resp.bodylen == 307200
 } -run
-vinyl v1 -expect HOGAN.hogan.g_write_failing == 1
+vcache v1 -expect HOGAN.hogan.g_write_failing == 1
 client c2 {
 	txreq -url "/c"
 	rxresp
 	expect resp.bodylen == 307200
 } -run
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 2
+vcache v1 -expect HOGAN.hogan.g_queue_items == 2
 
 client c3 {
 	txreq -url "/push"
@@ -55,7 +55,7 @@ client c3 {
 	expect resp.http.X-Obj == "/push"
 	expect resp.bodylen == 307200
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist_fail == 1
+vcache v1 -expect HOGAN.hogan.c_persist_fail == 1
 
 client c4 {
 	txreq -url "/small"
@@ -64,25 +64,25 @@ client c4 {
 	txreq -url "/small"
 	rxresp
 	expect resp.bodylen == 10240
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist_fail == 2
-vinyl v1 -expect HOGAN.hogan.c_unsaved_at_end == 2
+vcache v1 -expect HOGAN.hogan.c_persist_fail == 2
+vcache v1 -expect HOGAN.hogan.c_unsaved_at_end == 2
 
 client c5 {
 	txreq -url "/push"
 	rxresp
 	expect resp.http.X-Obj == "/push"
 	expect resp.bodylen == 307200
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 } -run
-vinyl v1 -expect MAIN.backend_req == 4
-vinyl v1 -expect HOGAN.hogan.c_unsaved_kept == 2
-vinyl v1 -expect HOGAN.hogan.c_unsaved_evict == 0
-vinyl v1 -expect MAIN.n_lru_nuked == 0
-vinyl v1 -expect MAIN.fetch_failed == 0
+vcache v1 -expect MAIN.backend_req == 4
+vcache v1 -expect HOGAN.hogan.c_unsaved_kept == 2
+vcache v1 -expect HOGAN.hogan.c_unsaved_evict == 0
+vcache v1 -expect MAIN.n_lru_nuked == 0
+vcache v1 -expect MAIN.fetch_failed == 0
 
 shell {rm ${tmpdir}/wfail}
-vinyl v1 -expect HOGAN.hogan.g_write_failing == 0
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.g_write_failing == 0
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 shell {sh ${testdir}/hogan_unsaved_check.sh ${v1_name}}

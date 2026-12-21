@@ -27,7 +27,7 @@ server s1 {
 	chunkedlen 0
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags" \
 	-cliok "param.set debug +syncvsl,+waitinglist" \
@@ -104,6 +104,6 @@ client cw1 -wait
 client cw2 -wait
 client cw3 -wait
 server s1 -wait
-vinyl v1 -expect MAIN.backend_req == 1
-vinyl v1 -expect HOGAN.hogan.c_tag_reject == 0
-vinyl v1 -expect HOGAN.hogan.g_tag_reject_held == 0
+vcache v1 -expect MAIN.backend_req == 1
+vcache v1 -expect HOGAN.hogan.c_tag_reject == 0
+vcache v1 -expect HOGAN.hogan.g_tag_reject_held == 0

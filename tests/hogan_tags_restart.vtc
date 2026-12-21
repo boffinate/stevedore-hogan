@@ -20,7 +20,7 @@ server s1 {
 	txresp -bodylen 700000
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M,tags=X-Cache-Tags" \
 	-vcl+backend {
@@ -56,17 +56,17 @@ client c1 {
 	rxresp
 } -run
 
-vinyl v1 -expect HOGAN.hogan.c_persist == 3
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 3
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 client c1 {
 	txreq -url "/fill/2"
 	rxresp
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist == 4
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.c_attr_evict > 0
+vcache v1 -expect HOGAN.hogan.c_persist == 4
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_attr_evict > 0
 server s1 -wait
-vinyl v1 -stop
+vcache v1 -stop
 server s1 {
 	rxreq
 	expect req.url == "/v"
@@ -77,9 +77,9 @@ server s1 {
 	expect req.http.X-Variant == "b"
 	txresp -hdr "Vary: X-Variant" -hdr "X-Cache-Tags: release" -body "b-2"
 } -start
-vinyl v1 -start
+vcache v1 -start
 
-vinyl v1 -expect HOGAN.hogan.c_restored == 4
+vcache v1 -expect HOGAN.hogan.c_restored == 4
 client c1 {
 	txreq -url "/v" -hdr "X-Variant: a"
 	rxresp
@@ -96,5 +96,5 @@ client c1 {
 } -run
 
 server s1 -wait
-vinyl v1 -expect MAIN.backend_req == 2
-vinyl v1 -vsc HOGAN.*
+vcache v1 -expect MAIN.backend_req == 2
+vcache v1 -vsc HOGAN.*

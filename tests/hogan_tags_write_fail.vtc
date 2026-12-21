@@ -11,7 +11,7 @@ server s1 {
 	txresp -hdr "X-Cache-Tags: foo" -body "old"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_tag_gen_fail=${tmpdir}/wfail" \
 	-vcl+backend {
@@ -32,16 +32,16 @@ vinyl v1 -jail "-jnone" \
 		sub vcl_backend_response { set beresp.ttl = 1h; }
 	} -start
 
-vinyl v1 -expect HOGAN.hogan.c_ban_export == 1
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_ban_export == 1
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 client c1 {
 	txreq -url "/a"
 	rxresp
 	expect resp.body == "old"
 } -run
 server s1 -wait
-vinyl v1 -expect HOGAN.hogan.c_persist == 1
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 shell {touch ${tmpdir}/wfail}
 
 client c1 {
@@ -49,8 +49,8 @@ client c1 {
 	rxresp
 	expect resp.status == 503
 } -run
-vinyl v1 -expect HOGAN.hogan.c_tag_purge_fail == 1
-vinyl v1 -expect HOGAN.hogan.c_tag_purge_complete == 0
+vcache v1 -expect HOGAN.hogan.c_tag_purge_fail == 1
+vcache v1 -expect HOGAN.hogan.c_tag_purge_complete == 0
 
 client c1 {
 	txreq -url "/a"
@@ -58,30 +58,30 @@ client c1 {
 	expect resp.body == "old"
 } -run
 shell {rm ${tmpdir}/wfail}
-vinyl v1 -expect HOGAN.hogan.g_write_failing == 0
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.c_tag_save == 1
+vcache v1 -expect HOGAN.hogan.g_write_failing == 0
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_tag_save == 1
 client c1 {
 	txreq -req PURGE -url "/a"
 	rxresp
 	expect resp.status == 200
 } -run
-vinyl v1 -expect HOGAN.hogan.c_tag_purge_complete == 1
+vcache v1 -expect HOGAN.hogan.c_tag_purge_complete == 1
 
-vinyl v1 -stop
+vcache v1 -stop
 shell {test ! -e ${tmpdir}/hogan.db/hogan.open}
 server s1 {
 	rxreq
 	expect req.url == "/a"
 	txresp -hdr "X-Cache-Tags: foo" -body "new"
 } -start
-vinyl v1 -start
-vinyl v1 -expect HOGAN.hogan.c_restored == 0
-vinyl v1 -expect HOGAN.hogan.c_restore_skip == 1
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.c_restored == 0
+vcache v1 -expect HOGAN.hogan.c_restore_skip == 1
 client c1 {
 	txreq -url "/a"
 	rxresp
 	expect resp.body == "new"
 } -run
 server s1 -wait
-vinyl v1 -expect MAIN.backend_req == 1
+vcache v1 -expect MAIN.backend_req == 1

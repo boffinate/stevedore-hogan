@@ -29,37 +29,37 @@ shell {
 	EOV
 }
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,memtable=512K,queue=512K" \
 	-vcl {
 	backend none none;
 } -start
-vinyl v1 -cliok "vcl.load fill ${tmpdir}/fill.vcl"
-vinyl v1 -cliok "vcl.use fill"
+vcache v1 -cliok "vcl.load fill ${tmpdir}/fill.vcl"
+vcache v1 -cliok "vcl.use fill"
 
 shell -exit 0 -expect " 0 errors" {
 	HOGAN_SETTLE="${v1_name} 1" python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} p 0 79 200000 miss
 }
-vinyl v1 -expect HOGAN.hogan.c_persist == 80
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -stop
+vcache v1 -expect HOGAN.hogan.c_persist == 80
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -stop
 
-vinyl v2 -jail "-jnone" \
+vcache v2 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,objects=10,disk=64M,memtable=512K,queue=512K,test_compact_idle=3" \
 	-vcl {
 	backend none none;
 } -start
-vinyl v2 -expect HOGAN.hogan.c_restore_capped == 70
-vinyl v2 -expect HOGAN.hogan.g_objects == 10
-vinyl v2 -expect HOGAN.hogan.c_disk_full == 0
+vcache v2 -expect HOGAN.hogan.c_restore_capped == 70
+vcache v2 -expect HOGAN.hogan.g_objects == 10
+vcache v2 -expect HOGAN.hogan.c_disk_full == 0
 
 shell {
-	b0=$(vinylstat -n ${v2_name} -1 -f HOGAN.hogan.g_disk_bytes |
+	b0=$(${vcache_stat} -n ${v2_name} -1 -f HOGAN.hogan.g_disk_bytes |
 	    awk '{print $2}')
 	for i in $(seq 300); do
-		set -- $(vinylstat -n ${v2_name} -1 -f HOGAN.hogan.c_disk_compact \
+		set -- $(${vcache_stat} -n ${v2_name} -1 -f HOGAN.hogan.c_disk_compact \
 		    -f HOGAN.hogan.g_disk_bytes |
 		    awk '{ v[$1] = $2 } END { print v["HOGAN.hogan.c_disk_compact"],
 			v["HOGAN.hogan.g_disk_bytes"] }')
@@ -75,7 +75,7 @@ shell {
 
 # Saves never stopped, so the request was the one for deletes in a quiet
 # cache, not a forced one.
-vinyl v2 -expect HOGAN.hogan.c_disk_compact_stopped == 0
-vinyl v2 -expect HOGAN.hogan.c_disk_full == 0
+vcache v2 -expect HOGAN.hogan.c_disk_compact_stopped == 0
+vcache v2 -expect HOGAN.hogan.c_disk_full == 0
 
 shell {kill $(cat ${tmpdir}/origin.pid)}

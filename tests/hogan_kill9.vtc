@@ -17,7 +17,7 @@ server s1 {
 	txresp -hdr "X-Gen: 1" -bodylen 300000
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M" \
 	-vcl+backend {
@@ -37,15 +37,15 @@ client c1 {
 } -run
 
 server s1 -wait
-vinyl v1 -expect HOGAN.hogan.c_persist == 3
-vinyl v1 -cliok "ban obj.http.X-Gen == 1 && req.url == /b"
+vcache v1 -expect HOGAN.hogan.c_persist == 3
+vcache v1 -cliok "ban obj.http.X-Gen == 1 && req.url == /b"
 
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.g_unclean == 0
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.g_unclean == 0
 
 # v1_pid is the manager; its only child is the cache process.
 shell {kill -9 $(pgrep -P ${v1_pid})}
-vinyl v1 -wait-stopped
+vcache v1 -wait-stopped
 
 server s1 {
 	rxreq
@@ -59,13 +59,13 @@ server s1 {
 	txresp -hdr "X-Gen: 2" -bodylen 300001
 } -start
 
-vinyl v1 -start
-vinyl v1 -expect HOGAN.hogan.g_loaded == 1
-vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 1
-vinyl v1 -expect HOGAN.hogan.c_restored == 0
-vinyl v1 -expect HOGAN.hogan.c_restore_skip == 0
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.g_loaded == 1
+vcache v1 -expect HOGAN.hogan.g_unclean_wipe == 1
+vcache v1 -expect HOGAN.hogan.c_restored == 0
+vcache v1 -expect HOGAN.hogan.c_restore_skip == 0
 # The ban went with the store.
-vinyl v1 -cliexpect ! "X-Gen" "ban.list"
+vcache v1 -cliexpect ! "X-Gen" "ban.list"
 
 client c1 {
 	txreq -url "/a"
@@ -83,10 +83,10 @@ client c1 {
 } -run
 
 server s1 -wait
-vinyl v1 -expect MAIN.backend_req == 3
+vcache v1 -expect MAIN.backend_req == 3
 
 
-vinyl v1 -vsc HOGAN.*
+vcache v1 -vsc HOGAN.*
 
 # The manager exits with 0x40 once its child has died abnormally.
-vinyl v1 -expectexit 0x40
+vcache v1 -expectexit 0x40

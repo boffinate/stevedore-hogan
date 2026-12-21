@@ -47,7 +47,7 @@ server s2 -repeat 2 {
 	txresp -bodylen 614400
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M" \
 	-arg "-pfeature=+esi_disable_xml_check" \
@@ -111,24 +111,24 @@ client c1 {
 	expect resp.body == "E1include-oneE2include-twoE3"
 } -run
 
-vinyl v1 -expect HOGAN.hogan.c_persist == 8
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 8
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 
 client cp1 {
 	txreq -url "/push1"
 	rxresp
 	expect resp.bodylen == 614400
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist == 9
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 9
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 client cp2 {
 	txreq -url "/push2"
 	rxresp
 	expect resp.bodylen == 614400
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist == 10
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.g_stub == 9
+vcache v1 -expect HOGAN.hogan.c_persist == 10
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.g_stub == 9
 
 # vcl_hit returns synth, so the stub is never delivered and stays a stub.
 client cs {
@@ -138,14 +138,14 @@ client cs {
 	expect resp.http.X-Purged == 1
 } -run
 # The expiry thread rewrites the meta record with TTL 0.
-vinyl v1 -expect HOGAN.hogan.c_meta_update == 1
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.g_stub == 9
-vinyl v1 -expect HOGAN.hogan.c_attr_reload == 0
+vcache v1 -expect HOGAN.hogan.c_meta_update == 1
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.g_stub == 9
+vcache v1 -expect HOGAN.hogan.c_attr_reload == 0
 
-vinyl v1 -cliok "ban obj.http.X-Tag == kill"
+vcache v1 -cliok "ban obj.http.X-Tag == kill"
 
-vinyl v1 -stop
+vcache v1 -stop
 
 server s1 {
 	rxreq
@@ -161,45 +161,45 @@ server s1 {
 	txresp -status 304 -hdr {ETag: "soft-1"} -hdr "X-Gen: 2"
 } -start
 
-vinyl v1 -start
-vinyl v1 -expect HOGAN.hogan.c_restored == 10
-vinyl v1 -expect HOGAN.hogan.c_restore_skip == 0
-vinyl v1 -expect HOGAN.hogan.g_stub == 10
-vinyl v1 -expect HOGAN.hogan.g_ondisk == 10
-vinyl v1 -expect HOGAN.hogan.g_resident == 0
-vinyl v1 -expect HOGAN.hogan.g_bytes == 0
-vinyl v1 -expect HOGAN.hogan.c_attr_reload == 0
-vinyl v1 -expect HOGAN.hogan.c_reload == 0
-vinyl v1 -expect MAIN.n_object == 10
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.c_restored == 10
+vcache v1 -expect HOGAN.hogan.c_restore_skip == 0
+vcache v1 -expect HOGAN.hogan.g_stub == 10
+vcache v1 -expect HOGAN.hogan.g_ondisk == 10
+vcache v1 -expect HOGAN.hogan.g_resident == 0
+vcache v1 -expect HOGAN.hogan.g_bytes == 0
+vcache v1 -expect HOGAN.hogan.c_attr_reload == 0
+vcache v1 -expect HOGAN.hogan.c_reload == 0
+vcache v1 -expect MAIN.n_object == 10
 
 client c2 {
 	txreq -url "/keep"
 	rxresp
 	expect resp.status == 200
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.http.X-Gen == "1"
 	expect resp.http.ETag == {"keep-1"}
 	expect resp.body == "keep-1"
 
 	txreq -url "/v" -hdr "X-Variant: b"
 	rxresp
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.http.X-Echo == "b"
 	expect resp.body == "variant b"
 	txreq -url "/v" -hdr "X-Variant: a"
 	rxresp
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.http.X-Echo == "a"
 	expect resp.body == "variant a"
 	txreq -url "/v" -hdr "X-Variant: c"
 	rxresp
-	expect resp.http.X-Vinyl !~ " "
+	expect resp.http.${vcache_header} !~ " "
 	expect resp.http.X-Echo == "c"
 	expect resp.body == "variant c"
 
 	txreq -url "/ban"
 	rxresp
-	expect resp.http.X-Vinyl !~ " "
+	expect resp.http.${vcache_header} !~ " "
 	expect resp.http.X-Gen == "2"
 	expect resp.body == "ban-2"
 
@@ -208,7 +208,7 @@ client c2 {
 	txreq -url "/soft"
 	rxresp
 	expect resp.status == 200
-	expect resp.http.X-Vinyl !~ " "
+	expect resp.http.${vcache_header} !~ " "
 	expect resp.http.X-Gen == "2"
 	expect resp.body == "soft-1"
 
@@ -226,14 +226,14 @@ client c2 {
 } -run
 
 server s1 -wait
-vinyl v1 -vsc HOGAN.*
-vinyl v1 -expect MAIN.backend_req == 3
-vinyl v1 -expect MAIN.fetch_304 == 1
-vinyl v1 -expect MAIN.bans_obj_killed == 1
-vinyl v1 -expect MAIN.esi_errors == 0
-vinyl v1 -expect HOGAN.hogan.c_reload_fail == 0
-vinyl v1 -expect HOGAN.hogan.c_fail == 0
-vinyl v1 -expect MAIN.n_lru_nuked == 0
+vcache v1 -vsc HOGAN.*
+vcache v1 -expect MAIN.backend_req == 3
+vcache v1 -expect MAIN.fetch_304 == 1
+vcache v1 -expect MAIN.bans_obj_killed == 1
+vcache v1 -expect MAIN.esi_errors == 0
+vcache v1 -expect HOGAN.hogan.c_reload_fail == 0
+vcache v1 -expect HOGAN.hogan.c_fail == 0
+vcache v1 -expect MAIN.n_lru_nuked == 0
 
 client cpurge {
 	txreq -req PURGE -url "/keep"
@@ -256,9 +256,9 @@ client cpurge {
 	rxresp
 } -run
 
-vinyl v1 -expect MAIN.n_object == 0
-vinyl v1 -expect HOGAN.hogan.g_stub == 0
-vinyl v1 -expect HOGAN.hogan.g_ondisk == 0
-vinyl v1 -expect HOGAN.hogan.g_resident == 0
-vinyl v1 -expect HOGAN.hogan.g_bytes == 0
-vinyl v1 -expect HOGAN.hogan.g_overcommit_bytes == 0
+vcache v1 -expect MAIN.n_object == 0
+vcache v1 -expect HOGAN.hogan.g_stub == 0
+vcache v1 -expect HOGAN.hogan.g_ondisk == 0
+vcache v1 -expect HOGAN.hogan.g_resident == 0
+vcache v1 -expect HOGAN.hogan.g_bytes == 0
+vcache v1 -expect HOGAN.hogan.g_overcommit_bytes == 0

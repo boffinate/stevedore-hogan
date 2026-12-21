@@ -7,7 +7,7 @@ server s1 -repeat 2 {
 	txresp -hdr "X-Cache-Tags: foo" -bodylen 200000
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,4M,objects=1,memtable=512K,test_free_delay=1000000,tags=X-Cache-Tags,test_tag_save_fail=${tmpdir}/tagfail,test_copy_fail_gate=${tmpdir}/savegate" \
 	-vcl+backend {
@@ -43,17 +43,17 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 200000
 } -start
-vinyl v1 -expect HOGAN.hogan.c_copy_wait == 1
+vcache v1 -expect HOGAN.hogan.c_copy_wait == 1
 shell {rm ${tmpdir}/savegate}
 # Body storage has gone, but delayed final destruction still owns its object store.
-vinyl v1 -expect HOGAN.hogan.g_bytes < 100000
-vinyl v1 -expect HOGAN.hogan.g_unsaved_bytes > 0
+vcache v1 -expect HOGAN.hogan.g_bytes < 100000
+vcache v1 -expect HOGAN.hogan.g_unsaved_bytes > 0
 client c2 -wait
-vinyl v1 -expect HOGAN.hogan.c_persist_fail == 1
-vinyl v1 -expect HOGAN.hogan.c_unsaved_kept == 1
-vinyl v1 -expect HOGAN.hogan.c_persist == 1
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.g_tag_pending_bytes == 0
+vcache v1 -expect HOGAN.hogan.c_persist_fail == 1
+vcache v1 -expect HOGAN.hogan.c_unsaved_kept == 1
+vcache v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.g_tag_pending_bytes == 0
 shell {sh ${testdir}/hogan_unsaved_check.sh ${v1_name} wait}
-vinyl v1 -expect MAIN.fetch_failed == 0
-vinyl v1 -expect HOGAN.hogan.c_fail == 0
+vcache v1 -expect MAIN.fetch_failed == 0
+vcache v1 -expect HOGAN.hogan.c_fail == 0

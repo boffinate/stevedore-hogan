@@ -35,29 +35,29 @@ shell {
 	EOV
 }
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,64M" \
 	-vcl {
 	backend none none;
 } -start
-vinyl v1 -cliok "vcl.load churn ${tmpdir}/churn.vcl"
-vinyl v1 -cliok "vcl.use churn"
-vinyl v1 -cliok "param.set vsl_mask none"
+vcache v1 -cliok "vcl.load churn ${tmpdir}/churn.vcl"
+vcache v1 -cliok "vcl.use churn"
+vcache v1 -cliok "param.set vsl_mask none"
 
 shell -exit 0 -expect " 0 errors" {
 	HOGAN_SETTLE="${v1_name} 48" python3 -I ${testdir}/hogan_churn.py \
 	    ${v1_addr} ${v1_port} ${tmpdir}/body.bin ${tmpdir}/urls.json churn 8 3
 }
 
-vinyl v1 -expect HOGAN.hogan.c_cancel > 0
+vcache v1 -expect HOGAN.hogan.c_cancel > 0
 
 # The lurker cannot test req.url, so this ban is tested at lookup.
-vinyl v1 -cliok "ban req.url ~ ^/b"
+vcache v1 -cliok "ban req.url ~ ^/b"
 
-vinyl v1 -stop
-vinyl v1 -start
-vinyl v1 -cliok "param.set vsl_mask none"
+vcache v1 -stop
+vcache v1 -start
+vcache v1 -cliok "param.set vsl_mask none"
 # Wait for the loader: a kept object looked up before it is restored would
 # be a miss.
 shell {
@@ -65,7 +65,7 @@ shell {
 u = json.load(open(sys.argv[1]))
 print(len(u["kept"]) + len(u["banned"]))' ${tmpdir}/urls.json)
 	for i in $(seq 300); do
-		got=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.c_restored |
+		got=$(${vcache_stat} -n ${v1_name} -1 -f HOGAN.hogan.c_restored |
 		    awk '{print $2}')
 		test "$got" = "$want" && exit 0
 		sleep 0.1
@@ -73,14 +73,14 @@ print(len(u["kept"]) + len(u["banned"]))' ${tmpdir}/urls.json)
 	echo "restored $got of $want"
 	exit 1
 }
-vinyl v1 -vsc HOGAN.*
+vcache v1 -vsc HOGAN.*
 
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_churn.py ${v1_addr} ${v1_port} \
 	    ${tmpdir}/body.bin ${tmpdir}/urls.json check
 }
 
-vinyl v1 -expect HOGAN.hogan.c_fail == 0
-vinyl v1 -expect MAIN.fetch_failed == 0
+vcache v1 -expect HOGAN.hogan.c_fail == 0
+vcache v1 -expect MAIN.fetch_failed == 0
 
 shell {kill $(cat ${tmpdir}/origin.pid)}

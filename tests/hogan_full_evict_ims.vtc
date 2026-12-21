@@ -35,7 +35,7 @@ server s2 -repeat 2 {
 	txresp -bodylen 614400
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M" \
 	-vcl+backend {
@@ -68,24 +68,24 @@ client c1 {
 	expect resp.body == "the original body of /imsgz, which is gzipped in the cache"
 } -run
 
-vinyl v1 -expect HOGAN.hogan.c_persist == 2
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 2
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 
 client cp1 {
 	txreq -url "/push1"
 	rxresp
 	expect resp.bodylen == 614400
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist == 3
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 3
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 client cp2 {
 	txreq -url "/push2"
 	rxresp
 	expect resp.bodylen == 614400
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist == 4
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.g_stub == 3
+vcache v1 -expect HOGAN.hogan.c_persist == 4
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.g_stub == 3
 
 delay 1.5
 
@@ -109,12 +109,12 @@ client c2 {
 } -run
 
 server s1 -wait
-vinyl v1 -vsc HOGAN.*
-vinyl v1 -expect MAIN.fetch_304 == 2
+vcache v1 -vsc HOGAN.*
+vcache v1 -expect MAIN.fetch_304 == 2
 # Each stale stub: its headers for the conditional request, then its body
 # for the copy.
-vinyl v1 -expect HOGAN.hogan.c_attr_reload == 2
-vinyl v1 -expect HOGAN.hogan.c_attr_reload_body == 0
-vinyl v1 -expect HOGAN.hogan.c_reload >= 2
-vinyl v1 -expect HOGAN.hogan.c_reload_fail == 0
-vinyl v1 -expect HOGAN.hogan.c_fail == 0
+vcache v1 -expect HOGAN.hogan.c_attr_reload == 2
+vcache v1 -expect HOGAN.hogan.c_attr_reload_body == 0
+vcache v1 -expect HOGAN.hogan.c_reload >= 2
+vcache v1 -expect HOGAN.hogan.c_reload_fail == 0
+vcache v1 -expect HOGAN.hogan.c_fail == 0

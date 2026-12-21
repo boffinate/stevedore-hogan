@@ -1,8 +1,8 @@
 # Building and installing
 
-Build and test Hogan inside Docker on Linux (or OrbStack on macOS). Hogan runs on unmodified Vinyl Cache, including distribution binary packages, with no patches to Vinyl.
+Build and test Hogan inside Docker on Linux (or OrbStack on macOS). Hogan supports unmodified Vinyl Cache and Varnish Cache 9.1. The source harness selects either engine; the packaged harness tests Vinyl Cache distribution packages.
 
-Because Vinyl does not install its internal storage headers and does not check extension ABI versions at load time, always build `libhogan.so` and `libvmod_hogan.so` against the exact Vinyl source version that will load them.
+Neither engine installs its internal storage headers or checks stevedore extension ABI versions at load time. Always build `libhogan.so` and `libvmod_hogan.so` against the exact engine source version that will load them. A common source tree does not make the compiled libraries interchangeable.
 
 ## Build and test against packaged Vinyl
 
@@ -24,7 +24,7 @@ Packaged `vinyld` runs as root and drops privileges to the `vinyl` user for the 
 install -d -o vinyl -g vinyl /var/lib/hogan
 ```
 
-## Build from a Vinyl source tree
+## Build from an engine source tree
 
 Run these commands from the repository root. You need Docker, Git, and `sha256sum`.
 
@@ -35,7 +35,7 @@ Run these commands from the repository root. You need Docker, Git, and `sha256su
        -t vinyl-cache-ubuntu-build:latest ../libvmod-cachetag
    ```
 
-2. Clone the pinned Vinyl source tree matching `VINYL_COMMIT` in `scripts/docker-test.sh` (including its VTest2 submodule):
+2. Clone the pinned source tree for each engine you want to test, including its VTest2 submodule. The defaults in `scripts/docker-test.sh` use these seeds:
 
    ```sh
    mkdir -p .work
@@ -43,9 +43,14 @@ Run these commands from the repository root. You need Docker, Git, and `sha256su
        .work/vinyl-8b4fcbe36
    git -C .work/vinyl-8b4fcbe36 checkout --detach 8b4fcbe36
    git -C .work/vinyl-8b4fcbe36 submodule update --init --recursive
+
+   git clone --no-checkout https://github.com/varnish/varnish.git \
+       .work/varnish-590f84a4f
+   git -C .work/varnish-590f84a4f checkout --detach 590f84a4f
+   git -C .work/varnish-590f84a4f submodule update --init --recursive
    ```
 
-3. Build and run the test suite:
+3. Build and run the same test suite on either engine. `HOGAN_ENGINE` defaults to `vinyl`; use `varnish` for Varnish Cache 9.1.1:
 
    ```sh
    # Production build
@@ -56,23 +61,44 @@ Run these commands from the repository root. You need Docker, Git, and `sha256su
 
    # AddressSanitizer build (instruments both Vinyl and Hogan)
    HOGAN_ASAN=1 scripts/docker-test.sh
+
+   # Varnish debug and production builds
+   HOGAN_ENGINE=varnish scripts/docker-test.sh
+   HOGAN_ENGINE=varnish HOGAN_DEBUG=0 scripts/docker-test.sh
    ```
 
 Each build writes `libhogan.so` and `libvmod_hogan.so` to its own output directory:
 
-| Build | Hogan libraries | Vinyl installation |
+| Build | Hogan libraries | Engine installation |
 |---|---|---|
 | Production (`HOGAN_DEBUG=0`) | `.work/hogan-production/` | `.work/vinyl-prefix/` |
 | Debug (default) | Repository root | `.work/vinyl-prefix/` |
 | ASan (`HOGAN_ASAN=1`) | `.work/hogan-asan/` | `.work/vinyl-prefix-asan/` |
+| Varnish debug (`HOGAN_ENGINE=varnish`) | `.work/hogan-varnish/` | `.work/varnish-prefix/` |
+| Varnish production (`HOGAN_ENGINE=varnish HOGAN_DEBUG=0`) | `.work/hogan-varnish-production/` | `.work/varnish-prefix/` |
+| Varnish ASan (`HOGAN_ENGINE=varnish HOGAN_ASAN=1`) | `.work/hogan-varnish-asan/` | `.work/varnish-prefix-asan/` |
 
-Keep each pair of `libhogan.so` and `libvmod_hogan.so` together, and load them only into the Vinyl build they were compiled against.
+Keep each pair of `libhogan.so` and `libvmod_hogan.so` together, and load them only into the engine build they were compiled against. To select another revision, create a matching `.work/<engine>-<revision>` source seed and set `HOGAN_ENGINE_COMMIT=<revision>`. Each engine has one cached normal build and one ASan build; changing the revision rebuilds that cache.
+
+The harness uses the native VCache interface: `vtest` loads the extension published by the selected `vinylapi` or `varnishapi` SDK, and all fixtures use `vcache`. `scripts/run-vtc.sh` discovers the SDK through `PKG_CONFIG_PATH`, supplies standalone tool paths and the transaction-header name to VTCs, and exports the matching values to shell and Python helpers. The fixtures are shared directly without generated engine-specific copies. When running a fixture manually inside the container, use this wrapper instead of invoking `vinyltest` or `varnishtest` directly.
+
+For ASan source builds, the bundled runner already contains instrumented engine code. Loading the complete SDK extension would register duplicate utility globals. The harness compiles the engine's own VTest command-registration file on its own, connecting `vcache` to the bundled implementation without linking another copy of the engine utilities. Engine and Hogan instrumentation and ASan checks remain enabled. To run an ASan fixture manually, also set `HOGAN_VTESTEXT` to the matching output directory's `libvtest_vcache_alias.so`.
+
+The Makefile accepts `VCACHESRC` and `VCACHEBUILD` for private engine headers, plus `VMODTOOL`, `VSCTOOL` and `VCACHEAPI_CFLAGS` from the selected SDK. The Docker harness supplies these automatically. Existing callers using `VINYLSRC` and `VINYLBUILD` continue to work.
+
+For example, to run one fixture inside a build-container shell after building Varnish:
+
+```sh
+HOGAN_ENGINE=varnish PKG_CONFIG_PATH=/hogan/.work/varnish-prefix/lib/pkgconfig \
+    scripts/run-vtc.sh -Dlibhogan=/hogan/.work/hogan-varnish/libhogan.so \
+    -Dvmodhogan=/hogan/.work/hogan-varnish/libvmod_hogan.so tests/hogan_basic.vtc
+```
 
 ### Useful test flags
 
 - Run specific tests: `HOGAN_TESTS='hogan_evict.vtc' HOGAN_VTC_JOBS=1 scripts/docker-test.sh`
 - Verbose test logs: `HOGAN_VTC_ARGS=-v scripts/docker-test.sh`
-- Rebuild cached Vinyl: `HOGAN_REBUILD_VINYL=1 scripts/docker-test.sh`
+- Rebuild the selected cached engine: `HOGAN_REBUILD_ENGINE=1 scripts/docker-test.sh` (`HOGAN_REBUILD_VINYL` remains an alias).
 - Open a container shell: `HOGAN_SHELL=1 scripts/docker-test.sh`
 - Run unit tests: `scripts/docker-test-tags.sh`, `scripts/docker-test-generations.sh`, `scripts/docker-vary-test.sh`
 
@@ -84,8 +110,8 @@ Open a container shell with `HOGAN_SHELL=1 scripts/docker-test.sh`, then run:
 
 ```sh
 ROCKSDB=$(sh scripts/build-rocksdb.sh)
-make VINYLSRC=/hogan/.work/vinyl-src \
-    VINYLBUILD=/hogan/.work/vinyl-build \
+make VCACHESRC=/hogan/.work/vinyl-src \
+    VCACHEBUILD=/hogan/.work/vinyl-build \
     ROCKSDB="$ROCKSDB" O=/hogan/.work/hogan-production HOGAN_DEBUG=0 \
     PREFIX=/opt/hogan VMODDIR=/opt/hogan/lib \
     DESTDIR=/hogan/.work/package install

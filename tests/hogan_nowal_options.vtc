@@ -1,31 +1,31 @@
 vtest "hogan: wal=, sync= and wal_sync_once= are refused as unknown options"
 
 shell -err -expect "unknown option \"wal=0\"" {
-	exec timeout 20 vinyld -F -n ${tmpdir}/v1 -a 127.0.0.1:0 -b none \
+	exec timeout 20 ${vcache_daemon} -F -n ${tmpdir}/v1 -a 127.0.0.1:0 -b none \
 	    -E ${libhogan} -s hogan=hogan,${tmpdir}/h1,16M,wal=0
 }
 
 shell -err -expect "unknown option \"wal=1\"" {
-	exec timeout 20 vinyld -F -n ${tmpdir}/v2 -a 127.0.0.1:0 -b none \
+	exec timeout 20 ${vcache_daemon} -F -n ${tmpdir}/v2 -a 127.0.0.1:0 -b none \
 	    -E ${libhogan} -s hogan=hogan,${tmpdir}/h2,16M,wal=1
 }
 
 shell -err -expect "unknown option \"sync=0\"" {
-	exec timeout 20 vinyld -F -n ${tmpdir}/v3 -a 127.0.0.1:0 -b none \
+	exec timeout 20 ${vcache_daemon} -F -n ${tmpdir}/v3 -a 127.0.0.1:0 -b none \
 	    -E ${libhogan} -s hogan=hogan,${tmpdir}/h3,16M,sync=0
 }
 
 shell -err -expect "unknown option \"sync=1\"" {
-	exec timeout 20 vinyld -F -n ${tmpdir}/v4 -a 127.0.0.1:0 -b none \
+	exec timeout 20 ${vcache_daemon} -F -n ${tmpdir}/v4 -a 127.0.0.1:0 -b none \
 	    -E ${libhogan} -s hogan=hogan,${tmpdir}/h4,16M,sync=1
 }
 
 shell -err -expect "unknown option \"wal_sync_once=0\"" {
-	exec timeout 20 vinyld -F -n ${tmpdir}/v5 -a 127.0.0.1:0 -b none \
+	exec timeout 20 ${vcache_daemon} -F -n ${tmpdir}/v5 -a 127.0.0.1:0 -b none \
 	    -E ${libhogan} -s hogan=hogan,${tmpdir}/h5,16M,wal_sync_once=0
 }
 
 shell -err -expect "unknown option \"wal_sync_once=1\"" {
-	exec timeout 20 vinyld -F -n ${tmpdir}/v6 -a 127.0.0.1:0 -b none \
+	exec timeout 20 ${vcache_daemon} -F -n ${tmpdir}/v6 -a 127.0.0.1:0 -b none \
 	    -E ${libhogan} -s hogan=hogan,${tmpdir}/h6,16M,wal_sync_once=1
 }

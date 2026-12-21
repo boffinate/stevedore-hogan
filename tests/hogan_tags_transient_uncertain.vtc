@@ -20,7 +20,7 @@ server s1 {
 	    -hdr "X-Gen: 1" -bodylen 1800000
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=128M,memtable=256K,queue=256K,tags=X-Cache-Tags,test_tag_gen_ambiguous=${tmpdir}/ambiguous" \
 	-vcl+backend {
@@ -67,10 +67,10 @@ client cpurge_ambig {
 	rxresp
 	expect resp.status == 503
 } -run
-vinyl v1 -expect HOGAN.hogan.g_tag_uncertain == 1
+vcache v1 -expect HOGAN.hogan.g_tag_uncertain == 1
 
 barrier b_release sync
 client coriginator -wait
 server s1 -wait
-vinyl v1 -expect MAIN.backend_req == 1
-vinyl v1 -expect HOGAN.hogan.c_tag_reject == 1
+vcache v1 -expect MAIN.backend_req == 1
+vcache v1 -expect HOGAN.hogan.c_tag_reject == 1

@@ -175,7 +175,7 @@ server sq8 {
 	send_n 1000 "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,4M,disk=64M,memtable=512K,queue=512K" \
 	-vcl+backend {
@@ -231,15 +231,15 @@ vinyl v1 -jail "-jnone" \
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} s 0 9 10000 miss
 }
-vinyl v1 -expect HOGAN.hogan.c_persist == 10
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -stop
+vcache v1 -expect HOGAN.hogan.c_persist == 10
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -stop
 shell {head -c 58720256 /dev/urandom > ${tmpdir}/hogan.db/filler}
-vinyl v1 -start
-vinyl v1 -expect HOGAN.hogan.c_restored == 10
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.c_restored == 10
 shell {
 	for i in $(seq 100); do
-		b=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes |
+		b=$(${vcache_stat} -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes |
 		    awk '{print $2}')
 		test "$b" -gt 60000000 && exit 0
 		sleep 0.1
@@ -296,7 +296,7 @@ client c8 {
 	expect resp.status == 200
 	expect resp.bodylen == 200000
 } -start
-vinyl v1 -expect HOGAN.hogan.c_disk_full == 8
+vcache v1 -expect HOGAN.hogan.c_disk_full == 8
 barrier b1 sync
 client c1 -wait
 client c2 -wait
@@ -306,10 +306,10 @@ client c5 -wait
 client c6 -wait
 client c7 -wait
 client c8 -wait
-vinyl v1 -expect MAIN.fetch_failed == 0
-vinyl v1 -expect HOGAN.hogan.c_unsaved_fail == 0
-vinyl v1 -expect HOGAN.hogan.c_unsaved_kept == 8
-vinyl v1 -expect HOGAN.hogan.g_unsaved_peak > 1048576
+vcache v1 -expect MAIN.fetch_failed == 0
+vcache v1 -expect HOGAN.hogan.c_unsaved_fail == 0
+vcache v1 -expect HOGAN.hogan.c_unsaved_kept == 8
+vcache v1 -expect HOGAN.hogan.g_unsaved_peak > 1048576
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} p 1 8 0 purge
 }
@@ -363,7 +363,7 @@ client c8 {
 	expect resp.status == 200
 	expect resp.bodylen == 200000
 } -start
-vinyl v1 -expect HOGAN.hogan.c_disk_full == 16
+vcache v1 -expect HOGAN.hogan.c_disk_full == 16
 barrier b2 sync
 client c1 -wait
 client c2 -wait
@@ -373,18 +373,18 @@ client c5 -wait
 client c6 -wait
 client c7 -wait
 client c8 -wait
-vinyl v1 -expect HOGAN.hogan.c_unsaved_kept == 16
-vinyl v1 -expect HOGAN.hogan.c_unsaved_transient == 0
-vinyl v1 -expect SMA.Transient.c_req == 0
-vinyl v1 -expect MAIN.fetch_failed == 0
+vcache v1 -expect HOGAN.hogan.c_unsaved_kept == 16
+vcache v1 -expect HOGAN.hogan.c_unsaved_transient == 0
+vcache v1 -expect SMA.Transient.c_req == 0
+vcache v1 -expect MAIN.fetch_failed == 0
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} c 1 8 0 purge
 }
 shell {sh ${testdir}/hogan_unsaved_check.sh ${v1_name} wait}
 
-vinyl v1 -expect MAIN.n_lru_nuked == 0
-vinyl v1 -expect HOGAN.hogan.c_delete == 0
+vcache v1 -expect MAIN.n_lru_nuked == 0
+vcache v1 -expect HOGAN.hogan.c_delete == 0
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} s 0 9 10000 hit
 }
-vinyl v1 -expect HOGAN.hogan.c_reload_fail == 0
+vcache v1 -expect HOGAN.hogan.c_reload_fail == 0

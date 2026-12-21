@@ -57,7 +57,7 @@ server s3 -repeat 4 {
 	txresp -bodylen 614400
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M" \
 	-arg "-pshortlived=0" \
@@ -104,30 +104,30 @@ client c1 -repeat 200 {
 	expect resp.body == "short"
 } -run
 
-vinyl v1 -expect HOGAN.hogan.c_persist == 200
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 200
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 
 client cp1 {
 	txreq -url "/push1"
 	rxresp
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist == 201
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 201
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 client cp2 {
 	txreq -url "/push2"
 	rxresp
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist == 202
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.g_stub == 201
+vcache v1 -expect HOGAN.hogan.c_persist == 202
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.g_stub == 201
 
 # Long enough for the slowest fetches above to expire.
 delay 8
-vinyl v1 -expect MAIN.n_expired == 200
-vinyl v1 -expect HOGAN.hogan.c_delete == 200
-vinyl v1 -expect HOGAN.hogan.g_stub == 1
-vinyl v1 -expect HOGAN.hogan.c_attr_reload == 0
-vinyl v1 -expect HOGAN.hogan.c_reload == 0
+vcache v1 -expect MAIN.n_expired == 200
+vcache v1 -expect HOGAN.hogan.c_delete == 200
+vcache v1 -expect HOGAN.hogan.g_stub == 1
+vcache v1 -expect HOGAN.hogan.c_attr_reload == 0
+vcache v1 -expect HOGAN.hogan.c_reload == 0
 
 client c2 -repeat 200 {
 	txreq -url "/k"
@@ -167,26 +167,26 @@ client c3 {
 	expect resp.body == "p10"
 } -run
 
-vinyl v1 -expect HOGAN.hogan.c_persist == 412
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 412
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 client cp3 {
 	txreq -url "/push3"
 	rxresp
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist == 413
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 413
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 client cp4 {
 	txreq -url "/push4"
 	rxresp
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist == 414
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 414
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 # The 200 /k, the ten /p, and /push1 to /push3.
-vinyl v1 -expect HOGAN.hogan.g_stub == 213
+vcache v1 -expect HOGAN.hogan.g_stub == 213
 
 # Every /k expires within 50 minutes; the push objects and /p do not.
-vinyl v1 -cliok "ban obj.ttl < 50m"
-vinyl v1 -expect MAIN.bans_lurker_obj_killed == 200
+vcache v1 -cliok "ban obj.ttl < 50m"
+vcache v1 -expect MAIN.bans_lurker_obj_killed == 200
 
 client c4 {
 	txreq -req PURGE -url "/p1"
@@ -221,14 +221,14 @@ client c4 {
 	expect resp.status == 200
 } -run
 
-vinyl v1 -expect HOGAN.hogan.c_delete == 410
-vinyl v1 -expect HOGAN.hogan.g_stub == 3
-vinyl v1 -expect MAIN.n_object == 4
+vcache v1 -expect HOGAN.hogan.c_delete == 410
+vcache v1 -expect HOGAN.hogan.g_stub == 3
+vcache v1 -expect MAIN.n_object == 4
 
 server s1 -wait
-vinyl v1 -vsc HOGAN.*
-vinyl v1 -expect HOGAN.hogan.c_attr_reload == 0
-vinyl v1 -expect HOGAN.hogan.c_reload == 0
-vinyl v1 -expect HOGAN.hogan.c_reload_fail == 0
-vinyl v1 -expect HOGAN.hogan.c_fail == 0
-vinyl v1 -expect MAIN.n_lru_nuked == 0
+vcache v1 -vsc HOGAN.*
+vcache v1 -expect HOGAN.hogan.c_attr_reload == 0
+vcache v1 -expect HOGAN.hogan.c_reload == 0
+vcache v1 -expect HOGAN.hogan.c_reload_fail == 0
+vcache v1 -expect HOGAN.hogan.c_fail == 0
+vcache v1 -expect MAIN.n_lru_nuked == 0

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Run the hogan suite against Vinyl Cache installed from binary packages:
-# vinyld, vinyltest and Vinyl's own VMODs are the packaged files, and only
+# vinyld, vtest and Vinyl's own VMODs are the packaged files, and only
 # hogan is compiled here.
 #
 #   scripts/docker-test-packaged.sh
@@ -65,7 +65,7 @@ mkdir -p "$W" "$DIST" "$OUT"
 
 echo "=== Vinyl from packages"
 dpkg-query -W vinyl-cache vinyl-cache-dev
-for b in vinyld vinyltest vinylstat; do
+for b in vinyld vtest vinylstat; do
 	p=$(command -v "$b")
 	echo "$p is from $(dpkg -S "$p" | cut -d: -f1)"
 done
@@ -101,12 +101,18 @@ if ! cmp -s "$ABI" /usr/include/vinyl-cache/vmod_abi.h; then
 	exit 2
 fi
 
+HOGAN_ENGINE=vinyl
+export HOGAN_ENGINE
+. /hogan/scripts/vcache-env.sh
+
 ROCKSDB=$(HOGAN_ROCKSDB_CACHE=$W/rocksdb sh /hogan/scripts/build-rocksdb.sh)
 # For the test helpers that open a store themselves.
 export HOGAN_ROCKSDB_LIB="$ROCKSDB/tools/librocksdb.so"
 
 echo "=== building hogan against the Vinyl $VINYL_VERSION source"
-make -B -C /hogan VINYLSRC="$SRC" VINYLBUILD="$BLD" O="$OUT" \
+make -B -C /hogan VCACHESRC="$SRC" VCACHEBUILD="$BLD" O="$OUT" \
+    VMODTOOL="$VCACHE_VMODTOOL" VSCTOOL="$VCACHE_VSCTOOL" \
+    VCACHEAPI_CFLAGS="$VCACHE_CFLAGS" \
     ROCKSDB="$ROCKSDB" HOGAN_DEBUG="$HOGAN_DEBUG"
 
 cd /hogan/tests
@@ -124,9 +130,9 @@ if [ "$HOGAN_DEBUG" = 0 ]; then
 	done
 	TESTS=$KEEP
 fi
-echo "=== running with $(command -v vinyltest): $(echo $TESTS)"
+echo "=== running with $VCACHE_BINDIR/vtest: $(echo $TESTS)"
 # The default 1 MB log buffer overflows on multi-megabyte body dumps.
-vinyltest -k -b 128M -j"$HOGAN_VTC_JOBS" -t 300 ${HOGAN_VTC_ARGS:--q} \
+sh /hogan/scripts/run-vtc.sh -k -b 128M -j"$HOGAN_VTC_JOBS" -t 300 ${HOGAN_VTC_ARGS:--q} \
     -Dlibhogan="$OUT/libhogan.so" -Dvmodhogan="$OUT/libvmod_hogan.so" \
     -Drocksdb="$ROCKSDB" $TESTS
 

@@ -23,7 +23,7 @@ server s1 {
 	chunkedlen 0
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=32M,memtable=256K,queue=256K" \
 	-vcl+backend {
@@ -43,19 +43,19 @@ client c1 {
 	rxresp
 	expect resp.bodylen == 10000
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -expect HOGAN.hogan.c_persist == 1
 
 client c2 {
 	txreq -url "/l"
 	rxresp
 	expect resp.bodylen == 10000
 } -start
-vinyl v1 -expect HOGAN.hogan.g_objects == 2
+vcache v1 -expect HOGAN.hogan.g_objects == 2
 
 shell {
 	head -c 27262976 /dev/urandom > ${tmpdir}/hogan.db/filler
 	for i in $(seq 50); do
-		b=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes |
+		b=$(${vcache_stat} -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes |
 		    awk '{print $2}')
 		test "$b" -gt 30000000 && exit 0
 		sleep 0.1
@@ -66,15 +66,15 @@ shell {
 barrier b1 sync
 client c2 -wait
 
-vinyl v1 -expect HOGAN.hogan.c_late_disk_full == 1
-vinyl v1 -expect HOGAN.hogan.c_unsaved_at_end == 1
-vinyl v1 -expect HOGAN.hogan.c_unsaved_kept == 1
-vinyl v1 -expect HOGAN.hogan.c_disk_full == 0
-vinyl v1 -expect HOGAN.hogan.g_objects == 1
-vinyl v1 -expect HOGAN.hogan.g_unsaved_bytes > 10000
-vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -expect HOGAN.hogan.c_late_disk_full == 1
+vcache v1 -expect HOGAN.hogan.c_unsaved_at_end == 1
+vcache v1 -expect HOGAN.hogan.c_unsaved_kept == 1
+vcache v1 -expect HOGAN.hogan.c_disk_full == 0
+vcache v1 -expect HOGAN.hogan.g_objects == 1
+vcache v1 -expect HOGAN.hogan.g_unsaved_bytes > 10000
+vcache v1 -expect HOGAN.hogan.c_persist == 1
 shell {
-	b=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_live_bytes |
+	b=$(${vcache_stat} -n ${v1_name} -1 -f HOGAN.hogan.g_live_bytes |
 	    awk '{print $2}')
 	echo "live $b"
 	test "$b" -gt 10000 && test "$b" -lt 11000
@@ -83,9 +83,9 @@ client c1 {
 	txreq -url "/l"
 	rxresp
 	expect resp.bodylen == 10000
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 } -run
-vinyl v1 -expect SMA.Transient.c_req == 0
+vcache v1 -expect SMA.Transient.c_req == 0
 client c1 {
 	txreq -req PURGE -url "/l"
 	rxresp

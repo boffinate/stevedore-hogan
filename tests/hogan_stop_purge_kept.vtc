@@ -44,14 +44,14 @@ shell {
 	EOV
 }
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_stale_gate=${tmpdir}/gate" \
 	-vcl {
 	backend none none;
 } -start
-vinyl v1 -cliok "vcl.load cross ${tmpdir}/cross.vcl"
-vinyl v1 -cliok "vcl.use cross"
+vcache v1 -cliok "vcl.load cross ${tmpdir}/cross.vcl"
+vcache v1 -cliok "vcl.use cross"
 
 shell {
 	python3 -I ${testdir}/hogan_stop_client.py ${v1_addr} ${v1_port} \
@@ -66,7 +66,7 @@ shell {
 	exit 1
 }
 
-vinyl v1 -stop
+vcache v1 -stop
 
 shell -exit 0 -expect "crossing request: 200 gen 2 restarts 1, 0 errors" {
 	for i in $(seq 300); do

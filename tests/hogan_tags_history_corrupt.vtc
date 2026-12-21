@@ -9,7 +9,7 @@ server s1 {
 	txresp
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/base.db,16M,tags=X-Cache-Tags" \
 	-vcl+backend {
@@ -34,8 +34,8 @@ client c1 {
 	rxresp
 	expect resp.status == 200
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist == 0
-vinyl v1 -stop
+vcache v1 -expect HOGAN.hogan.c_persist == 0
+vcache v1 -stop
 
 shell {
 	cc -O2 -g -Wall -Wextra -Werror -I${rocksdb}/include \
@@ -48,56 +48,56 @@ shell {
 	done
 }
 
-vinyl vfloor -jail "-jnone" \
+vcache vfloor -jail "-jnone" \
 	-arg "-p feature=+no_coredump" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/missing-floor.db,16M,tags=X-Cache-Tags" \
 	-vcl+backend { sub vcl_backend_response { set beresp.ttl = 1h; } }
-vinyl vfloor -clierr 400 start
-vinyl vfloor -cliok "panic.clear"
-vinyl vfloor -expectexit 0x40
+vcache vfloor -clierr 400 start
+vcache vfloor -cliok "panic.clear"
+vcache vfloor -expectexit 0x40
 
-vinyl vnzfloor -jail "-jnone" \
+vcache vnzfloor -jail "-jnone" \
 	-arg "-p feature=+no_coredump" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/nonzero-floor.db,16M,tags=X-Cache-Tags" \
 	-vcl+backend { sub vcl_backend_response { set beresp.ttl = 1h; } }
-vinyl vnzfloor -clierr 400 start
-vinyl vnzfloor -cliok "panic.clear"
-vinyl vnzfloor -expectexit 0x40
+vcache vnzfloor -clierr 400 start
+vcache vnzfloor -cliok "panic.clear"
+vcache vnzfloor -expectexit 0x40
 
-vinyl vhigh -jail "-jnone" \
+vcache vhigh -jail "-jnone" \
 	-arg "-p feature=+no_coredump" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/missing-high.db,16M,tags=X-Cache-Tags" \
 	-vcl+backend { sub vcl_backend_response { set beresp.ttl = 1h; } }
-vinyl vhigh -clierr 400 start
-vinyl vhigh -cliok "panic.clear"
-vinyl vhigh -expectexit 0x40
+vcache vhigh -clierr 400 start
+vcache vhigh -cliok "panic.clear"
+vcache vhigh -expectexit 0x40
 
-vinyl vzero -jail "-jnone" \
+vcache vzero -jail "-jnone" \
 	-arg "-p feature=+no_coredump" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/zero.db,16M,tags=X-Cache-Tags" \
 	-vcl+backend { sub vcl_backend_response { set beresp.ttl = 1h; } }
-vinyl vzero -clierr 400 start
-vinyl vzero -cliok "panic.clear"
-vinyl vzero -expectexit 0x40
+vcache vzero -clierr 400 start
+vcache vzero -cliok "panic.clear"
+vcache vzero -expectexit 0x40
 
-vinyl vmax -jail "-jnone" \
+vcache vmax -jail "-jnone" \
 	-arg "-p feature=+no_coredump" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/max.db,16M,tags=X-Cache-Tags" \
 	-vcl+backend { sub vcl_backend_response { set beresp.ttl = 1h; } }
-vinyl vmax -clierr 400 start
-vinyl vmax -cliok "panic.clear"
-vinyl vmax -expectexit 0x40
+vcache vmax -clierr 400 start
+vcache vmax -cliok "panic.clear"
+vcache vmax -expectexit 0x40
 
-vinyl vlow -jail "-jnone" \
+vcache vlow -jail "-jnone" \
 	-arg "-p feature=+no_coredump" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/high-low.db,16M,tags=X-Cache-Tags" \
 	-vcl+backend { sub vcl_backend_response { set beresp.ttl = 1h; } }
-vinyl vlow -clierr 400 start
-vinyl vlow -cliok "panic.clear"
-vinyl vlow -expectexit 0x40
+vcache vlow -clierr 400 start
+vcache vlow -cliok "panic.clear"
+vcache vlow -expectexit 0x40

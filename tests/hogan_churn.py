@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
-"""Insert-and-purge churn against vinyld for the hogan write-behind VTCs.
+"""Insert-and-purge churn against the cache daemon for the hogan write-behind VTCs.
 
 Usage: hogan_churn.py HOST PORT BODYFILE STATEFILE churn THREADS SECONDS
        hogan_churn.py HOST PORT BODYFILE STATEFILE fill THREADS COUNT
@@ -16,7 +16,7 @@ BODYFILE's bytes and a miss. The URLs are written to STATEFILE.
 fill: THREADS threads insert COUNT new objects between them, as
 /f<t>-<n>, all kept.
 With HOGAN_SETTLE="NAME COUNT" in the environment, waits after every
-COUNT requests until the save queue of the cache with vinylstat name NAME
+COUNT requests until the save queue of the cache with instance name NAME
 is empty. A finished fetch whose save finds the queue full is not saved,
 and a test client outruns the writer, so a fill whose every object must be
 saved sends at most half a queue= between waits, leaving room for a save
@@ -33,8 +33,8 @@ revalidate: every kept URL at once, one thread each. The objects are
 expected to be stale, so each request is a miss that revalidates them;
 each must be a 200 with BODYFILE's bytes.
 
-A hit carries two transaction ids in X-Vinyl, a miss one. Prints a summary
-and exits 1 on any error, so a VTC `shell` step fails.
+A hit carries two transaction IDs in the selected engine header, a miss
+one. Prints a summary and exits 1 on any error, so a VTC `shell` step fails.
 """
 
 import http.client
@@ -45,6 +45,9 @@ import sys
 import threading
 import time
 
+VCACHE_STAT = os.environ.get("HOGAN_VCACHE_STAT", "vinylstat")
+VCACHE_HEADER = os.environ.get("HOGAN_VCACHE_HEADER", "X-Vinyl")
+
 
 def settle_wait(name):
     """Waits until no save bytes are queued; False after 60 s.
@@ -54,7 +57,7 @@ def settle_wait(name):
     empty = 0
     for _ in range(3000):
         out = subprocess.run(
-            ["vinylstat", "-n", name, "-1", "-f", "HOGAN.*.g_queue_bytes"],
+            [VCACHE_STAT, "-n", name, "-1", "-f", "HOGAN.*.g_queue_bytes"],
             stdout=subprocess.PIPE, universal_newlines=True).stdout
         if all(line.split()[1] == "0" for line in out.splitlines()
                if line.strip()):
@@ -111,7 +114,7 @@ def main():
             elif method == "GET":
                 if data != body:
                     error("GET %s: body length %d" % (url, len(data)))
-                hit = " " in resp.getheader("X-Vinyl", "")
+                hit = " " in resp.getheader(VCACHE_HEADER, "")
                 if want_hit is not None and hit != want_hit:
                     error("GET %s: %s, expected a %s" % (
                         url, "hit" if hit else "miss",

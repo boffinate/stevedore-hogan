@@ -28,7 +28,7 @@ server s1 {
 	txresp -body "passed"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-sA=hogan,${tmpdir}/a.db,16M,tags=X-Cache-Tags" \
 	-arg "-sB=hogan,${tmpdir}/b.db,16M" \
@@ -86,12 +86,12 @@ barrier b_release sync
 client cheld -wait
 server s1 -wait
 
-vinyl v1 -expect HOGAN.A.c_tag_reject == 1
-vinyl v1 -expect HOGAN.A.c_persist == 1
-vinyl v1 -expect HOGAN.B.c_persist == 0
-vinyl v1 -expect HOGAN.A.g_tag_reject_held == 1
+vcache v1 -expect HOGAN.A.c_tag_reject == 1
+vcache v1 -expect HOGAN.A.c_persist == 1
+vcache v1 -expect HOGAN.B.c_persist == 0
+vcache v1 -expect HOGAN.A.g_tag_reject_held == 1
 
-vinyl v1 -stop
+vcache v1 -stop
 
 server s1 {
 	rxreq
@@ -99,14 +99,14 @@ server s1 {
 	txresp -hdr {ETag: "a-new"} -hdr "X-Cache-Tags: foo" -body "new"
 } -start
 
-vinyl v1 -start
-vinyl v1 -expect HOGAN.B.g_loaded == 1
-vinyl v1 -expect HOGAN.B.c_restored == 0
-vinyl v1 -expect HOGAN.B.c_restore_skip == 0
+vcache v1 -start
+vcache v1 -expect HOGAN.B.g_loaded == 1
+vcache v1 -expect HOGAN.B.c_restored == 0
+vcache v1 -expect HOGAN.B.c_restore_skip == 0
 # Vinyl supersedes the source once the 304 fetch ends, rejected copy or
 # not, so A has nothing to restore either.
-vinyl v1 -expect HOGAN.A.g_loaded == 1
-vinyl v1 -expect HOGAN.A.c_restored == 0
+vcache v1 -expect HOGAN.A.g_loaded == 1
+vcache v1 -expect HOGAN.A.c_restored == 0
 
 client cafter {
 	txreq -url "/a"

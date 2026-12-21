@@ -15,7 +15,7 @@ server s1 {
 	txresp -hdr "X-Cache-Tags: foo" -body "new"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_tag_gen_read_fail=${tmpdir}/genfail" \
 	-vcl+backend {
@@ -61,7 +61,7 @@ client c3 {
 } -run
 
 server s1 -wait
-vinyl v1 -expect HOGAN.hogan.c_tag_gen_read_fail > 0
-vinyl v1 -expect HOGAN.hogan.c_tag_stale_read_fail > 0
-vinyl v1 -expect HOGAN.hogan.c_tag_stale_generation == 0
-vinyl v1 -expect HOGAN.hogan.c_tag_gen_match == 0
+vcache v1 -expect HOGAN.hogan.c_tag_gen_read_fail > 0
+vcache v1 -expect HOGAN.hogan.c_tag_stale_read_fail > 0
+vcache v1 -expect HOGAN.hogan.c_tag_stale_generation == 0
+vcache v1 -expect HOGAN.hogan.c_tag_gen_match == 0

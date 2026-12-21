@@ -93,7 +93,7 @@ server s1 {
 	txresp -hdr "X-Obj: 23" -bodyfrom ${tmpdir}/body.bin
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,memtable=1M,direct_writes=1,blob_gc=0" \
 	-vcl+backend {
@@ -274,21 +274,21 @@ client c1 {
 } -run
 
 server s1 -wait
-vinyl v1 -expect HOGAN.hogan.c_persist == 24
-vinyl v1 -expect MAIN.n_lru_nuked == 0
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 24
+vcache v1 -expect MAIN.n_lru_nuked == 0
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 
 # The gauges are published, and read 0 once RocksDB is idle.
-vinyl v1 -expect HOGAN.hogan.g_rocksdb_flushes == 0
-vinyl v1 -expect HOGAN.hogan.g_rocksdb_compactions == 0
-vinyl v1 -expect HOGAN.hogan.g_rocksdb_pending_bytes == 0
-vinyl v1 -expect HOGAN.hogan.g_rocksdb_write_delayed == 0
-vinyl v1 -expect HOGAN.hogan.g_rocksdb_write_stopped == 0
+vcache v1 -expect HOGAN.hogan.g_rocksdb_flushes == 0
+vcache v1 -expect HOGAN.hogan.g_rocksdb_compactions == 0
+vcache v1 -expect HOGAN.hogan.g_rocksdb_pending_bytes == 0
+vcache v1 -expect HOGAN.hogan.g_rocksdb_write_delayed == 0
+vcache v1 -expect HOGAN.hogan.g_rocksdb_write_stopped == 0
 
-vinyl v1 -stop
-vinyl v1 -start
-vinyl v1 -expect HOGAN.hogan.c_restored == 24
-vinyl v1 -expect HOGAN.hogan.c_restore_skip == 0
+vcache v1 -stop
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.c_restored == 24
+vcache v1 -expect HOGAN.hogan.c_restore_skip == 0
 
 # Every object again, after the restart: all hits, read from RocksDB.
 client c2 {
@@ -297,7 +297,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "0"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o1"
@@ -305,7 +305,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "1"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o2"
@@ -313,7 +313,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "2"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o3"
@@ -321,7 +321,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "3"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o4"
@@ -329,7 +329,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "4"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o5"
@@ -337,7 +337,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "5"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o6"
@@ -345,7 +345,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "6"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o7"
@@ -353,7 +353,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "7"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o8"
@@ -361,7 +361,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "8"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o9"
@@ -369,7 +369,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "9"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o10"
@@ -377,7 +377,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "10"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o11"
@@ -385,7 +385,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "11"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o12"
@@ -393,7 +393,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "12"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o13"
@@ -401,7 +401,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "13"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o14"
@@ -409,7 +409,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "14"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o15"
@@ -417,7 +417,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "15"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o16"
@@ -425,7 +425,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "16"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o17"
@@ -433,7 +433,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "17"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o18"
@@ -441,7 +441,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "18"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o19"
@@ -449,7 +449,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "19"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o20"
@@ -457,7 +457,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "20"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o21"
@@ -465,7 +465,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "21"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o22"
@@ -473,7 +473,7 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "22"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 	txreq -url "/o23"
@@ -481,15 +481,15 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 262144
 	expect resp.http.X-Obj == "23"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect_pattern
 
 } -run
 
-vinyl v1 -expect MAIN.backend_req == 0
-vinyl v1 -expect MAIN.n_lru_nuked == 0
-vinyl v1 -expect HOGAN.hogan.c_reload == 24
-vinyl v1 -expect HOGAN.hogan.c_reload_fail == 0
+vcache v1 -expect MAIN.backend_req == 0
+vcache v1 -expect MAIN.n_lru_nuked == 0
+vcache v1 -expect HOGAN.hogan.c_reload == 24
+vcache v1 -expect HOGAN.hogan.c_reload_fail == 0
 
 # RocksDB records the options it opened with: direct writes DB-wide, and
 # blob garbage collection off in the body column family, the only one with
@@ -501,14 +501,14 @@ shell -exit 0 {
 	awk '/^\[/ {cf = $0} cf == "[CFOptions \"body\"]" && /enable_blob_garbage_collection=/ {print}' $f | grep -q "=false$"
 }
 
-vinyl v1 -vsc HOGAN.*
+vcache v1 -vsc HOGAN.*
 
-vinyl v2 -jail "-jnone" \
+vcache v2 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan2.db,16M" \
 	-vcl+backend {} -start
 
-vinyl v3 -jail "-jnone" \
+vcache v3 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan3.db,16M,direct_writes=0" \
 	-vcl+backend {} -start

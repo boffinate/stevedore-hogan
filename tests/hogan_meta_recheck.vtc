@@ -19,7 +19,7 @@ server s1 {
 	txresp -body "o-1"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,test_meta_delay=2000000" \
 	-arg "-pban_lurker_sleep=0.01" \
@@ -36,36 +36,36 @@ client c1 {
 	expect resp.body == "o-1"
 } -run
 server s1 -wait
-vinyl v1 -expect HOGAN.hogan.c_persist == 1
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.c_meta_update == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_meta_update == 0
 
-vinyl v1 -cliok "ban obj.http.X-None == x"
-vinyl v1 -expect MAIN.bans_lurker_tested == 1
-vinyl v1 -cliok "ban req.url == /none"
+vcache v1 -cliok "ban obj.http.X-None == x"
+vcache v1 -expect MAIN.bans_lurker_tested == 1
+vcache v1 -cliok "ban req.url == /none"
 
 # The lookup waits in its event, under the objhead lock, for 2 s.
 client c1 {
 	txreq -url "/o"
 	rxresp
 	expect resp.body == "o-1"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 } -run
 
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.c_meta_update == 1
-vinyl v1 -expect HOGAN.hogan.c_persist_fail == 0
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_meta_update == 1
+vcache v1 -expect HOGAN.hogan.c_persist_fail == 0
 # The placeholder and the obj.http ban are retired once /o has left them.
-vinyl v1 -expect MAIN.bans == 1
+vcache v1 -expect MAIN.bans == 1
 
-vinyl v1 -stop
-vinyl v1 -start
-vinyl v1 -expect HOGAN.hogan.c_restored == 1
-vinyl v1 -expect HOGAN.hogan.c_restore_skip == 0
+vcache v1 -stop
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.c_restored == 1
+vcache v1 -expect HOGAN.hogan.c_restore_skip == 0
 
 client c1 {
 	txreq -url "/o"
 	rxresp
 	expect resp.body == "o-1"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 } -run

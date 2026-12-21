@@ -5,7 +5,7 @@ server s1 {
 	txresp -hdr "Vary: X-Variant" -body "a"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-p feature=+no_coredump" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M" \
@@ -28,7 +28,7 @@ client c1 {
 	expect resp.body == "a"
 } -run
 
-vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -expect HOGAN.hogan.c_persist == 1
 
 client c1 {
 	txreq -url "/a" -hdr "X-Variant: x" -hdr "X-Panic: 1"
@@ -36,7 +36,7 @@ client c1 {
 } -run
 
 delay 0.5
-vinyl v1 -cliexpect "Hogan = 0x[0-9a-f]+ .id=[0-9]+, flags=0x801d, qstate=3, vxid=1002, len=1, vary_ref=[1-9][0-9]*, state=" "panic.show"
-vinyl v1 -cliexpect "Simple = 0x" "panic.show"
-vinyl v1 -cliok "panic.clear"
-vinyl v1 -expectexit 0x40
+vcache v1 -cliexpect "Hogan = 0x[0-9a-f]+ .id=[0-9]+, flags=0x801d, qstate=3, vxid=1002, len=1, vary_ref=[1-9][0-9]*, state=" "panic.show"
+vcache v1 -cliexpect "Simple = 0x" "panic.show"
+vcache v1 -cliok "panic.clear"
+vcache v1 -expectexit 0x40

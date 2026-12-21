@@ -26,7 +26,7 @@ server s2 -repeat 2 {
 	txresp -bodylen 614400
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan1.db,1M,test_read_fail=1" \
 	-vcl+backend {
@@ -57,57 +57,57 @@ client c1 {
 	rxresp
 	expect resp.body == "bbbb"
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist == 2
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 2
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 
 client cp1 {
 	txreq -url "/push1"
 	rxresp
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist == 3
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 3
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 client cp2 {
 	txreq -url "/push2"
 	rxresp
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist == 4
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.g_stub == 3
+vcache v1 -expect HOGAN.hogan.c_persist == 4
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.g_stub == 3
 
 client c2 {
 	txreq -url "/a"
 	rxresp
 	expect resp.status == 200
 	expect resp.http.X-Restarts == "1"
-	expect resp.http.X-Vinyl !~ " "
+	expect resp.http.${vcache_header} !~ " "
 	expect resp.body == "aaaa again"
 
 	txreq -url "/a"
 	rxresp
 	expect resp.status == 200
 	expect resp.http.X-Restarts == "0"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.body == "aaaa again"
 
 	txreq -url "/b"
 	rxresp
 	expect resp.status == 200
 	expect resp.http.X-Restarts == "0"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.body == "bbbb"
 } -run
 
 server s1 -wait
-vinyl v1 -expect HOGAN.hogan.c_reload_fail == 1
-vinyl v1 -expect HOGAN.hogan.c_placeholder == 1
-vinyl v1 -expect MAIN.backend_req == 5
-vinyl v1 -expect HOGAN.hogan.c_fail == 0
-vinyl v1 -stop
+vcache v1 -expect HOGAN.hogan.c_reload_fail == 1
+vcache v1 -expect HOGAN.hogan.c_placeholder == 1
+vcache v1 -expect MAIN.backend_req == 5
+vcache v1 -expect HOGAN.hogan.c_fail == 0
+vcache v1 -stop
 
 server s1 -start
 server s2 -start
 
-vinyl v2 -jail "-jnone" \
+vcache v2 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan2.db,1M,tags=X-Cache-Tags,test_read_fail=1" \
 	-vcl+backend {
@@ -134,20 +134,20 @@ vinyl v2 -jail "-jnone" \
 } -start
 
 client c1 -connect ${v2_sock} -run
-vinyl v2 -expect HOGAN.hogan.c_persist == 2
-vinyl v2 -expect HOGAN.hogan.g_queue_items == 0
+vcache v2 -expect HOGAN.hogan.c_persist == 2
+vcache v2 -expect HOGAN.hogan.g_queue_items == 0
 client cp1 -connect ${v2_sock} -run
-vinyl v2 -expect HOGAN.hogan.c_persist == 3
-vinyl v2 -expect HOGAN.hogan.g_queue_items == 0
+vcache v2 -expect HOGAN.hogan.c_persist == 3
+vcache v2 -expect HOGAN.hogan.g_queue_items == 0
 client cp2 -connect ${v2_sock} -run
-vinyl v2 -expect HOGAN.hogan.c_persist == 4
-vinyl v2 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v2 -expect HOGAN.hogan.g_stub == 3
+vcache v2 -expect HOGAN.hogan.c_persist == 4
+vcache v2 -expect HOGAN.hogan.g_queue_items == 0
+vcache v2 -expect HOGAN.hogan.g_stub == 3
 
 client c2 -connect ${v2_sock} -run
 
 server s1 -wait
-vinyl v2 -expect HOGAN.hogan.c_reload_fail == 1
-vinyl v2 -expect HOGAN.hogan.c_placeholder == 1
-vinyl v2 -expect MAIN.backend_req == 5
-vinyl v2 -expect HOGAN.hogan.c_fail == 0
+vcache v2 -expect HOGAN.hogan.c_reload_fail == 1
+vcache v2 -expect HOGAN.hogan.c_placeholder == 1
+vcache v2 -expect MAIN.backend_req == 5
+vcache v2 -expect HOGAN.hogan.c_fail == 0

@@ -10,7 +10,7 @@ server s1 {
 	txresp -hdr "X-Cache-Tags: foo, site" -body "a-1"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags" \
 	-vcl+backend {
@@ -57,10 +57,10 @@ client c3 {
 	rxresp
 	expect resp.status == 200
 } -run
-vinyl v1 -expect HOGAN.hogan.c_delete == 0
+vcache v1 -expect HOGAN.hogan.c_delete == 0
 
 client c2 -wait
-vinyl v1 -expect HOGAN.hogan.c_delete == 1
+vcache v1 -expect HOGAN.hogan.c_delete == 1
 
 server s1 -wait
-vinyl v1 -vsc HOGAN.*
+vcache v1 -vsc HOGAN.*

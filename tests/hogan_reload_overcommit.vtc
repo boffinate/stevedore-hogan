@@ -23,7 +23,7 @@ server s1 {
 	txresp -hdr "X-Obj: c" -bodylen 1000
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M,linger=1000000" \
 	-vcl+backend {
@@ -41,7 +41,7 @@ client c1 {
 } -run
 
 # A's body can only be dropped once its batch is on disk.
-vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -expect HOGAN.hogan.c_persist == 1
 
 # Back to back, inside B's linger.
 client c2 {
@@ -56,22 +56,22 @@ client c2 {
 	expect resp.status == 200
 	expect resp.bodylen == 614400
 	expect resp.http.X-Obj == "a"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 } -run
 
-vinyl v1 -vsc HOGAN.*
-vinyl v1 -expect HOGAN.hogan.c_evict == 1
-vinyl v1 -expect HOGAN.hogan.c_reload == 1
-vinyl v1 -expect HOGAN.hogan.c_reload_fail == 0
-vinyl v1 -expect HOGAN.hogan.c_overcommit == 1
-vinyl v1 -expect HOGAN.hogan.c_fail == 0
-vinyl v1 -expect HOGAN.hogan.g_overcommit_bytes > 0
-vinyl v1 -expect HOGAN.hogan.g_bytes > 1048576
-vinyl v1 -expect HOGAN.hogan.g_space == 0
+vcache v1 -vsc HOGAN.*
+vcache v1 -expect HOGAN.hogan.c_evict == 1
+vcache v1 -expect HOGAN.hogan.c_reload == 1
+vcache v1 -expect HOGAN.hogan.c_reload_fail == 0
+vcache v1 -expect HOGAN.hogan.c_overcommit == 1
+vcache v1 -expect HOGAN.hogan.c_fail == 0
+vcache v1 -expect HOGAN.hogan.g_overcommit_bytes > 0
+vcache v1 -expect HOGAN.hogan.g_bytes > 1048576
+vcache v1 -expect HOGAN.hogan.g_space == 0
 
 # Nothing pays the overshoot back in the background: the next allocation
 # does, by dropping A's body again once it is idle.
-vinyl v1 -expect HOGAN.hogan.c_persist == 2
+vcache v1 -expect HOGAN.hogan.c_persist == 2
 
 client c3 {
 	txreq -url "/c"
@@ -82,12 +82,12 @@ client c3 {
 } -run
 
 server s1 -wait
-vinyl v1 -vsc HOGAN.*
-vinyl v1 -expect HOGAN.hogan.c_evict == 2
-vinyl v1 -expect HOGAN.hogan.g_overcommit_bytes == 0
-vinyl v1 -expect HOGAN.hogan.g_bytes <= 1048576
-vinyl v1 -expect HOGAN.hogan.g_space <= 1048576
-vinyl v1 -expect HOGAN.hogan.c_overcommit == 1
-vinyl v1 -expect HOGAN.hogan.c_fail == 0
-vinyl v1 -expect MAIN.n_lru_nuked == 0
-vinyl v1 -expect MAIN.backend_req == 3
+vcache v1 -vsc HOGAN.*
+vcache v1 -expect HOGAN.hogan.c_evict == 2
+vcache v1 -expect HOGAN.hogan.g_overcommit_bytes == 0
+vcache v1 -expect HOGAN.hogan.g_bytes <= 1048576
+vcache v1 -expect HOGAN.hogan.g_space <= 1048576
+vcache v1 -expect HOGAN.hogan.c_overcommit == 1
+vcache v1 -expect HOGAN.hogan.c_fail == 0
+vcache v1 -expect MAIN.n_lru_nuked == 0
+vcache v1 -expect MAIN.backend_req == 3

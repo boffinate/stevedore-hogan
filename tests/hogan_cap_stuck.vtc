@@ -34,29 +34,29 @@ shell {
 	EOV
 }
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,4M,disk=64M,memtable=512K,queue=512K" \
 	-vcl {
 	backend none none;
 } -start
-vinyl v1 -cliok "vcl.load fill ${tmpdir}/fill.vcl"
-vinyl v1 -cliok "vcl.use fill"
-vinyl v1 -cliok "param.set vsl_mask none"
+vcache v1 -cliok "vcl.load fill ${tmpdir}/fill.vcl"
+vcache v1 -cliok "vcl.use fill"
+vcache v1 -cliok "param.set vsl_mask none"
 
 shell -exit 0 -expect " 0 errors" {
 	HOGAN_SETTLE="${v1_name} 1" python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} p 0 99 200000 miss
 }
-vinyl v1 -expect HOGAN.hogan.c_persist == 100
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.c_disk_full == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 100
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_disk_full == 0
 
 # A file sized from the gauges, read after the scans have caught up, takes
 # the directory 4 MB past the line.
 shell {
 	cat > ${tmpdir}/fill.sh <<-'EOS'
 	name=$1 file=$2
-	set -- $(vinylstat -n $name -1 -f HOGAN.hogan.g_disk_bytes \
+	set -- $(${vcache_stat} -n $name -1 -f HOGAN.hogan.g_disk_bytes \
 	    -f HOGAN.hogan.g_disk_reserve |
 	    awk '{ v[$1] = $2 } END { print v["HOGAN.hogan.g_disk_bytes"],
 		v["HOGAN.hogan.g_disk_reserve"] }')
@@ -65,7 +65,7 @@ shell {
 	head -c $f /dev/urandom > $file
 	EOS
 	cat > ${tmpdir}/stats.sh <<-'EOS'
-	vinylstat -n $1 -1 -f HOGAN.hogan.c_persist \
+	${vcache_stat} -n $1 -1 -f HOGAN.hogan.c_persist \
 	    -f HOGAN.hogan.c_disk_full -f HOGAN.hogan.c_cap_nuke_stuck \
 	    -f HOGAN.hogan.g_disk_bytes -f HOGAN.hogan.g_disk_compact_gap |
 	    awk '{ v[$1] = $2 } END { print v["HOGAN.hogan.c_persist"],
@@ -136,7 +136,7 @@ shell {
 	echo "refused $a0 then $2, stuck nukes $n0 then $3, gap $5"
 	test "$2" -eq $((a0 + 3)) && test "$3" -eq "$n0"
 }
-vinyl v1 -expect MAIN.fetch_failed == 0
-vinyl v1 -expect HOGAN.hogan.c_write_fail == 0
+vcache v1 -expect MAIN.fetch_failed == 0
+vcache v1 -expect HOGAN.hogan.c_write_fail == 0
 
 shell {kill $(cat ${tmpdir}/origin.pid)}

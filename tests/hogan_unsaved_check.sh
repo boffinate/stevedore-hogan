@@ -1,5 +1,5 @@
 #!/bin/sh
-# Usage: hogan_unsaved_check.sh <vinyl instance name> [wait]
+# Usage: hogan_unsaved_check.sh <cache instance name> [wait]
 #
 # Every admission during a save stop or shutdown, and every later transition
 # to unsaved storage (c_unsaved_at_end), has an outcome. A resumed object's
@@ -13,7 +13,7 @@ name=$1
 mode=${2:-}
 i=0
 while :; do
-	set -- $(vinylstat -n "$name" -1 -f 'HOGAN.hogan.*unsaved*' \
+	set -- $("${HOGAN_VCACHE_STAT:-vinylstat}" -n "$name" -1 -f 'HOGAN.hogan.*unsaved*' \
 	    -f HOGAN.hogan.c_disk_full | awk '{ v[$1] = $2 } END {
 		p = "HOGAN.hogan."
 		n = v[p "c_disk_full"] + v[p "c_unsaved_at_end"]
@@ -29,7 +29,7 @@ while :; do
 	i=$((i + 1))
 	if [ $i -ge 300 ]; then
 		echo "unsaved: $1 objects, $2 outcomes, bytes $3"
-		vinylstat -n "$name" -1 -f 'HOGAN.hogan.*unsaved*' \
+		"${HOGAN_VCACHE_STAT:-vinylstat}" -n "$name" -1 -f 'HOGAN.hogan.*unsaved*' \
 		    -f HOGAN.hogan.c_disk_full -f HOGAN.hogan.c_late_disk_full \
 		    -f HOGAN.hogan.c_late_too_big
 		exit 1

@@ -7,7 +7,7 @@ vtest "hogan: tag_filter= option validation, disabled filter, and forced collisi
 
 shell {
 	check() {
-		if out=$(timeout 20 vinyld -F -n ${tmpdir}/bad -a 127.0.0.1:0 \
+		if out=$(timeout 20 ${vcache_daemon} -F -n ${tmpdir}/bad -a 127.0.0.1:0 \
 		    -b none -E ${libhogan} \
 		    -s "hogan=hogan,${tmpdir}/bad.db,16M,$1" 2>&1); then
 			echo "accepted: $1" >&2
@@ -42,7 +42,7 @@ server s1 {
 	txresp -hdr "X-Cache-Tags: victim" -body "p-v2"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/h1.db,16M,tags=X-Cache-Tags,tag_filter=0" \
 	-vcl+backend {
@@ -85,21 +85,21 @@ client c1 {
 	expect resp.body == "p-v2"
 } -run
 
-vinyl v1 -expect HOGAN.hogan.g_tag_filter_bytes == 0
-vinyl v1 -expect HOGAN.hogan.c_tag_filter_skip == 0
-vinyl v1 -expect HOGAN.hogan.c_tag_gen_lookup > 0
-vinyl v1 -expect HOGAN.hogan.c_persist == 4
+vcache v1 -expect HOGAN.hogan.g_tag_filter_bytes == 0
+vcache v1 -expect HOGAN.hogan.c_tag_filter_skip == 0
+vcache v1 -expect HOGAN.hogan.c_tag_gen_lookup > 0
+vcache v1 -expect HOGAN.hogan.c_persist == 4
 server s1 -wait
 
-vinyl v1 -stop
+vcache v1 -stop
 server s1 {
 	rxreq
 	expect req.url == "/q"
 	txresp -hdr "X-Cache-Tags: victim2" -body "q-v2"
 } -start
-vinyl v1 -start
-vinyl v1 -expect HOGAN.hogan.g_tag_filter_bytes == 0
-vinyl v1 -expect HOGAN.hogan.c_restored == 2
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.g_tag_filter_bytes == 0
+vcache v1 -expect HOGAN.hogan.c_restored == 2
 
 client c1_after {
 	txreq -url "/w"
@@ -113,7 +113,7 @@ client c1_after {
 	expect resp.body == "q-v2"
 } -run
 server s1 -wait
-vinyl v1 -stop
+vcache v1 -stop
 
 # 2. tag_filter=24 (3 partitions * 1 bucket = 24 bytes): every tag collides.
 server s1 {
@@ -131,7 +131,7 @@ server s1 {
 	txresp -hdr "X-Cache-Tags: victim" -body "p-v2"
 } -start
 
-vinyl v2 -jail "-jnone" \
+vcache v2 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/h2.db,16M,tags=X-Cache-Tags,tag_filter=24" \
 	-vcl+backend {
@@ -174,21 +174,21 @@ client c2 -connect ${v2_sock} {
 	expect resp.body == "p-v2"
 } -run
 
-vinyl v2 -expect HOGAN.hogan.g_tag_filter_bytes == 24
-vinyl v2 -expect HOGAN.hogan.c_tag_filter_skip == 0
-vinyl v2 -expect HOGAN.hogan.c_tag_gen_lookup > 0
-vinyl v2 -expect HOGAN.hogan.c_persist == 4
+vcache v2 -expect HOGAN.hogan.g_tag_filter_bytes == 24
+vcache v2 -expect HOGAN.hogan.c_tag_filter_skip == 0
+vcache v2 -expect HOGAN.hogan.c_tag_gen_lookup > 0
+vcache v2 -expect HOGAN.hogan.c_persist == 4
 server s1 -wait
 
-vinyl v2 -stop
+vcache v2 -stop
 server s1 {
 	rxreq
 	expect req.url == "/q"
 	txresp -hdr "X-Cache-Tags: victim2" -body "q-v2"
 } -start
-vinyl v2 -start
-vinyl v2 -expect HOGAN.hogan.g_tag_filter_bytes == 24
-vinyl v2 -expect HOGAN.hogan.c_restored == 2
+vcache v2 -start
+vcache v2 -expect HOGAN.hogan.g_tag_filter_bytes == 24
+vcache v2 -expect HOGAN.hogan.c_restored == 2
 
 client c2_after -connect ${v2_sock} {
 	txreq -url "/w"

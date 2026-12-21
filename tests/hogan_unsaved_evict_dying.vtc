@@ -16,7 +16,7 @@ server s1 -repeat 31 {
 	txresp -bodylen 200000
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-p shortlived=1" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,4M,disk=64M,memtable=512K,queue=512K,test_free_delay=3000000" \
@@ -38,12 +38,12 @@ vinyl v1 -jail "-jnone" \
 		set beresp.http.X-Obj = bereq.url;
 	}
 } -start
-vinyl v1 -cliok "param.set vsl_mask none"
+vcache v1 -cliok "param.set vsl_mask none"
 
 shell {
 	head -c 58720256 /dev/urandom > ${tmpdir}/hogan.db/filler
 	for i in $(seq 100); do
-		b=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes |
+		b=$(${vcache_stat} -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes |
 		    awk '{print $2}')
 		test "$b" -gt 60000000 && exit 0
 		sleep 0.1
@@ -58,10 +58,10 @@ shell -exit 0 -expect " 0 errors" {
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} u 1 15 200000 miss
 }
-vinyl v1 -expect HOGAN.hogan.c_unsaved_kept == 16
+vcache v1 -expect HOGAN.hogan.c_unsaved_kept == 16
 
 # The expiry thread is now in /b1's free.
-vinyl v1 -expect MAIN.n_expired == 1
+vcache v1 -expect MAIN.n_expired == 1
 
 shell {
 	python3 -I -c 'import http.client, sys
@@ -76,13 +76,13 @@ for i in range(1, 16):
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} v 1 15 200000 miss
 }
-vinyl v1 -expect HOGAN.hogan.c_unsaved_evict_dead >= 8
-vinyl v1 -expect HOGAN.hogan.c_unsaved_evict == 0
-vinyl v1 -expect HOGAN.hogan.c_unsaved_transient == 0
-vinyl v1 -expect HOGAN.hogan.c_unsaved_fail == 0
-vinyl v1 -expect HOGAN.hogan.c_fail == 0
-vinyl v1 -expect SMA.Transient.c_req == 0
-vinyl v1 -expect MAIN.fetch_failed == 0
-vinyl v1 -expect MAIN.n_lru_nuked == 0
-vinyl v1 -expect MAIN.backend_req == 31
+vcache v1 -expect HOGAN.hogan.c_unsaved_evict_dead >= 8
+vcache v1 -expect HOGAN.hogan.c_unsaved_evict == 0
+vcache v1 -expect HOGAN.hogan.c_unsaved_transient == 0
+vcache v1 -expect HOGAN.hogan.c_unsaved_fail == 0
+vcache v1 -expect HOGAN.hogan.c_fail == 0
+vcache v1 -expect SMA.Transient.c_req == 0
+vcache v1 -expect MAIN.fetch_failed == 0
+vcache v1 -expect MAIN.n_lru_nuked == 0
+vcache v1 -expect MAIN.backend_req == 31
 shell {sh ${testdir}/hogan_unsaved_check.sh ${v1_name}}

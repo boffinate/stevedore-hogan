@@ -12,7 +12,7 @@ server s1 {
 	txresp -hdr "X-Cache-Tags: m01" -body "many-v2"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags" \
 	-vcl+backend {
@@ -40,8 +40,8 @@ client c1 {
 	expect resp.body == "many-v1"
 } -run
 
-vinyl v1 -expect HOGAN.hogan.c_tag_save == 2
-vinyl v1 -expect HOGAN.hogan.g_tag_pending_bytes == 0
+vcache v1 -expect HOGAN.hogan.c_tag_save == 2
+vcache v1 -expect HOGAN.hogan.g_tag_pending_bytes == 0
 
 # Unrelated purge pushes both objects below tag_gen_high, yet resident digests
 # answer all hits without reading cf_fixed.
@@ -61,9 +61,9 @@ client c2 {
 	expect resp.body == "many-v1"
 } -run
 
-vinyl v1 -expect HOGAN.hogan.c_tag_stale_read == 0
-vinyl v1 -expect HOGAN.hogan.c_tag_stale_read_resident == 0
-vinyl v1 -expect HOGAN.hogan.c_tag_stale_resident == 3
+vcache v1 -expect HOGAN.hogan.c_tag_stale_read == 0
+vcache v1 -expect HOGAN.hogan.c_tag_stale_read_resident == 0
+vcache v1 -expect HOGAN.hogan.c_tag_stale_resident == 3
 
 # Purging one of the >16 tags invalidates /many immediately via resident digests.
 client c3 {
@@ -76,36 +76,36 @@ client c3 {
 	expect resp.body == "many-v2"
 } -run
 
-vinyl v1 -expect HOGAN.hogan.c_tag_save == 3
-vinyl v1 -expect HOGAN.hogan.g_tag_pending_bytes == 0
-vinyl v1 -expect HOGAN.hogan.c_tag_stale_read == 0
-vinyl v1 -expect HOGAN.hogan.c_tag_stale_resident == 4
+vcache v1 -expect HOGAN.hogan.c_tag_save == 3
+vcache v1 -expect HOGAN.hogan.g_tag_pending_bytes == 0
+vcache v1 -expect HOGAN.hogan.c_tag_stale_read == 0
+vcache v1 -expect HOGAN.hogan.c_tag_stale_resident == 4
 
 # Clean restart restores stubs (g_bytes == 0). First hit on /small reads
 # cf_fixed as a stub and reloads body; second hit warms resident digests once;
 # third hit answers from resident digests with no further cf_fixed read.
-vinyl v1 -stop
-vinyl v1 -start
-vinyl v1 -expect HOGAN.hogan.g_loaded == 1
-vinyl v1 -expect HOGAN.hogan.c_restored == 2
-vinyl v1 -expect HOGAN.hogan.g_bytes == 0
+vcache v1 -stop
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.g_loaded == 1
+vcache v1 -expect HOGAN.hogan.c_restored == 2
+vcache v1 -expect HOGAN.hogan.g_bytes == 0
 
 client c4 {
 	txreq -url "/small"
 	rxresp
 	expect resp.body == "small-v1"
 } -run
-vinyl v1 -expect HOGAN.hogan.c_tag_stale_read_stub == 1
-vinyl v1 -expect HOGAN.hogan.c_tag_stale_read_resident == 0
-vinyl v1 -expect HOGAN.hogan.c_tag_stale_resident == 0
+vcache v1 -expect HOGAN.hogan.c_tag_stale_read_stub == 1
+vcache v1 -expect HOGAN.hogan.c_tag_stale_read_resident == 0
+vcache v1 -expect HOGAN.hogan.c_tag_stale_resident == 0
 
 client c5 {
 	txreq -url "/small"
 	rxresp
 	expect resp.body == "small-v1"
 } -run
-vinyl v1 -expect HOGAN.hogan.c_tag_stale_read_resident == 1
-vinyl v1 -expect HOGAN.hogan.c_tag_stale_resident == 0
+vcache v1 -expect HOGAN.hogan.c_tag_stale_read_resident == 1
+vcache v1 -expect HOGAN.hogan.c_tag_stale_resident == 0
 
 client c6 {
 	txreq -url "/small"
@@ -115,8 +115,8 @@ client c6 {
 	rxresp
 	expect resp.body == "small-v1"
 } -run
-vinyl v1 -expect HOGAN.hogan.c_tag_stale_read_resident == 1
-vinyl v1 -expect HOGAN.hogan.c_tag_stale_resident == 2
+vcache v1 -expect HOGAN.hogan.c_tag_stale_read_resident == 1
+vcache v1 -expect HOGAN.hogan.c_tag_stale_resident == 2
 
 server s1 -wait
-vinyl v1 -expect MAIN.backend_req == 0
+vcache v1 -expect MAIN.backend_req == 0

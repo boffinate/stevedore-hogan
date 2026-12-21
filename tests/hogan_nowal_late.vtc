@@ -17,7 +17,7 @@ server s1 {
 	txresp -hdr "X-Gen: 1" -body "keep-1"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M" \
 	-vcl+backend {
@@ -47,8 +47,8 @@ client c1 {
 	expect resp.body == "keep-1"
 } -run
 server s1 -wait
-vinyl v1 -expect HOGAN.hogan.c_persist == 2
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 2
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 
 client c2 {
 	txreq -url "/big" -hdr "X-Hold: 1"
@@ -65,10 +65,10 @@ client c3 {
 	expect resp.status == 200
 } -run
 # Held by c2's request: not freed, so no delete yet.
-vinyl v1 -expect MAIN.n_object == 2
-vinyl v1 -expect HOGAN.hogan.c_delete == 0
+vcache v1 -expect MAIN.n_object == 2
+vcache v1 -expect HOGAN.hogan.c_delete == 0
 
-vinyl v1 -stop
+vcache v1 -stop
 client c2 -wait
 shell {test ! -e ${tmpdir}/hogan.db/hogan.open}
 shell {
@@ -84,22 +84,22 @@ server s1 {
 	txresp -hdr "X-Gen: 2" -bodylen 100001
 } -start
 
-vinyl v1 -start
-vinyl v1 -expect HOGAN.hogan.g_loaded == 1
-vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 0
-vinyl v1 -expect HOGAN.hogan.c_restored == 1
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.g_loaded == 1
+vcache v1 -expect HOGAN.hogan.g_unclean_wipe == 0
+vcache v1 -expect HOGAN.hogan.c_restored == 1
 
 client c1 {
 	txreq -url "/keep"
 	rxresp
 	expect resp.http.X-Gen == "1"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	txreq -url "/big"
 	rxresp
 	expect resp.http.X-Gen == "2"
 	expect resp.bodylen == 100001
 } -run
 server s1 -wait
-vinyl v1 -expect MAIN.backend_req == 1
+vcache v1 -expect MAIN.backend_req == 1
 
-vinyl v1 -vsc HOGAN.*
+vcache v1 -vsc HOGAN.*

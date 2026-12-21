@@ -33,7 +33,7 @@ server s1 {
 	txresp -hdr "X-Cache-Tags: drop" -body "fresh"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M,queue=1M,tags=X-Cache-Tags,test_reaper_delay=50" \
 	-vcl+backend {
@@ -65,66 +65,66 @@ client c1 {
 	rxresp
 	expect resp.bodylen == 262144
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist == 1
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 
 client c1 {
 	txreq -url "/b"
 	rxresp
 	expect resp.bodylen == 262144
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist == 2
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 2
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 
 client c1 {
 	txreq -url "/c"
 	rxresp
 	expect resp.bodylen == 262144
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist == 3
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 3
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 
 client c1 {
 	txreq -url "/d"
 	rxresp
 	expect resp.bodylen == 262144
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist == 4
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 4
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 
 client c1 {
 	txreq -url "/e"
 	rxresp
 	expect resp.bodylen == 262144
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist == 5
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 5
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 
 client c1 {
 	txreq -url "/f"
 	rxresp
 	expect resp.bodylen == 262144
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist == 6
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 6
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 
 client c1 {
 	txreq -url "/g"
 	rxresp
 	expect resp.bodylen == 262144
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist == 7
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 7
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 
 client c1 {
 	txreq -url "/h"
 	rxresp
 	expect resp.bodylen == 262144
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist == 8
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 8
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 
-vinyl v1 -expect HOGAN.hogan.c_attr_evict > 0
+vcache v1 -expect HOGAN.hogan.c_attr_evict > 0
 
 # Hold a hit past the freshness check so a lazy lookup cannot claim /a.
 client c5 {
@@ -183,7 +183,7 @@ client c3 {
 	}
 } -start
 
-vinyl v1 -expect HOGAN.hogan.c_attr_reload > 0
+vcache v1 -expect HOGAN.hogan.c_attr_reload > 0
 
 client c4 {
 	txreq -req PURGE -hdr "X-Purge-Tag: drop"
@@ -191,11 +191,11 @@ client c4 {
 	expect resp.status == 200
 } -run
 
-vinyl v1 -expect HOGAN.hogan.c_reaper_killed == 2
+vcache v1 -expect HOGAN.hogan.c_reaper_killed == 2
 
 barrier b2 sync
 client c5 -wait
-vinyl v1 -expect HOGAN.hogan.c_delete == 2
+vcache v1 -expect HOGAN.hogan.c_delete == 2
 
 client c2 -wait
 client c3 -wait
@@ -210,4 +210,4 @@ client c1 {
 } -run
 
 server s1 -wait
-vinyl v1 -expect MAIN.backend_req == 9
+vcache v1 -expect MAIN.backend_req == 9

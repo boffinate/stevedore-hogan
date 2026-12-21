@@ -17,7 +17,7 @@ server s1 {
 	txresp -hdr "X-Gen: 1" -body "c-1"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,test_ban_fail=${tmpdir}/banfail" \
 	-arg "-pban_lurker_sleep=0.01" \
@@ -38,38 +38,38 @@ client c1 {
 } -run
 
 server s1 -wait
-vinyl v1 -expect HOGAN.hogan.c_persist == 3
-vinyl v1 -stop
+vcache v1 -expect HOGAN.hogan.c_persist == 3
+vcache v1 -stop
 
 shell {touch ${tmpdir}/banfail}
-vinyl v1 -start
-vinyl v1 -expect HOGAN.hogan.c_ban_fail == 1
-vinyl v1 -expect HOGAN.hogan.c_restored == 3
-vinyl v1 -expect HOGAN.hogan.c_restore_newest == 3
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.c_meta_update == 3
-vinyl v1 -expect HOGAN.hogan.c_ban_export >= 1
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.c_ban_fail == 1
+vcache v1 -expect HOGAN.hogan.c_restored == 3
+vcache v1 -expect HOGAN.hogan.c_restore_newest == 3
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_meta_update == 3
+vcache v1 -expect HOGAN.hogan.c_ban_export >= 1
 shell {rm ${tmpdir}/banfail}
-vinyl v1 -stop
+vcache v1 -stop
 
-vinyl v1 -start
-vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 0
-vinyl v1 -expect HOGAN.hogan.c_restored == 3
-vinyl v1 -expect HOGAN.hogan.c_restore_skip == 0
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.g_unclean_wipe == 0
+vcache v1 -expect HOGAN.hogan.c_restored == 3
+vcache v1 -expect HOGAN.hogan.c_restore_skip == 0
 
 client c1 {
 	txreq -url "/a"
 	rxresp
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.body == "a-1"
 	txreq -url "/b"
 	rxresp
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.body == "b-1"
 	txreq -url "/c"
 	rxresp
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.body == "c-1"
 } -run
 
-vinyl v1 -expect MAIN.backend_req == 0
+vcache v1 -expect MAIN.backend_req == 0

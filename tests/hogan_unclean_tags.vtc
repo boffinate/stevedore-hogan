@@ -9,7 +9,7 @@ server s1 {
 	txresp -hdr "X-Cache-Tags: foo" -body "old"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags" \
 	-vcl+backend {
@@ -33,8 +33,8 @@ client c1 {
 	expect resp.body == "old"
 } -run
 server s1 -wait
-vinyl v1 -expect HOGAN.hogan.c_persist == 1
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 client cpurge {
 	txreq -url "/invalidate"
 	rxresp
@@ -42,16 +42,16 @@ client cpurge {
 } -run
 
 shell {kill -9 $(pgrep -P ${v1_pid})}
-vinyl v1 -wait-stopped
+vcache v1 -wait-stopped
 server s1 {
 	rxreq
 	expect req.url == "/a"
 	txresp -hdr "X-Cache-Tags: foo" -body "new"
 } -start
-vinyl v1 -start
-vinyl v1 -expect HOGAN.hogan.g_loaded == 1
-vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 1
-vinyl v1 -expect HOGAN.hogan.c_restored == 0
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.g_loaded == 1
+vcache v1 -expect HOGAN.hogan.g_unclean_wipe == 1
+vcache v1 -expect HOGAN.hogan.c_restored == 0
 client c1 {
 	txreq -url "/a"
 	rxresp
@@ -64,6 +64,6 @@ client c1 {
 	expect resp.body == "new"
 } -run
 server s1 -wait
-vinyl v1 -expect MAIN.backend_req == 1
-vinyl v1 -vsc HOGAN.*
-vinyl v1 -expectexit 0x40
+vcache v1 -expect MAIN.backend_req == 1
+vcache v1 -vsc HOGAN.*
+vcache v1 -expectexit 0x40

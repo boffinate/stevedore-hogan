@@ -25,7 +25,7 @@ server s1 -repeat 12 {
 	txresp -bodylen 1000
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Tags" \
 	-vcl+backend {
@@ -60,20 +60,20 @@ shell -exit 0 -expect " 0 errors" {
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} u 2 3 1000 miss
 }
-vinyl v1 -expect HOGAN.hogan.c_persist == 12
-vinyl v1 -expect HOGAN.hogan.c_tag_save == 8
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 12
+vcache v1 -expect HOGAN.hogan.c_tag_save == 8
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 client c1 {
 	txreq -url "/invalidate" -hdr "X-Tag: broad"
 	rxresp
 	expect resp.status == 200
 } -run
-vinyl v1 -expect HOGAN.hogan.c_tag_purge_complete == 1
-vinyl v1 -stop
+vcache v1 -expect HOGAN.hogan.c_tag_purge_complete == 1
+vcache v1 -stop
 shell {test ! -f ${tmpdir}/hogan.db/hogan.open}
 shell {cp -a ${tmpdir}/hogan.db ${tmpdir}/hogan3.db}
 
-vinyl v2 -jail "-jnone" \
+vcache v2 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Tags,objects=4" \
 	-vcl+backend {
@@ -84,15 +84,15 @@ vinyl v2 -jail "-jnone" \
 	sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
 	sub vcl_backend_response { set beresp.ttl = 1h; }
 } -start
-vinyl v2 -expect HOGAN.hogan.g_unclean_wipe == 0
-vinyl v2 -expect HOGAN.hogan.c_restored == 4
-vinyl v2 -expect HOGAN.hogan.c_restore_skip == 8
-vinyl v2 -expect HOGAN.hogan.c_restore_capped == 0
+vcache v2 -expect HOGAN.hogan.g_unclean_wipe == 0
+vcache v2 -expect HOGAN.hogan.c_restored == 4
+vcache v2 -expect HOGAN.hogan.c_restore_skip == 8
+vcache v2 -expect HOGAN.hogan.c_restore_capped == 0
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v2_addr} ${v2_port} u 0 3 1000 hit
 }
-vinyl v2 -expect MAIN.backend_req == 0
-vinyl v2 -stop
+vcache v2 -expect MAIN.backend_req == 0
+vcache v2 -stop
 
 server s1 -repeat 1 {
 	rxreq
@@ -100,7 +100,7 @@ server s1 -repeat 1 {
 	txresp -bodylen 1000
 } -start
 
-vinyl v3 -jail "-jnone" \
+vcache v3 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan3.db,16M,tags=X-Tags,objects=3" \
 	-vcl+backend {
@@ -114,25 +114,25 @@ vinyl v3 -jail "-jnone" \
 		set beresp.http.X-Obj = bereq.url;
 	}
 } -start
-vinyl v3 -expect HOGAN.hogan.g_unclean_wipe == 0
-vinyl v3 -expect HOGAN.hogan.c_restored == 3
-vinyl v3 -expect HOGAN.hogan.c_restore_skip == 8
-vinyl v3 -expect HOGAN.hogan.c_restore_capped == 1
+vcache v3 -expect HOGAN.hogan.g_unclean_wipe == 0
+vcache v3 -expect HOGAN.hogan.c_restored == 3
+vcache v3 -expect HOGAN.hogan.c_restore_skip == 8
+vcache v3 -expect HOGAN.hogan.c_restore_capped == 1
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v3_addr} ${v3_port} u 1 3 1000 hit
 }
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v3_addr} ${v3_port} u 0 0 1000 miss
 }
-vinyl v3 -expect MAIN.backend_req == 1
-vinyl v3 -stop
+vcache v3 -expect MAIN.backend_req == 1
+vcache v3 -stop
 
 server s1 -repeat 46 {
 	rxreq
 	txresp -bodylen 900000
 } -start
 
-vinyl v4 -jail "-jnone" \
+vcache v4 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan4.db,16M,tags=X-Tags" \
 	-vcl+backend {
@@ -164,17 +164,17 @@ shell -exit 0 -expect " 0 errors" {
 shell -exit 0 -expect " 0 errors" {
 	HOGAN_SETTLE="${v4_name} 1" python3 -I ${testdir}/hogan_get.py ${v4_addr} ${v4_port} t 0 37 900000 miss
 }
-vinyl v4 -expect HOGAN.hogan.c_persist == 46
-vinyl v4 -expect HOGAN.hogan.g_queue_items == 0
+vcache v4 -expect HOGAN.hogan.c_persist == 46
+vcache v4 -expect HOGAN.hogan.g_queue_items == 0
 client c4 -connect ${v4_sock} {
 	txreq -url "/invalidate" -hdr "X-Tag: broad"
 	rxresp
 	expect resp.status == 200
 } -run
-vinyl v4 -expect HOGAN.hogan.c_tag_purge_complete == 1
-vinyl v4 -stop
+vcache v4 -expect HOGAN.hogan.c_tag_purge_complete == 1
+vcache v4 -stop
 
-vinyl v5 -jail "-jnone" \
+vcache v5 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan4.db,16M,tags=X-Tags,disk=66M,memtable=64K,queue=1M" \
 	-vcl+backend {
@@ -185,11 +185,11 @@ vinyl v5 -jail "-jnone" \
 	sub vcl_backend_fetch { hogan.begin_fetch("hogan"); }
 	sub vcl_backend_response { set beresp.ttl = 1h; }
 } -start
-vinyl v5 -expect HOGAN.hogan.g_unclean_wipe == 0
-vinyl v5 -expect HOGAN.hogan.c_restored == 8
-vinyl v5 -expect HOGAN.hogan.c_restore_skip == 38
-vinyl v5 -expect HOGAN.hogan.c_restore_capped == 0
+vcache v5 -expect HOGAN.hogan.g_unclean_wipe == 0
+vcache v5 -expect HOGAN.hogan.c_restored == 8
+vcache v5 -expect HOGAN.hogan.c_restore_skip == 38
+vcache v5 -expect HOGAN.hogan.c_restore_capped == 0
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v5_addr} ${v5_port} r 0 7 900000 hit
 }
-vinyl v5 -expect MAIN.backend_req == 0
+vcache v5 -expect MAIN.backend_req == 0

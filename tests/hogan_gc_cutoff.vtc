@@ -14,25 +14,25 @@ vtest "hogan: gc_cutoff= and its default, in g_gc_cutoff and in RocksDB's option
 # with min_blob= above 0, memtable=0 or blob_gc=0; a disk= larger than the
 # filesystem has room for; and a negative objects=.
 
-vinyl v1 -jail "-jnone" -arg "-E${libhogan}" \
+vcache v1 -jail "-jnone" -arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/h1,16M" -vcl { backend none none; } -start
-vinyl v1 -expect HOGAN.hogan.g_gc_cutoff == 250
+vcache v1 -expect HOGAN.hogan.g_gc_cutoff == 250
 
-vinyl v2 -jail "-jnone" -arg "-E${libhogan}" \
+vcache v2 -jail "-jnone" -arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/h2,16M,disk=4G" -vcl { backend none none; } -start
-vinyl v2 -expect HOGAN.hogan.g_gc_cutoff == 31
+vcache v2 -expect HOGAN.hogan.g_gc_cutoff == 31
 
-vinyl v3 -jail "-jnone" -arg "-E${libhogan}" \
+vcache v3 -jail "-jnone" -arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/h3,16M,disk=4G,gc_cutoff=0.02" -vcl { backend none none; } -start
-vinyl v3 -expect HOGAN.hogan.g_gc_cutoff == 20
+vcache v3 -expect HOGAN.hogan.g_gc_cutoff == 20
 
-vinyl v4 -jail "-jnone" -arg "-E${libhogan}" \
+vcache v4 -jail "-jnone" -arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/h4,16M,disk=1100M" -vcl { backend none none; } -start
-vinyl v4 -expect HOGAN.hogan.g_gc_cutoff == 100
+vcache v4 -expect HOGAN.hogan.g_gc_cutoff == 100
 
-vinyl v5 -jail "-jnone" -arg "-E${libhogan}" \
+vcache v5 -jail "-jnone" -arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/h5,16M,blob_gc=0" -vcl { backend none none; } -start
-vinyl v5 -expect HOGAN.hogan.g_gc_cutoff == 0
+vcache v5 -expect HOGAN.hogan.g_gc_cutoff == 0
 
 shell {
 	cutoff() {
@@ -48,41 +48,41 @@ shell {
 }
 
 shell -err -expect "gc_cutoff= needs blob_gc=1" {
-	exec timeout 20 vinyld -F -n ${tmpdir}/v6 -a 127.0.0.1:0 -b none \
+	exec timeout 20 ${vcache_daemon} -F -n ${tmpdir}/v6 -a 127.0.0.1:0 -b none \
 	    -E ${libhogan} -s hogan=hogan,${tmpdir}/h6,16M,blob_gc=0,gc_cutoff=0.1
 }
 
 shell -err -expect "The smallest disk= these settings allow is" {
-	exec timeout 20 vinyld -F -n ${tmpdir}/v7 -a 127.0.0.1:0 -b none \
+	exec timeout 20 ${vcache_daemon} -F -n ${tmpdir}/v7 -a 127.0.0.1:0 -b none \
 	    -E ${libhogan} -s hogan=hogan,${tmpdir}/h7,16M,disk=256M
 }
 
 shell -err -expect "is too high for any disk=" {
-	exec timeout 20 vinyld -F -n ${tmpdir}/v8 -a 127.0.0.1:0 -b none \
+	exec timeout 20 ${vcache_daemon} -F -n ${tmpdir}/v8 -a 127.0.0.1:0 -b none \
 	    -E ${libhogan} -s hogan=hogan,${tmpdir}/h8,16M,disk=4G,gc_cutoff=0.9
 }
 
 shell -err -expect "disk= needs min_blob=0" {
-	exec timeout 20 vinyld -F -n ${tmpdir}/v9 -a 127.0.0.1:0 -b none \
+	exec timeout 20 ${vcache_daemon} -F -n ${tmpdir}/v9 -a 127.0.0.1:0 -b none \
 	    -E ${libhogan} -s hogan=hogan,${tmpdir}/h9,16M,disk=4G,min_blob=4096
 }
 
 shell -err -expect "disk= needs a memtable= above 0" {
-	exec timeout 20 vinyld -F -n ${tmpdir}/v10 -a 127.0.0.1:0 -b none \
+	exec timeout 20 ${vcache_daemon} -F -n ${tmpdir}/v10 -a 127.0.0.1:0 -b none \
 	    -E ${libhogan} -s hogan=hogan,${tmpdir}/h10,16M,disk=4G,memtable=0
 }
 
 shell -err -expect "disk= needs blob_gc=1" {
-	exec timeout 20 vinyld -F -n ${tmpdir}/v12 -a 127.0.0.1:0 -b none \
+	exec timeout 20 ${vcache_daemon} -F -n ${tmpdir}/v12 -a 127.0.0.1:0 -b none \
 	    -E ${libhogan} -s hogan=hogan,${tmpdir}/h12,16M,disk=4G,blob_gc=0
 }
 
 shell -err -expect "is more than the filesystem of" {
-	exec timeout 20 vinyld -F -n ${tmpdir}/v13 -a 127.0.0.1:0 -b none \
+	exec timeout 20 ${vcache_daemon} -F -n ${tmpdir}/v13 -a 127.0.0.1:0 -b none \
 	    -E ${libhogan} -s hogan=hogan,${tmpdir}/h13,16M,disk=4096T
 }
 
 shell -err -expect "objects must be a count from 1" {
-	exec timeout 20 vinyld -F -n ${tmpdir}/v11 -a 127.0.0.1:0 -b none \
+	exec timeout 20 ${vcache_daemon} -F -n ${tmpdir}/v11 -a 127.0.0.1:0 -b none \
 	    -E ${libhogan} -s hogan=hogan,${tmpdir}/h11,16M,objects=-1
 }

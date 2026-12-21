@@ -15,7 +15,7 @@ server s1 {
 	txresp -hdr "X-Cache-Tags: keep" -body "live"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_reaper_delay=1000,test_reaper_pending_cap=2" \
 	-vcl+backend {
@@ -51,9 +51,9 @@ client c1 {
 } -run
 
 server s1 -wait
-vinyl v1 -expect HOGAN.hogan.c_persist == 4
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.g_objects == 4
+vcache v1 -expect HOGAN.hogan.c_persist == 4
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.g_objects == 4
 
 client c1 {
 	txreq -req PURGE -url "/" -hdr "X-Purge-Tag: t1"
@@ -67,10 +67,10 @@ client c1 {
 	expect resp.status == 200
 } -run
 
-vinyl v1 -expect HOGAN.hogan.c_reaper_overflow >= 1
-vinyl v1 -expect HOGAN.hogan.c_reaper_pass >= 1
-vinyl v1 -expect HOGAN.hogan.c_reaper_killed == 3
-vinyl v1 -expect HOGAN.hogan.g_objects == 1
+vcache v1 -expect HOGAN.hogan.c_reaper_overflow >= 1
+vcache v1 -expect HOGAN.hogan.c_reaper_pass >= 1
+vcache v1 -expect HOGAN.hogan.c_reaper_killed == 3
+vcache v1 -expect HOGAN.hogan.g_objects == 1
 
 client c1 {
 	txreq -url "/live"
@@ -78,4 +78,4 @@ client c1 {
 	expect resp.body == "live"
 } -run
 
-vinyl v1 -expect MAIN.backend_req == 4
+vcache v1 -expect MAIN.backend_req == 4

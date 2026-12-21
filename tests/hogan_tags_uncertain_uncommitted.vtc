@@ -16,7 +16,7 @@ server s1 {
 	txresp -body "untagged"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_tag_gen_ambiguous=${tmpdir}/ambiguous" \
 	-vcl+backend {
@@ -45,9 +45,9 @@ vinyl v1 -jail "-jnone" \
 		}
 	} -start
 
-vinyl v1 -cliok "param.set auto_restart on"
-vinyl v1 -expect MGT.child_start == 1
-shell {vinyladm -n ${v1_name} pid > ${tmpdir}/pid.before}
+vcache v1 -cliok "param.set auto_restart on"
+vcache v1 -expect MGT.child_start == 1
+shell {${vcache_adm} -n ${v1_name} pid > ${tmpdir}/pid.before}
 
 client cfill {
 	txreq -url "/a"
@@ -77,7 +77,7 @@ client cpurge {
 	rxresp
 	expect resp.status == 503
 } -run
-vinyl v1 -expect HOGAN.hogan.g_tag_uncertain == 1
+vcache v1 -expect HOGAN.hogan.g_tag_uncertain == 1
 client cready {
 	txreq -url "/ready"
 	rxresp
@@ -88,9 +88,9 @@ barrier b_release sync
 client ctag -wait
 client cplain -wait
 server s1 -wait
-vinyl v1 -expect HOGAN.hogan.c_tag_stale_uncertain > 0
+vcache v1 -expect HOGAN.hogan.c_tag_stale_uncertain > 0
 
-vinyl v1 -expect HOGAN.hogan.g_tag_history_entries == 0
+vcache v1 -expect HOGAN.hogan.g_tag_history_entries == 0
 
 client crepeat {
 	txreq -req PURGE -url "/a"
@@ -106,15 +106,15 @@ client crepeat {
 	rxresp
 	expect resp.status == 503
 } -run
-vinyl v1 -expect HOGAN.hogan.c_tag_purge_fail == 3
-vinyl v1 -expect HOGAN.hogan.c_tag_purge_complete == 0
-vinyl v1 -expect HOGAN.hogan.c_tag_purge_refused == 0
-vinyl v1 -expect HOGAN.hogan.g_unclean == 1
-vinyl v1 -expect MGT.child_start == 1
-vinyl v1 -cliexpect "Child in state running" "status"
-shell {vinyladm -n ${v1_name} pid > ${tmpdir}/pid.after; cmp ${tmpdir}/pid.before ${tmpdir}/pid.after}
+vcache v1 -expect HOGAN.hogan.c_tag_purge_fail == 3
+vcache v1 -expect HOGAN.hogan.c_tag_purge_complete == 0
+vcache v1 -expect HOGAN.hogan.c_tag_purge_refused == 0
+vcache v1 -expect HOGAN.hogan.g_unclean == 1
+vcache v1 -expect MGT.child_start == 1
+vcache v1 -cliexpect "Child in state running" "status"
+shell {${vcache_adm} -n ${v1_name} pid > ${tmpdir}/pid.after; cmp ${tmpdir}/pid.before ${tmpdir}/pid.after}
 shell {
-	vinylstat -n ${v1_name} -1 -f 'HOGAN.hogan.*' > ${tmpdir}/native.stats
+	${vcache_stat} -n ${v1_name} -1 -f 'HOGAN.hogan.*' > ${tmpdir}/native.stats
 	cat ${tmpdir}/native.stats
 	awk '$1 == "HOGAN.hogan.g_tag_uncertain" && $2 == 1 {u=1} $1 == "HOGAN.hogan.g_unclean" && $2 == 1 {c=1} END {exit !(u && c)}' ${tmpdir}/native.stats
 }

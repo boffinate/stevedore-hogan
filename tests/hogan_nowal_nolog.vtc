@@ -14,7 +14,7 @@ server s1 {
 	txresp -bodylen 300000
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,test_restore_unclean=1" \
 	-vcl+backend {
@@ -30,18 +30,18 @@ client c1 {
 	rxresp
 } -run
 server s1 -wait
-vinyl v1 -expect HOGAN.hogan.c_persist == 2
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 2
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 
 shell {kill -9 $(pgrep -P ${v1_pid})}
-vinyl v1 -wait-stopped
+vcache v1 -wait-stopped
 shell {test -f ${tmpdir}/hogan.db/hogan.open}
 
-vinyl v1 -start
-vinyl v1 -expect HOGAN.hogan.g_loaded == 1
-vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 0
-vinyl v1 -expect HOGAN.hogan.c_restored == 0
-vinyl v1 -expect HOGAN.hogan.c_restore_skip == 0
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.g_loaded == 1
+vcache v1 -expect HOGAN.hogan.g_unclean_wipe == 0
+vcache v1 -expect HOGAN.hogan.c_restored == 0
+vcache v1 -expect HOGAN.hogan.c_restore_skip == 0
 
-vinyl v1 -vsc HOGAN.*
-vinyl v1 -expectexit 0x40
+vcache v1 -vsc HOGAN.*
+vcache v1 -expectexit 0x40

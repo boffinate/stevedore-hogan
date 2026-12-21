@@ -9,7 +9,7 @@ server s1 {
 	txresp -hdr "X-Cache-Tags: t1" -body "old"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_reaper_delay=50" \
 	-vcl+backend {
@@ -44,8 +44,8 @@ client c1 {
 
 server s1 -wait
 
-vinyl v1 -expect HOGAN.hogan.c_persist == 1
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 
 client c2 {
 	txreq -url "/a" -hdr "X-Hold: 1"
@@ -61,12 +61,12 @@ client c3 {
 	expect resp.status == 200
 } -run
 
-vinyl v1 -expect HOGAN.hogan.c_reaper_pass >= 1
-vinyl v1 -expect HOGAN.hogan.c_reaper_killed == 1
-vinyl v1 -expect HOGAN.hogan.c_delete == 0
+vcache v1 -expect HOGAN.hogan.c_reaper_pass >= 1
+vcache v1 -expect HOGAN.hogan.c_reaper_killed == 1
+vcache v1 -expect HOGAN.hogan.c_delete == 0
 
 barrier b2 sync
 client c2 -wait
 
-vinyl v1 -expect HOGAN.hogan.c_delete == 1
-vinyl v1 -expect HOGAN.hogan.g_objects == 0
+vcache v1 -expect HOGAN.hogan.c_delete == 1
+vcache v1 -expect HOGAN.hogan.g_objects == 0

@@ -15,7 +15,7 @@ server s1 -repeat 40 {
 	txresp -bodylen 1000
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,objects=10" \
 	-vcl+backend {
@@ -28,54 +28,54 @@ vinyl v1 -jail "-jnone" \
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} o 0 29 1000 miss
 }
-vinyl v1 -expect HOGAN.hogan.g_objects == 10
-vinyl v1 -expect HOGAN.hogan.c_cap_nuke_objects == 20
-vinyl v1 -expect HOGAN.hogan.c_cap_nuke_disk == 0
-vinyl v1 -expect HOGAN.hogan.c_cap_over == 0
-vinyl v1 -expect MAIN.n_lru_nuked == 20
-vinyl v1 -expect HOGAN.hogan.g_nuked_pending == 0
-vinyl v1 -expect MAIN.n_object == 10
-vinyl v1 -expect HOGAN.hogan.c_persist == 30
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.g_objects == 10
+vcache v1 -expect HOGAN.hogan.c_cap_nuke_objects == 20
+vcache v1 -expect HOGAN.hogan.c_cap_nuke_disk == 0
+vcache v1 -expect HOGAN.hogan.c_cap_over == 0
+vcache v1 -expect MAIN.n_lru_nuked == 20
+vcache v1 -expect HOGAN.hogan.g_nuked_pending == 0
+vcache v1 -expect MAIN.n_object == 10
+vcache v1 -expect HOGAN.hogan.c_persist == 30
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 # The nuked objects' records are deleted.
-vinyl v1 -expect HOGAN.hogan.c_delete == 20
+vcache v1 -expect HOGAN.hogan.c_delete == 20
 
 # The ten newest are still there.
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} o 20 29 1000 hit
 }
-vinyl v1 -expect HOGAN.hogan.g_cap_over_objects == 0
+vcache v1 -expect HOGAN.hogan.g_cap_over_objects == 0
 
 # Nothing can be nuked.
-vinyl v1 -cliok "param.set nuke_limit 0"
+vcache v1 -cliok "param.set nuke_limit 0"
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} n 0 3 1000 miss
 }
-vinyl v1 -expect HOGAN.hogan.c_cap_over == 4
-vinyl v1 -expect HOGAN.hogan.g_objects == 14
-vinyl v1 -expect HOGAN.hogan.g_cap_over_objects == 4
-vinyl v1 -expect HOGAN.hogan.c_cap_nuke_objects == 20
+vcache v1 -expect HOGAN.hogan.c_cap_over == 4
+vcache v1 -expect HOGAN.hogan.g_objects == 14
+vcache v1 -expect HOGAN.hogan.g_cap_over_objects == 4
+vcache v1 -expect HOGAN.hogan.c_cap_nuke_objects == 20
 
 # No new objects: the overshoot stays and does not grow.
 delay 2
-vinyl v1 -expect HOGAN.hogan.g_cap_over_objects == 4
-vinyl v1 -expect HOGAN.hogan.g_objects == 14
+vcache v1 -expect HOGAN.hogan.g_cap_over_objects == 4
+vcache v1 -expect HOGAN.hogan.g_objects == 14
 
 # Hits create nothing, so they nuke nothing.
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} n 0 3 1000 hit
 }
-vinyl v1 -expect HOGAN.hogan.g_objects == 14
+vcache v1 -expect HOGAN.hogan.g_objects == 14
 
 # One new object makes room for itself and the four over the cap.
-vinyl v1 -cliok "param.set nuke_limit 50"
+vcache v1 -cliok "param.set nuke_limit 50"
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_get.py ${v1_addr} ${v1_port} m 0 0 1000 miss
 }
-vinyl v1 -expect HOGAN.hogan.c_cap_nuke_objects == 25
-vinyl v1 -expect HOGAN.hogan.g_objects == 10
-vinyl v1 -expect HOGAN.hogan.g_cap_over_objects == 0
-vinyl v1 -expect HOGAN.hogan.c_cap_over == 4
-vinyl v1 -expect HOGAN.hogan.g_nuked_pending == 0
-vinyl v1 -expect MAIN.n_object == 10
-vinyl v1 -expect HOGAN.hogan.c_fail == 0
+vcache v1 -expect HOGAN.hogan.c_cap_nuke_objects == 25
+vcache v1 -expect HOGAN.hogan.g_objects == 10
+vcache v1 -expect HOGAN.hogan.g_cap_over_objects == 0
+vcache v1 -expect HOGAN.hogan.c_cap_over == 4
+vcache v1 -expect HOGAN.hogan.g_nuked_pending == 0
+vcache v1 -expect MAIN.n_object == 10
+vcache v1 -expect HOGAN.hogan.c_fail == 0

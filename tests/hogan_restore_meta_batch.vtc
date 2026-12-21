@@ -64,18 +64,18 @@ shell {
 	EOP
 }
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,64M,test_write_gate=${tmpdir}/wgate,test_load_gate=${tmpdir}/lgate" \
 	-vcl {
 	backend none none;
 } -start
 # An empty store: nothing to restore, and c_restored stays 0.
-vinyl v1 -expect HOGAN.hogan.g_loaded == 1
-vinyl v1 -expect HOGAN.hogan.c_restored == 0
-vinyl v1 -cliok "vcl.load fill ${tmpdir}/fill.vcl"
-vinyl v1 -cliok "vcl.use fill"
-vinyl v1 -cliok "param.set vsl_mask none"
+vcache v1 -expect HOGAN.hogan.g_loaded == 1
+vcache v1 -expect HOGAN.hogan.c_restored == 0
+vcache v1 -cliok "vcl.load fill ${tmpdir}/fill.vcl"
+vcache v1 -cliok "vcl.use fill"
+vcache v1 -cliok "param.set vsl_mask none"
 
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_churn.py ${v1_addr} ${v1_port} \
@@ -83,7 +83,7 @@ shell -exit 0 -expect " 0 errors" {
 }
 shell {sh ${testdir}/hogan_stat.sh ${v1_name} c_persist $(cat ${tmpdir}/n)}
 
-vinyl v1 -stop
+vcache v1 -stop
 shell {touch ${tmpdir}/lgate ${tmpdir}/wgate}
 shell {
 	(
@@ -92,14 +92,14 @@ shell {
 			    break
 			sleep 0.1
 		done
-		vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_queue_items \
+		${vcache_stat} -n ${v1_name} -1 -f HOGAN.hogan.g_queue_items \
 		    -f HOGAN.hogan.c_meta_update -f HOGAN.hogan.g_loaded |
 		    awk '{print $1, $2}' > ${tmpdir}/during
 		rm ${tmpdir}/lgate
 	) </dev/null >/dev/null 2>&1 &
 }
-vinyl v1 -start
-vinyl v1 -cliok "param.set vsl_mask none"
+vcache v1 -start
+vcache v1 -cliok "param.set vsl_mask none"
 
 # While the loader held, the writer held its first update and nothing
 # else was queued.
@@ -107,7 +107,7 @@ shell -expect "HOGAN.hogan.g_queue_items 1" {cat ${tmpdir}/during}
 shell -expect "HOGAN.hogan.c_meta_update 0" {cat ${tmpdir}/during}
 shell -expect "HOGAN.hogan.g_loaded 0" {cat ${tmpdir}/during}
 
-vinyl v1 -expect HOGAN.hogan.g_loaded == 1
+vcache v1 -expect HOGAN.hogan.g_loaded == 1
 shell {sh ${testdir}/hogan_stat.sh ${v1_name} c_restored $(cat ${tmpdir}/n)}
 # The held update, the 2M - 1 behind it and the ban list.
 shell {sh ${testdir}/hogan_stat.sh ${v1_name} g_queue_items $(($(cat ${tmpdir}/n) + 1))}
@@ -116,14 +116,14 @@ shell -exit 0 {python3 -I ${tmpdir}/get.py ${v1_addr} ${v1_port} s 300}
 shell {sh ${testdir}/hogan_stat.sh ${v1_name} g_queue_items $(($(cat ${tmpdir}/n) + 301))}
 
 shell {
-	vinylstat -n ${v1_name} -1 -f HOGAN.hogan.c_batch |
+	${vcache_stat} -n ${v1_name} -1 -f HOGAN.hogan.c_batch |
 	    awk '{print $2}' > ${tmpdir}/batches
 }
 shell {rm ${tmpdir}/wgate}
 
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.c_persist == 300
-vinyl v1 -expect HOGAN.hogan.c_persist_fail == 0
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 300
+vcache v1 -expect HOGAN.hogan.c_persist_fail == 0
 shell {sh ${testdir}/hogan_stat.sh ${v1_name} c_meta_update $(cat ${tmpdir}/n)}
 shell {
 	b=$(cat ${tmpdir}/b)

@@ -43,7 +43,7 @@ server s1 {
 	txresp -body "keep-1"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M" \
 	-arg "-sTransient=hogan,${tmpdir}/transient.db,16M" \
@@ -106,7 +106,7 @@ client c1 {
 	expect resp.body == "short-1"
 	txreq -url "/short"
 	rxresp
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.body == "short-1"
 
 	txreq -url "/keep"
@@ -114,27 +114,27 @@ client c1 {
 	expect resp.body == "keep-1"
 	txreq -url "/keep"
 	rxresp
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.body == "keep-1"
 } -run
 
 server s1 -wait
-vinyl v1 -vsc HOGAN.*
-vinyl v1 -expect MAIN.cache_hitmiss == 1
-vinyl v1 -expect MAIN.cache_hitpass == 1
-vinyl v1 -expect MAIN.cache_hit == 2
-vinyl v1 -expect MAIN.backend_req == 9
+vcache v1 -vsc HOGAN.*
+vcache v1 -expect MAIN.cache_hitmiss == 1
+vcache v1 -expect MAIN.cache_hitpass == 1
+vcache v1 -expect MAIN.cache_hit == 2
+vcache v1 -expect MAIN.backend_req == 9
 # Everything but /keep went through the Transient hogan.
-vinyl v1 -expect HOGAN.Transient.c_req >= 8
-vinyl v1 -expect HOGAN.Transient.c_fail == 0
-vinyl v1 -expect HOGAN.Transient.c_persist == 1
-vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -expect HOGAN.Transient.c_req >= 8
+vcache v1 -expect HOGAN.Transient.c_fail == 0
+vcache v1 -expect HOGAN.Transient.c_persist == 1
+vcache v1 -expect HOGAN.hogan.c_persist == 1
 
 # The short-lived object expires and is deleted; the hit-for-miss and
 # hit-for-pass objects are freed by a ban without any delete.
-vinyl v1 -expect MAIN.n_expired >= 1
-vinyl v1 -expect HOGAN.Transient.c_delete == 1
-vinyl v1 -cliok "ban req.url ~ ^/hf"
+vcache v1 -expect MAIN.n_expired >= 1
+vcache v1 -expect HOGAN.Transient.c_delete == 1
+vcache v1 -cliok "ban req.url ~ ^/hf"
 
 server s1 {
 	rxreq
@@ -148,5 +148,5 @@ client c1 {
 	expect resp.body == "hfm-3"
 } -run
 
-vinyl v1 -expect HOGAN.Transient.c_delete == 1
-vinyl v1 -expect HOGAN.Transient.c_persist == 1
+vcache v1 -expect HOGAN.Transient.c_delete == 1
+vcache v1 -expect HOGAN.Transient.c_persist == 1

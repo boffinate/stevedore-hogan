@@ -19,7 +19,7 @@ server s1 {
 	txresp -hdr "X-Gen: 1" -body "b-1"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M" \
 	-arg "-pban_lurker_sleep=0.01" \
@@ -38,10 +38,10 @@ client c1 {
 } -run
 
 server s1 -wait
-vinyl v1 -expect HOGAN.hogan.c_persist == 2
-vinyl v1 -cliok "ban req.url == /b"
+vcache v1 -expect HOGAN.hogan.c_persist == 2
+vcache v1 -cliok "ban req.url == /b"
 
-vinyl v1 -stop
+vcache v1 -stop
 
 server s1 {
 	rxreq
@@ -49,18 +49,18 @@ server s1 {
 	txresp -hdr "X-Gen: 2" -body "b-2"
 } -start
 
-vinyl v1 -start
-vinyl v1 -expect HOGAN.hogan.c_restored == 2
-vinyl v1 -expect HOGAN.hogan.c_restore_newest == 0
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.c_meta_update == 0
-vinyl v1 -cliok "ban.list"
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.c_restored == 2
+vcache v1 -expect HOGAN.hogan.c_restore_newest == 0
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_meta_update == 0
+vcache v1 -cliok "ban.list"
 
 client c1 {
 	txreq -url "/a"
 	rxresp
 	expect resp.http.X-Gen == "1"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	txreq -url "/b"
 	rxresp
 	expect resp.http.X-Gen == "2"
@@ -68,19 +68,19 @@ client c1 {
 } -run
 
 server s1 -wait
-vinyl v1 -expect MAIN.bans_obj_killed == 1
+vcache v1 -expect MAIN.bans_obj_killed == 1
 # /a's lookup moved it past the ban, which writes its record.
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.c_meta_update == 1
-vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_meta_update == 1
+vcache v1 -expect HOGAN.hogan.c_persist == 1
 # The old /b is freed by the expiry thread, and with it its record.
-vinyl v1 -expect HOGAN.hogan.c_delete == 1
+vcache v1 -expect HOGAN.hogan.c_delete == 1
 
-vinyl v1 -cliok "ban req.url == /a"
-vinyl v1 -cliok "ban req.url == /a"
-vinyl v1 -cliok "ban.list"
+vcache v1 -cliok "ban req.url == /a"
+vcache v1 -cliok "ban req.url == /a"
+vcache v1 -cliok "ban.list"
 
-vinyl v1 -stop
+vcache v1 -stop
 
 server s1 {
 	rxreq
@@ -88,10 +88,10 @@ server s1 {
 	txresp -hdr "X-Gen: 2" -body "a-2"
 } -start
 
-vinyl v1 -start
-vinyl v1 -expect HOGAN.hogan.c_restored == 2
-vinyl v1 -expect HOGAN.hogan.c_restore_newest == 0
-vinyl v1 -cliok "ban.list"
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.c_restored == 2
+vcache v1 -expect HOGAN.hogan.c_restore_newest == 0
+vcache v1 -cliok "ban.list"
 
 client c1 {
 	txreq -url "/a"
@@ -101,10 +101,10 @@ client c1 {
 	txreq -url "/b"
 	rxresp
 	expect resp.http.X-Gen == "2"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 } -run
 
 server s1 -wait
-vinyl v1 -expect MAIN.bans_obj_killed == 1
+vcache v1 -expect MAIN.bans_obj_killed == 1
 
-vinyl v1 -vsc HOGAN.*
+vcache v1 -vsc HOGAN.*

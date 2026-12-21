@@ -30,7 +30,7 @@ server s1 {
 	txresp -status 304 -nolen
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-sA=hogan,${tmpdir}/a.db,16M,tags=X-Cache-Tags" \
 	-arg "-sB=hogan,${tmpdir}/b.db,16M" \
@@ -96,6 +96,6 @@ client cother {
 } -run
 
 server s1 -wait
-vinyl v1 -expect HOGAN.A.c_tag_reject > 0
-vinyl v1 -expect MAIN.backend_req == 5
-vinyl v1 -vsc HOGAN.*
+vcache v1 -expect HOGAN.A.c_tag_reject > 0
+vcache v1 -expect MAIN.backend_req == 5
+vcache v1 -vsc HOGAN.*

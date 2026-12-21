@@ -1,6 +1,6 @@
 # Hogan
 
-Hogan is a persistent storage backend (a *stevedore*) for [Vinyl Cache](https://vinyl-cache.org/). It keeps hot responses in RAM and saves everything else to RocksDB on disk, making it ideal for ecommerce stores and large websites with millions of pages.
+Hogan is a persistent storage backend (a *stevedore*) for [Vinyl Cache](https://vinyl-cache.org/) and [Varnish Cache](https://www.varnish.org/) 9.1. It keeps hot responses in RAM and saves everything else to RocksDB on disk, making it ideal for ecommerce stores and large websites with millions of pages.
 
 ## Why Hogan?
 
@@ -32,7 +32,7 @@ Vinyl keeps a hash table of cached URLs in RAM, and Hogan attaches a small stub 
 
 ### 1. Build
 
-Prebuilt packages are not published yet; build `libhogan.so` and `libvmod_hogan.so` inside Docker. Because Vinyl does not install its internal storage headers or check extension versions at load time, you must build Hogan against the exact Vinyl source version that will load it, and pin your Vinyl package version so unattended upgrades do not load an ABI-mismatched library.
+Prebuilt packages are not published yet; build `libhogan.so` and `libvmod_hogan.so` inside Docker. Because neither engine installs its internal storage headers or checks stevedore extension versions at load time, you must build Hogan against the exact engine source version that will load it, and pin your engine package version so unattended upgrades do not load an ABI-mismatched library.
 
 To build and test against packaged Debian 13 Vinyl:
 
@@ -41,6 +41,8 @@ HOGAN_DEBUG=0 scripts/docker-test-packaged.sh
 ```
 
 See [Building and installing](docs/building.md) to stage and copy the libraries into `/opt/hogan`, build from a Vinyl source tree, and install runtime dependencies.
+
+The source harness also tests Varnish with `HOGAN_ENGINE=varnish scripts/docker-test.sh`. It uses the same fixtures and VCL hooks through the common VCache interface. Examples below use Vinyl commands; use `varnishd` in place of `vinyld` for Varnish.
 
 ### 2. Run
 

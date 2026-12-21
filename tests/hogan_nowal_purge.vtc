@@ -18,7 +18,7 @@ server s1 {
 	txresp -hdr "X-Cache-Tags: bar" -hdr "X-Gen: 1" -body "k-1"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,linger=1000000" \
 	-vcl+backend {
@@ -53,8 +53,8 @@ client c1 {
 	expect resp.body == "k-1"
 } -run
 server s1 -wait
-vinyl v1 -expect HOGAN.hogan.c_persist == 3
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 3
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 
 client c1 {
 	txreq -url "/invalidate"
@@ -64,12 +64,12 @@ client c1 {
 	rxresp
 	expect resp.status == 200
 } -run
-vinyl v1 -expect HOGAN.hogan.c_tag_purge_complete == 1
+vcache v1 -expect HOGAN.hogan.c_tag_purge_complete == 1
 # The PURGE's delete is queued, not written.
-vinyl v1 -expect MAIN.n_object == 2
-vinyl v1 -expect HOGAN.hogan.c_delete == 0
+vcache v1 -expect MAIN.n_object == 2
+vcache v1 -expect HOGAN.hogan.c_delete == 0
 
-vinyl v1 -stop
+vcache v1 -stop
 shell {test ! -e ${tmpdir}/hogan.db/hogan.open}
 
 server s1 {
@@ -81,10 +81,10 @@ server s1 {
 	txresp -hdr "X-Gen: 2" -body "p-2"
 } -start
 
-vinyl v1 -start
-vinyl v1 -expect HOGAN.hogan.g_loaded == 1
-vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 0
-vinyl v1 -expect HOGAN.hogan.g_tag_history_entries == 1
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.g_loaded == 1
+vcache v1 -expect HOGAN.hogan.g_unclean_wipe == 0
+vcache v1 -expect HOGAN.hogan.g_tag_history_entries == 1
 
 client c1 {
 	txreq -url "/t"
@@ -98,10 +98,10 @@ client c1 {
 	txreq -url "/k"
 	rxresp
 	expect resp.http.X-Gen == "1"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.body == "k-1"
 } -run
 server s1 -wait
-vinyl v1 -expect MAIN.backend_req == 2
+vcache v1 -expect MAIN.backend_req == 2
 
-vinyl v1 -vsc HOGAN.*
+vcache v1 -vsc HOGAN.*

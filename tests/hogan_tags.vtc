@@ -16,7 +16,7 @@ server s1 {
 	txresp -hdr "X-Cache-Tags: foo" -hdr "X-Generation: a-2" -body "a-2"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags" \
 	-vcl+backend {
@@ -72,5 +72,5 @@ client c1 {
 } -run
 
 server s1 -wait
-vinyl v1 -expect MAIN.backend_req == 3
-vinyl v1 -vsc HOGAN.*
+vcache v1 -expect MAIN.backend_req == 3
+vcache v1 -vsc HOGAN.*

@@ -22,7 +22,7 @@ server s1 {
 	txresp -hdr "X-Cache-Tags: victim" -body "p-v2"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags" \
 	-vcl+backend {
@@ -88,19 +88,19 @@ client c2 {
 	expect resp.body == "p-v2"
 } -run
 
-vinyl v1 -expect HOGAN.hogan.c_persist == 4
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -expect HOGAN.hogan.c_tag_gen_lookup > 0
-vinyl v1 -expect HOGAN.hogan.c_tag_filter_skip > 0
-vinyl v1 -expect HOGAN.hogan.g_tag_filter_bytes == 33554432
-vinyl v1 -expect HOGAN.hogan.c_tag_gen_read_fail == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 4
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_tag_gen_lookup > 0
+vcache v1 -expect HOGAN.hogan.c_tag_filter_skip > 0
+vcache v1 -expect HOGAN.hogan.g_tag_filter_bytes == 33554432
+vcache v1 -expect HOGAN.hogan.c_tag_gen_read_fail == 0
 server s1 -wait
 
-vinyl v1 -stop
-vinyl v1 -start
-vinyl v1 -expect HOGAN.hogan.c_restored == 2
-vinyl v1 -expect HOGAN.hogan.g_tag_filter_bytes == 33554432
-vinyl v1 -expect HOGAN.hogan.g_tag_history_entries == 26
+vcache v1 -stop
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.c_restored == 2
+vcache v1 -expect HOGAN.hogan.g_tag_filter_bytes == 33554432
+vcache v1 -expect HOGAN.hogan.g_tag_history_entries == 26
 
 server s1 {
 	rxreq

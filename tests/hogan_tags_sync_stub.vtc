@@ -13,7 +13,7 @@ server s1 {
     txresp -hdr "X-Cache-Tags: bar" -body "other"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
     -arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags,test_tag_gen_gate=${tmpdir}/gate" \
     -vcl+backend {
@@ -38,28 +38,28 @@ client cfill {
     rxresp
     expect resp.body == "other"
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist == 2
-vinyl v1 -expect HOGAN.hogan.c_tag_save == 2
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 2
+vcache v1 -expect HOGAN.hogan.c_tag_save == 2
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 server s1 -wait
-vinyl v1 -stop
+vcache v1 -stop
 server s1 {
     rxreq
     expect req.url == "/target"
     txresp -hdr "X-Cache-Tags: foo" -body "target-new"
 } -start
-vinyl v1 -start
+vcache v1 -start
 
 # The DB contains only the two tagged objects. Restoration gives each a
 # live stub without fetching either body or consuming a stale read.
-vinyl v1 -expect HOGAN.hogan.c_restored == 2
-vinyl v1 -expect HOGAN.hogan.g_stub == 2
+vcache v1 -expect HOGAN.hogan.c_restored == 2
+vcache v1 -expect HOGAN.hogan.g_stub == 2
 client cseed {
     txreq -req PURGE -hdr "X-Purge-Tag: unused"
     rxresp
     expect resp.status == 200
 } -run
-vinyl v1 -expect HOGAN.hogan.c_tag_stale_read == 0
+vcache v1 -expect HOGAN.hogan.c_tag_stale_read == 0
 
 shell {touch ${tmpdir}/gate; mkfifo ${tmpdir}/gate.held}
 client cpurge {
@@ -139,8 +139,8 @@ with socket.socket(socket.AF_UNIX) as connection:
 PYTHON
 }
 shell {if test -e ${tmpdir}/hits-blocked; then echo HOGAN_SYNC_READER_BLOCKED; exit 1; fi}
-vinyl v1 -expect HOGAN.hogan.c_tag_stale_read_stub == 2
-vinyl v1 -expect MAIN.backend_req == 1
+vcache v1 -expect HOGAN.hogan.c_tag_stale_read_stub == 2
+vcache v1 -expect MAIN.backend_req == 1
 shell {rm ${tmpdir}/gate}
 client cpurge -wait
 
@@ -153,5 +153,5 @@ client cafter {
     expect resp.body == "other"
 } -run
 server s1 -wait
-vinyl v1 -expect MAIN.backend_req == 1
-vinyl v1 -expect HOGAN.hogan.c_tag_purge_complete == 2
+vcache v1 -expect MAIN.backend_req == 1
+vcache v1 -expect HOGAN.hogan.c_tag_purge_complete == 2

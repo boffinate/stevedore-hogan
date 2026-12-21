@@ -17,7 +17,7 @@ server s1 {
 	txresp -hdr "X-Tag: keep" -body "the saved body of /a, marker q7Zk2v"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,1M" \
 	-vcl+backend {
@@ -31,27 +31,27 @@ client c1 {
 	rxresp
 	expect resp.body == "the saved body of /a, marker q7Zk2v"
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist == 1
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 server s1 -wait
 
 # The restart brings /a back as a stub, and RocksDB flushes the recovered
 # write-ahead log at open, so its record is in a blob file.
-vinyl v1 -stop
-vinyl v1 -start
-vinyl v1 -expect HOGAN.hogan.g_loaded == 1
-vinyl v1 -expect HOGAN.hogan.g_stub == 1
+vcache v1 -stop
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.g_loaded == 1
+vcache v1 -expect HOGAN.hogan.g_stub == 1
 
-vinyl v1 -cliok "ban req.url == /a && obj.http.X-Tag == drop"
+vcache v1 -cliok "ban req.url == /a && obj.http.X-Tag == drop"
 
 client c2 {
 	txreq -req HEAD -url "/a"
 	rxresp
 	expect resp.status == 200
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 } -run
-vinyl v1 -expect HOGAN.hogan.c_attr_reload == 1
-vinyl v1 -expect HOGAN.hogan.c_reload == 0
+vcache v1 -expect HOGAN.hogan.c_attr_reload == 1
+vcache v1 -expect HOGAN.hogan.c_reload == 0
 
 shell -match "^[1-9]" {python3 -I ${testdir}/hogan_blob_corrupt.py ${tmpdir}/hogan.db "marker q7Zk2v"}
 
@@ -59,13 +59,13 @@ client c3 {
 	txreq -url "/a"
 	rxresphdrs
 	expect resp.status == 200
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.http.Content-Length == "35"
 	expect_close
 } -run
-vinyl v1 -expect HOGAN.hogan.c_reload_fail == 1
-vinyl v1 -expect HOGAN.hogan.c_body_read_fail == 1
-vinyl v1 -expect HOGAN.hogan.c_placeholder == 0
+vcache v1 -expect HOGAN.hogan.c_reload_fail == 1
+vcache v1 -expect HOGAN.hogan.c_body_read_fail == 1
+vcache v1 -expect HOGAN.hogan.c_placeholder == 0
 
 server s1 {
 	rxreq
@@ -77,16 +77,16 @@ client c4 {
 	txreq -url "/a"
 	rxresp
 	expect resp.status == 200
-	expect resp.http.X-Vinyl !~ " "
+	expect resp.http.${vcache_header} !~ " "
 	expect resp.body == "the fresh body of /a"
 	txreq -url "/a"
 	rxresp
 	expect resp.status == 200
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.body == "the fresh body of /a"
 } -run
 server s1 -wait
-vinyl v1 -vsc HOGAN.*
-vinyl v1 -expect HOGAN.hogan.c_reload_fail == 1
-vinyl v1 -expect HOGAN.hogan.c_body_read_fail == 1
-vinyl v1 -expect MAIN.backend_req == 1
+vcache v1 -vsc HOGAN.*
+vcache v1 -expect HOGAN.hogan.c_reload_fail == 1
+vcache v1 -expect HOGAN.hogan.c_body_read_fail == 1
+vcache v1 -expect MAIN.backend_req == 1

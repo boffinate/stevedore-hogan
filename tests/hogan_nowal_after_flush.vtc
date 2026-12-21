@@ -17,7 +17,7 @@ server s1 {
 	txresp -hdr "X-Gen: 1" -body "b-1"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,test_late_free=${tmpdir}/late" \
 	-vcl+backend {
@@ -38,8 +38,8 @@ client c1 {
 	rxresp
 } -run
 server s1 -wait
-vinyl v1 -expect HOGAN.hogan.c_persist == 2
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 2
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 
 shell {touch ${tmpdir}/late}
 client c1 {
@@ -47,11 +47,11 @@ client c1 {
 	rxresp
 	expect resp.status == 200
 } -run
-vinyl v1 -expect MAIN.n_object == 1
+vcache v1 -expect MAIN.n_object == 1
 # Held back, so not written by the writer.
-vinyl v1 -expect HOGAN.hogan.c_delete == 0
+vcache v1 -expect HOGAN.hogan.c_delete == 0
 
-vinyl v1 -stop
+vcache v1 -stop
 shell {test ! -e ${tmpdir}/hogan.db/hogan.open}
 shell {
 	cd ${tmpdir}/hogan.db
@@ -69,22 +69,22 @@ server s1 {
 	txresp -hdr "X-Gen: 2" -body "a-2"
 } -start
 
-vinyl v1 -start
-vinyl v1 -expect HOGAN.hogan.g_loaded == 1
-vinyl v1 -expect HOGAN.hogan.g_unclean_wipe == 0
-vinyl v1 -expect HOGAN.hogan.c_restored == 1
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.g_loaded == 1
+vcache v1 -expect HOGAN.hogan.g_unclean_wipe == 0
+vcache v1 -expect HOGAN.hogan.c_restored == 1
 
 client c1 {
 	txreq -url "/b"
 	rxresp
 	expect resp.http.X-Gen == "1"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	txreq -url "/a"
 	rxresp
 	expect resp.http.X-Gen == "2"
 	expect resp.body == "a-2"
 } -run
 server s1 -wait
-vinyl v1 -expect MAIN.backend_req == 1
+vcache v1 -expect MAIN.backend_req == 1
 
-vinyl v1 -vsc HOGAN.*
+vcache v1 -vsc HOGAN.*

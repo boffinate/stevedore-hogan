@@ -1,6 +1,6 @@
 vtest "hogan: the VXID a hit reports is the fetch's, also after a restart and at expiry"
 
-# The second number in X-Vinyl comes from ObjGetXID(), which hogan answers
+# The second number in the transaction header comes from ObjGetXID(), which hogan answers
 # from its own copy. It must be the VXID of the fetch that made the object,
 # before and after a restart. /short then expires: the expiry thread reads
 # the VXID with no lock and no reference, and the object is deleted.
@@ -11,7 +11,7 @@ server s1 {
 	txresp -body "a"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M" \
 	-arg "-pshortlived=0" \
@@ -28,28 +28,28 @@ vinyl v1 -jail "-jnone" \
 	}
 	sub vcl_deliver {
 		set resp.http.X-Obj-Vxid =
-		    regsub(resp.http.X-Vinyl, "^[0-9]+ ", "");
+		    regsub(resp.http.${vcache_header}, "^[0-9]+ ", "");
 	}
 } -start
 
 client c1 {
 	txreq -url "/a"
 	rxresp
-	expect resp.http.X-Vinyl == "1001"
+	expect resp.http.${vcache_header} == "1001"
 	expect resp.http.X-Fetch-Vxid == "1002"
 
 	txreq -url "/a"
 	rxresp
-	expect resp.http.X-Vinyl == "1003 1002"
+	expect resp.http.${vcache_header} == "1003 1002"
 	expect resp.http.X-Obj-Vxid == resp.http.X-Fetch-Vxid
 } -run
 
 server s1 -wait
-vinyl v1 -expect HOGAN.hogan.c_persist == 1
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -stop
-vinyl v1 -start
-vinyl v1 -expect HOGAN.hogan.c_restored == 1
+vcache v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -stop
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.c_restored == 1
 
 server s1 {
 	rxreq
@@ -62,7 +62,7 @@ client c2 {
 	rxresp
 	expect resp.status == 200
 	expect resp.body == "a"
-	expect resp.http.X-Vinyl ~ " 1002$"
+	expect resp.http.${vcache_header} ~ " 1002$"
 	expect resp.http.X-Obj-Vxid == "1002"
 	expect resp.http.X-Fetch-Vxid == "1002"
 
@@ -71,11 +71,11 @@ client c2 {
 	expect resp.body == "short"
 	txreq -url "/short"
 	rxresp
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.http.X-Obj-Vxid == resp.http.X-Fetch-Vxid
 } -run
 
 server s1 -wait
-vinyl v1 -expect HOGAN.hogan.c_persist == 1
-vinyl v1 -expect MAIN.n_expired == 1
-vinyl v1 -expect HOGAN.hogan.c_delete == 1
+vcache v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -expect MAIN.n_expired == 1
+vcache v1 -expect HOGAN.hogan.c_delete == 1

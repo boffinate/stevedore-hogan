@@ -18,7 +18,7 @@ server s1 {
 	txresp -hdr "Vary: Accept-Encoding, Origin" -hdr "X-Variant: value" -body "value"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M" \
 	-vcl+backend {
@@ -43,12 +43,12 @@ client c1 {
 } -run
 
 server s1 -wait
-vinyl v1 -expect HOGAN.hogan.c_persist == 3
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 3
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 
-vinyl v1 -stop
-vinyl v1 -start
-vinyl v1 -expect HOGAN.hogan.c_restored == 3
+vcache v1 -stop
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.c_restored == 3
 
 client c2 {
 	txreq -url "/origin" -hdr "Accept-Encoding: gzip"
@@ -65,5 +65,5 @@ client c2 {
 	expect resp.body == "value"
 } -run
 
-vinyl v1 -expect MAIN.backend_req == 0
-vinyl v1 -expect MAIN.cache_miss == 0
+vcache v1 -expect MAIN.backend_req == 0
+vcache v1 -expect MAIN.cache_miss == 0

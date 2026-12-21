@@ -24,11 +24,11 @@ shell {
 	EOV
 }
 
-vinyl v1 -jail "-jnone" -arg "-E${libhogan}" -arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags" -vcl { backend none none; } -start
-vinyl v1 -cliok "vcl.load model ${tmpdir}/model.vcl"
-vinyl v1 -cliok "vcl.use model"
+vcache v1 -jail "-jnone" -arg "-E${libhogan}" -arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags" -vcl { backend none none; } -start
+vcache v1 -cliok "vcl.load model ${tmpdir}/model.vcl"
+vcache v1 -cliok "vcl.use model"
 shell {python3 -I ${testdir}/hogan_freshness_model.py drive ${v1_addr} ${v1_port} $(cat ${tmpdir}/origin.port) ${tmpdir}/model.json}
-vinyl v1 -expect MAIN.backend_req == 7
-vinyl v1 -expect HOGAN.hogan.c_tag_purge_complete == 7
-vinyl v1 -expect HOGAN.hogan.c_persist_fail == 0
+vcache v1 -expect MAIN.backend_req == 7
+vcache v1 -expect HOGAN.hogan.c_tag_purge_complete == 7
+vcache v1 -expect HOGAN.hogan.c_persist_fail == 0
 shell {kill $(cat ${tmpdir}/origin.pid)}

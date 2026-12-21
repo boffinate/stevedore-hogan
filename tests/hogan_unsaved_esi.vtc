@@ -23,7 +23,7 @@ server s1 {
 	txresp -body "<esi:comment text=\"c\"/>ybody"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-p shortlived=2" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=32M,memtable=256K,queue=256K,test_esi_nuke=1" \
@@ -46,12 +46,12 @@ client c1 {
 	rxresp
 	expect resp.body == "xbody"
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -expect HOGAN.hogan.c_persist == 1
 
 shell {
 	head -c 27262976 /dev/urandom > ${tmpdir}/hogan.db/filler
 	for i in $(seq 50); do
-		b=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes |
+		b=$(${vcache_stat} -n ${v1_name} -1 -f HOGAN.hogan.g_disk_bytes |
 		    awk '{print $2}')
 		test "$b" -gt 30000000 && exit 0
 		sleep 0.1
@@ -71,10 +71,10 @@ client c1 {
 	expect resp.status == 200
 	expect resp.body == "ybody"
 } -run
-vinyl v1 -expect MAIN.backend_req == 3
-vinyl v1 -expect HOGAN.hogan.c_disk_full == 2
-vinyl v1 -expect HOGAN.hogan.c_unsaved_kept == 2
-vinyl v1 -expect SMA.Transient.c_req == 0
+vcache v1 -expect MAIN.backend_req == 3
+vcache v1 -expect HOGAN.hogan.c_disk_full == 2
+vcache v1 -expect HOGAN.hogan.c_unsaved_kept == 2
+vcache v1 -expect SMA.Transient.c_req == 0
 client c1 {
 	txreq -req PURGE -url "/x"
 	rxresp

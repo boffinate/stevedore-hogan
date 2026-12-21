@@ -41,15 +41,15 @@ shell {
 	EOV
 }
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,64M,test_write_gate=${tmpdir}/gate" \
 	-vcl {
 	backend none none;
 } -start
-vinyl v1 -cliok "vcl.load fill ${tmpdir}/fill.vcl"
-vinyl v1 -cliok "vcl.use fill"
-vinyl v1 -cliok "param.set vsl_mask none"
+vcache v1 -cliok "vcl.load fill ${tmpdir}/fill.vcl"
+vcache v1 -cliok "vcl.use fill"
+vcache v1 -cliok "param.set vsl_mask none"
 
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_churn.py ${v1_addr} ${v1_port} \
@@ -57,7 +57,7 @@ shell -exit 0 -expect " 0 errors" {
 }
 shell {sh ${testdir}/hogan_stat.sh ${v1_name} c_persist $(cat ${tmpdir}/n)}
 
-vinyl v1 -stop
+vcache v1 -stop
 shell {touch ${tmpdir}/gate}
 
 # The first batch of updates waits at the gate; the loader fills the queue
@@ -67,7 +67,7 @@ shell {
 	(
 		m=$(cat ${tmpdir}/m)
 		stat() {
-			vinylstat -n ${v1_name} -1 -f HOGAN.hogan.$1 |
+			${vcache_stat} -n ${v1_name} -1 -f HOGAN.hogan.$1 |
 			    awk '{print $2}'
 		}
 		for i in $(seq 600); do
@@ -82,7 +82,7 @@ shell {
 		rm ${tmpdir}/gate
 	) </dev/null >/dev/null 2>&1 &
 }
-vinyl v1 -start
+vcache v1 -start
 shell {
 	cat ${tmpdir}/during
 	m=$(cat ${tmpdir}/m)
@@ -95,19 +95,19 @@ shell {
 }
 
 shell {sh ${testdir}/hogan_stat.sh ${v1_name} c_restored $(cat ${tmpdir}/n)}
-vinyl v1 -expect HOGAN.hogan.g_loaded == 1
+vcache v1 -expect HOGAN.hogan.g_loaded == 1
 shell {sh ${testdir}/hogan_stat.sh ${v1_name} c_restore_newest $(cat ${tmpdir}/n)}
-vinyl v1 -expect HOGAN.hogan.c_restore_skip == 0
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_restore_skip == 0
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 shell {sh ${testdir}/hogan_stat.sh ${v1_name} c_meta_update $(cat ${tmpdir}/n)}
-vinyl v1 -cliok "param.set vsl_mask none"
+vcache v1 -cliok "param.set vsl_mask none"
 
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_churn.py ${v1_addr} ${v1_port} \
 	    ${tmpdir}/body.bin ${tmpdir}/urls.json check
 }
 
-vinyl v1 -expect MAIN.backend_req == 0
+vcache v1 -expect MAIN.backend_req == 0
 shell {sh ${testdir}/hogan_stat.sh ${v1_name} c_meta_update $(cat ${tmpdir}/n)}
 
 shell {kill $(cat ${tmpdir}/origin.pid)}

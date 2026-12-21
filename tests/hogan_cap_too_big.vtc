@@ -28,7 +28,7 @@ server s1 {
 	chunkedlen 0
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,disk=48M,memtable=512K,queue=512K" \
 	-vcl+backend {
@@ -59,7 +59,7 @@ client c1 {
 	expect resp.http.X-Obj == "/small"
 	expect resp.bodylen == 100000
 } -run
-vinyl v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -expect HOGAN.hogan.c_persist == 1
 
 client c1 {
 	txreq -url "/big"
@@ -73,19 +73,19 @@ client c1 {
 } -run
 server s1 -wait
 
-vinyl v1 -expect HOGAN.hogan.c_too_big == 1
-vinyl v1 -expect HOGAN.hogan.c_late_too_big == 1
-vinyl v1 -expect HOGAN.hogan.c_unsaved_at_end == 1
-vinyl v1 -expect HOGAN.hogan.c_unsaved_kept == 1
-vinyl v1 -expect HOGAN.hogan.c_persist == 1
-vinyl v1 -expect HOGAN.hogan.c_cap_nuke_disk == 0
-vinyl v1 -expect HOGAN.hogan.c_disk_full == 0
-vinyl v1 -expect HOGAN.hogan.g_objects == 1
-vinyl v1 -expect SMA.Transient.g_bytes > 1800000
+vcache v1 -expect HOGAN.hogan.c_too_big == 1
+vcache v1 -expect HOGAN.hogan.c_late_too_big == 1
+vcache v1 -expect HOGAN.hogan.c_unsaved_at_end == 1
+vcache v1 -expect HOGAN.hogan.c_unsaved_kept == 1
+vcache v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -expect HOGAN.hogan.c_cap_nuke_disk == 0
+vcache v1 -expect HOGAN.hogan.c_disk_full == 0
+vcache v1 -expect HOGAN.hogan.g_objects == 1
+vcache v1 -expect SMA.Transient.g_bytes > 1800000
 # Only /small's records: its body and about 300 bytes of keys, headers
 # and fixed parts.
 shell {
-	b=$(vinylstat -n ${v1_name} -1 -f HOGAN.hogan.g_live_bytes |
+	b=$(${vcache_stat} -n ${v1_name} -1 -f HOGAN.hogan.g_live_bytes |
 	    awk '{print $2}')
 	echo "live $b"
 	test "$b" -gt 100000 && test "$b" -lt 101000
@@ -98,21 +98,21 @@ client c1 {
 	rxresp
 	expect resp.http.X-Obj == "/big"
 	expect resp.bodylen == 1800000
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.http.X-Short == "yes"
 	txreq -url "/bigc"
 	rxresp
 	expect resp.http.X-Obj == "/bigc"
 	expect resp.bodylen == 1800000
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.http.X-Short == <undef>
 	txreq -url "/small"
 	rxresp
 	expect resp.http.X-Obj == "/small"
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	expect resp.http.X-Short == <undef>
 } -run
-vinyl v1 -expect MAIN.backend_req == 3
+vcache v1 -expect MAIN.backend_req == 3
 client c1 {
 	txreq -req PURGE -url "/bigc"
 	rxresp
@@ -120,7 +120,7 @@ client c1 {
 } -run
 shell {sh ${testdir}/hogan_unsaved_check.sh ${v1_name} wait}
 
-vinyl v1 -stop
+vcache v1 -stop
 
 server s1 {
 	rxreq
@@ -128,20 +128,20 @@ server s1 {
 	txresp -bodylen 1800000
 } -start
 
-vinyl v1 -start
-vinyl v1 -expect HOGAN.hogan.c_restored == 1
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.c_restored == 1
 
 client c1 {
 	txreq -url "/small"
 	rxresp
 	expect resp.http.X-Obj == "/small"
 	expect resp.bodylen == 100000
-	expect resp.http.X-Vinyl ~ " "
+	expect resp.http.${vcache_header} ~ " "
 	txreq -url "/big"
 	rxresp
 	expect resp.http.X-Obj == "/big"
 	expect resp.bodylen == 1800000
-	expect resp.http.X-Vinyl !~ " "
+	expect resp.http.${vcache_header} !~ " "
 } -run
-vinyl v1 -expect HOGAN.hogan.c_too_big == 1
-vinyl v1 -expect MAIN.backend_req == 1
+vcache v1 -expect HOGAN.hogan.c_too_big == 1
+vcache v1 -expect MAIN.backend_req == 1

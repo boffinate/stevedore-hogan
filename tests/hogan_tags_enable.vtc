@@ -11,7 +11,7 @@ server s1 {
 	txresp -hdr "X-Cache-Tags: foo" -body "old"
 } -start
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M" \
 	-vcl+backend {
@@ -24,9 +24,9 @@ client c1 {
 	expect resp.body == "old"
 } -run
 server s1 -wait
-vinyl v1 -expect HOGAN.hogan.c_persist == 1
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
-vinyl v1 -stop
+vcache v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -stop
 
 server s1 {
 	rxreq
@@ -37,7 +37,7 @@ server s1 {
 	txresp -hdr "X-Cache-Tags: foo" -body "newer"
 } -start
 
-vinyl v2 -jail "-jnone" \
+vcache v2 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,16M,tags=X-Cache-Tags" \
 	-vcl+backend {
@@ -56,7 +56,7 @@ vinyl v2 -jail "-jnone" \
 		sub vcl_backend_response { set beresp.ttl = 1h; }
 	} -start
 
-vinyl v2 -expect HOGAN.hogan.c_restored == 0
+vcache v2 -expect HOGAN.hogan.c_restored == 0
 client c1 -connect ${v2_sock} {
 	txreq -url "/a"
 	rxresp
@@ -70,5 +70,5 @@ client c1 -connect ${v2_sock} {
 } -run
 
 server s1 -wait
-vinyl v2 -expect MAIN.backend_req == 2
-vinyl v2 -vsc HOGAN.*
+vcache v2 -expect MAIN.backend_req == 2
+vcache v2 -vsc HOGAN.*

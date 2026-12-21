@@ -16,11 +16,13 @@ PFX=$W/vinyl-prefix
 ROOT=$W/generation-mutants
 RESULTS=$W/generation-mutants-results
 
-if [ ! -d "$SRC" ] || [ ! -d "$BLD" ] || [ ! -x "$PFX/bin/vinyltest" ]; then
+if [ ! -d "$SRC" ] || [ ! -d "$BLD" ] || [ ! -x "$PFX/bin/vtest" ]; then
 	echo "missing cached debug Vinyl build; run scripts/docker-test.sh first" >&2
 	exit 2
 fi
 
+export PKG_CONFIG_PATH="$PFX/lib/pkgconfig"
+. /hogan/scripts/vcache-env.sh
 ROCKSDB=$(sh /hogan/scripts/build-rocksdb.sh)
 
 mkdir -p "$ROOT"
@@ -55,7 +57,7 @@ run_vtc() {
 		[ -f "/hogan/tests/$test" ] || { echo "missing VTC $test" >&2; exit 1; }
 	done
 	set +e
-	(cd /hogan/tests && PATH="$PFX/sbin:$PFX/bin:$PATH" vinyltest -k -b 128M -j1 -t 60 -v \
+	(cd /hogan/tests && sh /hogan/scripts/run-vtc.sh -k -b 128M -j1 -t 60 -v \
 		-Dlibhogan="$dir/out/libhogan.so" -Dvmodhogan="$dir/out/libvmod_hogan.so" \
 		$tests) >"$log" 2>&1
 	rc=$?

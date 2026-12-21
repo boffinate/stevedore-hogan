@@ -30,22 +30,22 @@ shell {
 	EOV
 }
 
-vinyl v1 -jail "-jnone" \
+vcache v1 -jail "-jnone" \
 	-arg "-E${libhogan}" \
 	-arg "-shogan=hogan,${tmpdir}/hogan.db,4M,memtable=256k,test_nofile=256" \
 	-vcl {
 	backend none none;
 } -start
-vinyl v1 -cliok "vcl.load fill ${tmpdir}/fill.vcl"
-vinyl v1 -cliok "vcl.use fill"
-vinyl v1 -cliok "param.set vsl_mask none"
+vcache v1 -cliok "vcl.load fill ${tmpdir}/fill.vcl"
+vcache v1 -cliok "vcl.use fill"
+vcache v1 -cliok "param.set vsl_mask none"
 
 shell -exit 0 -expect " 0 errors" {
 	HOGAN_SETTLE="${v1_name} 8" python3 -I ${testdir}/hogan_churn.py ${v1_addr} ${v1_port} \
 	    ${tmpdir}/body.bin ${tmpdir}/urls.json fill 8 4000
 }
-vinyl v1 -expect HOGAN.hogan.c_persist == 4000
-vinyl v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 4000
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
 
 shell -exit 0 -expect " 0 errors" {
 	python3 -I ${testdir}/hogan_churn.py ${v1_addr} ${v1_port} \
@@ -65,11 +65,11 @@ shell -exit 0 {
 	test $files -gt 256 && test $fds -lt 256
 }
 
-vinyl v1 -expect HOGAN.hogan.c_attr_reload >= 3000
-vinyl v1 -expect HOGAN.hogan.c_reload_fail == 0
-vinyl v1 -expect HOGAN.hogan.c_placeholder == 0
-vinyl v1 -expect HOGAN.hogan.c_write_fail == 0
-vinyl v1 -expect HOGAN.hogan.c_persist_fail == 0
-vinyl v1 -expect HOGAN.hogan.c_fail == 0
+vcache v1 -expect HOGAN.hogan.c_attr_reload >= 3000
+vcache v1 -expect HOGAN.hogan.c_reload_fail == 0
+vcache v1 -expect HOGAN.hogan.c_placeholder == 0
+vcache v1 -expect HOGAN.hogan.c_write_fail == 0
+vcache v1 -expect HOGAN.hogan.c_persist_fail == 0
+vcache v1 -expect HOGAN.hogan.c_fail == 0
 
 shell {kill $(cat ${tmpdir}/origin.pid)}
