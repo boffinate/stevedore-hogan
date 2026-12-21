@@ -12,10 +12,10 @@ Hogan is a persistent storage backend (a *stevedore*) for [Vinyl Cache](https://
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/readme-overview-dark.png">
-  <img alt="Two charts. RAM as the cache grows: Vinyl reaches 24.1 GiB at 1.25 million cached objects, while Vinyl + Hogan uses 2.9 GiB at 4 million. Read latency at 1 million objects and 30,000 GET/s: Hogan reading from disk has 0.24 ms p99, and Vinyl and Hogan reading from RAM are both 0.10 ms." src="docs/images/readme-overview.png">
+  <img alt="Two charts. RAM as the cache grows: Vinyl reaches 24.1 GiB at 1.25 million cached objects, while Vinyl + Hogan uses 2.9 GiB at 4 million. Read latency at 1 million objects and 30,000 GET/s: Hogan's random reads, mostly from disk, have 0.24 ms p99, and Vinyl and Hogan's repeat reads, from RAM, are both 0.10 ms." src="docs/images/readme-overview.png">
 </picture>
 
-*15,000-byte responses on a dedicated Linux NVMe host (Hogan configured with 512 MiB body RAM, 512 MiB RocksDB block cache, and native tags enabled). "Hogan, disk" is random reads across all 1 million objects; "Hogan, RAM" is repeated reads of 20,000 hot objects. For full methodology, tag invalidation, restarts, and a comparison with Fellow, see [Hogan compared to alternatives](docs/comparison.md).*
+*15,000-byte responses on a dedicated Linux NVMe host (Hogan configured with 512 MiB body RAM, 512 MiB RocksDB block cache, and native tags enabled). Random reads spread across all 1 million objects, so Hogan serves most of them from disk; repeat reads cycle through 20,000 hot objects that Hogan keeps in RAM. For full methodology, tag invalidation, restarts, and a comparison with Fellow, see [Hogan compared to alternatives](docs/comparison.md).*
 
 ## How it works
 

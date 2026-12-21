@@ -121,7 +121,6 @@ def readme_chart():
         vals = [[v for s in ss if (v := phase_value(s, f'{kind}-{r}')) is not None] for r in rates]
         return [statistics.mean(v) if v else math.nan for v in vals]
     vinyl, hot, disk = p99('Vinyl', 'uniform'), p99('Hogan', 'hot'), p99('Hogan', 'uniform')
-    both = f'Both {vinyl[-1]:.2f} ms' if f'{vinyl[-1]:.2f}' == f'{hot[-1]:.2f}' else f'{vinyl[-1]:.2f} and {hot[-1]:.2f} ms'
 
     for suffix, T in README_THEMES.items():
         rc = {'font.family': 'Liberation Sans', 'font.size': 11, 'axes.titlesize': 15, 'axes.titleweight': 'bold',
@@ -161,12 +160,12 @@ def readme_chart():
             # The two RAM results coincide, so Hogan's are open markers on Vinyl's line, not a second line.
             ax_lat.plot(xs, hot, 'o', ms=8, mfc=T['bg'], mec=T['hogan'], mew=1.8, zorder=5, clip_on=False)
             dot(ax_lat, xs[-1], disk[-1], T['hogan'])
-            lines(ax_lat, (xs[-1], disk[-1]), [('Hogan, disk', T['hogan_text'], True), (f'{disk[-1]:.2f} ms', T['ink2'], False)], 12, 0)
+            lines(ax_lat, (xs[-1], disk[-1]), [('Hogan,', T['hogan_text'], True), ('random reads', T['hogan_text'], True)], 12, 0)
             end = (xs[-1], (vinyl[-1] + hot[-1])/2)
-            lines(ax_lat, end, [('Vinyl', T['vinyl'], True), ('Hogan, RAM', T['hogan_text'], True)], 30, lh/2)
-            lines(ax_lat, end, [(both, T['ink2'], False)], 12, -1.5*lh)
-            for dy, style in ((lh/2, dict(marker='_', ms=12, mew=2.4, color=T['vinyl'])),
-                              (-lh/2, dict(marker='o', ms=8, mfc=T['bg'], mec=T['hogan'], mew=1.8))):
+            lines(ax_lat, end, [('Vinyl', T['vinyl'], True), ('Hogan,', T['hogan_text'], True),
+                                ('repeat reads', T['hogan_text'], True)], 30, lh)
+            for dy, style in ((lh, dict(marker='_', ms=12, mew=2.4, color=T['vinyl'])),
+                              (0, dict(marker='o', ms=8, mfc=T['bg'], mec=T['hogan'], mew=1.8))):
                 ax_lat.plot([end[0]], [end[1]], ls='', clip_on=False, zorder=6,
                             transform=offset_copy(ax_lat.transData, fig=fig, x=19, y=dy, units='points'), **style)
             ax_lat.set_xlim(0, 30.5)
