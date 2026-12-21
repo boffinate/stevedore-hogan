@@ -20,7 +20,7 @@ p.add_argument('output', type=Path)
 a = p.parse_args()
 a.output.mkdir(parents=True, exist_ok=True)
 configs = [('Vinyl', 'malloc-'+a.vinyl), ('Fellow', 'fellow'), ('Hogan', 'hogan')]
-colors = dict(Vinyl='#257de0', Fellow='#d65b16', Hogan='#008d71')
+colors = dict(Vinyl='#8a3e88', Fellow='#e07a10', Hogan='#2f8cf2')
 expected = [line.split()[0] for line in Path(__file__).with_name('comparison.list').read_text().splitlines() if line.strip() and not line.startswith('#')]
 if a.readme:
     vinyl_tag = 'Vinyl-'+a.vinyl
@@ -98,7 +98,7 @@ def phase_value(s, phase, field='p99_ms'):
 README_THEMES = {
     # Vinyl's brand purple. The darker blue is for Hogan's label text: the line blue is only 3.4:1 on white.
     '': dict(bg='#ffffff', ink='#191919', ink2='#666666', grid='#e6e6e6',
-             vinyl='#8a3e88', hogan='#2f8cf2', hogan_text='#1a6fd6'),
+             vinyl=colors['Vinyl'], hogan=colors['Hogan'], hogan_text='#1a6fd6'),
     # Lighter tints of the same hues: #8a3e88 is only 2.8:1 on GitHub's dark background.
     '-dark': dict(bg='#0d1117', ink='#e6edf3', ink2='#9198a1', grid='#2a313a',
                   vinyl='#b46ab2', hogan='#4f9cf7', hogan_text='#4f9cf7'),
