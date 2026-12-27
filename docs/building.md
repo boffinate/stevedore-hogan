@@ -1,5 +1,7 @@
 # Building and installing
 
+For a packaged Vinyl installation, [install `vinyl-vmod-hogan` and configure the service](../README.md#quick-start). The package includes both libraries and requires the matching Vinyl runtime. The steps below cover source builds and testing.
+
 Build and test Hogan inside Docker on Linux (or OrbStack on macOS). Hogan supports unmodified Vinyl Cache 9.1.1 and Varnish Cache 9.1.1. The source harness selects either engine. The packaged harness tests Vinyl Cache distribution packages. Both 9.1.1 engines reset an HTTP/2 stream if a read fails during delivery. With other build versions the delivery hook prepares the whole HTTP/2 body before sending headers.
 
 Neither engine installs its internal storage headers or checks stevedore extension ABI versions at load time. Always build `libhogan.so` and `libvmod_hogan.so` against the exact engine source version that will load them. A common source tree does not make the compiled libraries interchangeable.

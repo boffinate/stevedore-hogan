@@ -1,6 +1,6 @@
 # VMOD reference
 
-Import the companion VMOD built alongside `libhogan.so`:
+With `vinyl-vmod-hogan`, use `import hogan;`. For a source installation under `/opt/hogan`, import the companion VMOD built alongside `libhogan.so`.
 
 ```vcl
 import hogan from "/opt/hogan/lib/libvmod_hogan.so";

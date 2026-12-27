@@ -30,38 +30,42 @@ Vinyl keeps a hash table of cached URLs in RAM, and Hogan attaches a small stub 
 
 ## Quick start
 
-### 1. Build
+### 1. Install
 
-Prebuilt packages are not published yet; build `libhogan.so` and `libvmod_hogan.so` inside Docker. Because neither engine installs its internal storage headers or checks stevedore extension versions at load time, you must build Hogan against the exact engine source version that will load it, and pin your engine package version so unattended upgrades do not load an ABI-mismatched library.
+For **Vinyl Cache**, select your system and architecture in the [signed package repository](https://packages.boffinate.com/vinyl-cache/#targets) and follow the setup instructions. Choose **Current** for updates or **9.1.1-r4** to stay on Hogan 0.6.0. Upgrade Vinyl and your other Vinyl VMODs together because Hogan requires the exact engine build.
 
-To build and test against packaged Debian 13 Vinyl:
+| System | Install Hogan | Find the extension path for `-E` |
+| --- | --- | --- |
+| Debian 13 and Ubuntu 26.04 | `sudo apt-get install vinyl-vmod-hogan` | `dpkg -L vinyl-vmod-hogan` |
+| Enterprise Linux 10 | `sudo dnf install vinyl-vmod-hogan` | `rpm -ql vinyl-vmod-hogan` |
 
-```sh
-HOGAN_DEBUG=0 scripts/docker-test-packaged.sh
-```
-
-See [Building and installing](docs/building.md) to stage and copy the libraries into `/opt/hogan`, build from a Vinyl source tree, and install runtime dependencies.
-
-The source harness also tests Varnish with `HOGAN_ENGINE=varnish scripts/docker-test.sh`. It uses the same fixtures and VCL hooks through the common VCache interface. Examples below use Vinyl commands; use `varnishd` in place of `vinyld` for Varnish.
+**Varnish Cache** users and anyone building Vinyl from source should follow [Building and installing](docs/building.md). Build both libraries against the exact engine source that will load them. For Varnish, use `varnishd` in place of `vinyld` below.
 
 ### 2. Run
 
-Once the libraries are installed under `/opt/hogan`, add Hogan to your `vinyld` command:
+Installing the package leaves the current storage settings and VCL in place. Create the store directory for the cache worker before starting packaged Vinyl.
 
 ```sh
-vinyld -f /etc/vinyl/default.vcl \
-    -E /opt/hogan/lib/libhogan.so \
-    -s hogan=hogan,/var/lib/hogan,2G,objects=1000000,disk=16G
+sudo install -d -o vinyl -g vinyl /var/lib/hogan
+```
+
+In the service's `vinyld` command, replace `-s malloc,256m` with the options below. Use the full path to `libhogan.so` from the package listing above. This example uses Debian or Ubuntu on amd64. For a source installation under `/opt/hogan`, use `-E /opt/hogan/lib/libhogan.so`. Add the VCL hooks in step 3 before restarting.
+
+```sh
+-E /usr/lib/x86_64-linux-gnu/vinyl-cache/vmods/libhogan.so \
+-s hogan=hogan,/var/lib/hogan,2G,objects=1000000,disk=16G
 ```
 
 Here, the first `hogan` is the store name, the second selects the storage backend, `/var/lib/hogan` is the database directory (which must be writable by the cache user, such as `vinyl`), and `2G` sets the RAM limit for cached bodies and headers. `objects=1000000` bounds per-object RAM overhead, and `disk=16G` targets 16 GiB on disk (both are uncapped if omitted). Vinyl's bookkeeping, Hogan stubs, and RocksDB buffers need additional memory beyond `2G`; see [Memory sizing and disk reads](docs/memory.md).
 
 ### 3. Add the VCL hooks
 
+The package installs the VMOD on Vinyl's search path. Add the following hooks to your active VCL (`/etc/vinyl-cache/default.vcl` by default). If you built from source under `/opt/hogan`, replace the import below with `import hogan from "/opt/hogan/lib/libvmod_hogan.so";`.
+
 Use these checks even if tags are disabled. If a read fails before headers, the hooks let Vinyl fetch a fresh copy. If a later piece fails during delivery, the transfer fails and the next request goes to the origin. See [Read failures](docs/memory.md#read-failures).
 
 ```vcl
-import hogan from "/opt/hogan/lib/libvmod_hogan.so";
+import hogan;
 
 sub vcl_deliver {
     # A rollback discards the checked first piece. Call after std.rollback()

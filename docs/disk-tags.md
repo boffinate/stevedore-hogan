@@ -17,7 +17,7 @@ Enabling tags on an existing database, changing the tag header name, or re-enabl
 
 ## Configure tags
 
-Start `vinyld` with `tags=<header>`:
+Start `vinyld` with `tags=<header>`. These examples use a source build under `/opt/hogan`. With `vinyl-vmod-hogan`, keep the [packaged service paths](../README.md#2-run), add `tags=X-Cache-Tags` to the store options and use `import hogan;` in VCL.
 
 ```sh
 vinyld -f /etc/vinyl/default.vcl \
