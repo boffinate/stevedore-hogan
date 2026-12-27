@@ -13,8 +13,10 @@
 # Latencies come from the raw per-request records (raw/<step>.bin, 40-byte
 # little-endian records). "From schedule" is completion minus the slot's
 # scheduled time and counts a missed slot as the driver's miss threshold;
-# "from send" is completion minus send. Window deltas (CPU, I/O, counters)
-# come from the one-second samples just outside each measured window.
+# "from send" is completion minus send. "First byte" is the arrival of the
+# status line minus send, for the same requests as "from send"; the records do
+# not hold it, so it comes from the driver's summary. Window deltas (CPU, I/O,
+# counters) come from the one-second samples just outside each measured window.
 import json, math, pathlib, re, statistics, struct, sys
 
 REC = struct.Struct('<qqqihBBHHI')
@@ -49,7 +51,7 @@ def pct(v):
     if not v: return dict(n=0)
     v = sorted(v)
     out = dict(n=len(v))
-    for name, q in (('p50', .5), ('p90', .9), ('p99', .99), ('p999', .999)):
+    for name, q in (('p50', .5), ('p90', .9), ('p95', .95), ('p99', .99), ('p999', .999)):
         out[name+'_ms'] = round(quantile(v, q)/1e6, 4)
     out['max_ms'] = round(v[-1]/1e6, 4)
     return out
@@ -222,7 +224,9 @@ def paced_phase(R, label, ids, S):
     out = dict(kind='paced', set=cmd_value(R, label, '-set'), rate=float(rate) if rate else None,
                target=cmd_value(R, label, '-cache'), valid=valid, invalid_reasons=why, driver=driver, measured=m,
                from_schedule=pct([x for x in (sched_lat(r, miss) for r in reads) if x is not None]),
-               from_send=pct([r[2]-r[1] for r in ok]), send_delay=pct([r[1]-r[0] for r in ok]),
+               from_send=pct([r[2]-r[1] for r in ok]), first_byte=(s.get('measured') or {}).get('first_byte'),
+               first_body=(s.get('measured') or {}).get('first_body'),
+               send_delay=pct([r[1]-r[0] for r in ok]),
                origin=s.get('origin_since_mark'))
     if w.get('measure_from') and w.get('end'):
         mf, en = w['measure_from']*1e9, w['end']*1e9

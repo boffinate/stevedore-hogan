@@ -553,6 +553,8 @@ type reply struct {
 	body      []byte
 	xkey      bool
 	purged    int
+	first     int64
+	firstBody int64
 }
 
 var errProto = errors.New("protocol error")
@@ -574,6 +576,19 @@ func (h *hconn) do(req []byte, timeout time.Duration) (rp reply, err error) {
 }
 
 var errReused = errors.New("reused connection closed before the response")
+
+// bodyArrived returns the time at which the first body byte is in hand: now
+// when it came with the headers, otherwise when the next segment arrives. The
+// status line says only that the cache has started to answer; a cache that
+// reads the body from disk after sending the headers shows here.
+func (h *hconn) bodyArrived() (int64, error) {
+	if h.r.Buffered() == 0 {
+		if _, err := h.r.Peek(1); err != nil {
+			return 0, err
+		}
+	}
+	return time.Now().UnixNano(), nil
+}
 
 func (h *hconn) once(req []byte, timeout time.Duration) (rp reply, err error) {
 	reused := h.c != nil
@@ -605,6 +620,9 @@ func (h *hconn) once(req []byte, timeout time.Duration) (rp reply, err error) {
 		}
 		return rp, err
 	}
+	// ReadSlice returns what the first segment brought, without waiting for
+	// the rest of the response.
+	rp.first = time.Now().UnixNano()
 	if len(line) < 12 || !bytes.HasPrefix(line, []byte("HTTP/1.")) {
 		return rp, errProto
 	}
@@ -681,6 +699,11 @@ func (h *hconn) once(req []byte, timeout time.Duration) (rp reply, err error) {
 				b = nb
 			}
 			b = b[:len(b)+int(n)]
+			if rp.firstBody == 0 {
+				if rp.firstBody, err = h.bodyArrived(); err != nil {
+					return rp, err
+				}
+			}
 			read, readErr := io.ReadFull(h.r, b[len(b)-int(n):])
 			rp.bodyBytes += int64(read)
 			if readErr != nil {
@@ -695,6 +718,11 @@ func (h *hconn) once(req []byte, timeout time.Duration) (rp reply, err error) {
 			b = make([]byte, 0, cl)
 		}
 		b = b[:cl]
+		if cl > 0 {
+			if rp.firstBody, err = h.bodyArrived(); err != nil {
+				return rp, err
+			}
+		}
 		read, readErr := io.ReadFull(h.r, b)
 		rp.bodyBytes += int64(read)
 		if readErr != nil {
@@ -743,8 +771,11 @@ const (
 
 // 40 bytes on disk: sched, sent, done (unix ns), id, status, kind, flags,
 // retries, flags2, observed version sum. A missed slot has sent = done = 0.
+// first and firstBody, when the status line and the first body byte had
+// arrived, stay out of the file.
 type rec struct {
 	sched, sent, done int64
+	first, firstBody  int64
 	id                int32
 	status            int16
 	kind, flags       uint8
@@ -803,7 +834,7 @@ func (h *hconn) getID(id int, r *rec) {
 	r.id = int32(id)
 	r.sent = time.Now().UnixNano()
 	rp, err := h.do(h.get, *reqTimeout)
-	r.done = time.Now().UnixNano()
+	r.done, r.first, r.firstBody = time.Now().UnixNano(), rp.first, rp.firstBody
 	if *action == "fill" {
 		C.bodyBytes.Add(rp.bodyBytes)
 	}
@@ -1215,7 +1246,7 @@ func percentiles(v []int64) map[string]any {
 	for _, q := range []struct {
 		n string
 		p float64
-	}{{"p50", .5}, {"p90", .9}, {"p99", .99}, {"p999", .999}} {
+	}{{"p50", .5}, {"p90", .9}, {"p95", .95}, {"p99", .99}, {"p999", .999}} {
 		i := max(int(math.Ceil(q.p*float64(len(v))))-1, 0)
 		out[q.n+"_ms"] = float64(v[i]) / 1e6
 	}
@@ -1708,7 +1739,7 @@ func runPaced(sum map[string]any) [][]rec {
 	}
 
 	// Measured-window read summary, from schedule and from send.
-	var fromSched, fromSend []int64
+	var fromSched, fromSend, firstByte, firstBody []int64
 	var offered, missed, lateN, failed int64
 	for _, rs := range recs {
 		for _, x := range rs {
@@ -1727,6 +1758,10 @@ func runPaced(sum map[string]any) [][]rec {
 			default:
 				fromSched = append(fromSched, x.done-x.sched)
 				fromSend = append(fromSend, x.done-x.sent)
+				firstByte = append(firstByte, x.first-x.sent)
+				if x.firstBody != 0 {
+					firstBody = append(firstBody, x.firstBody-x.sent)
+				}
 			}
 			if x.flags&fLate != 0 {
 				lateN++
@@ -1738,7 +1773,8 @@ func runPaced(sum map[string]any) [][]rec {
 	// more than -late-ms after their time.
 	valid := missed == 0 && failed == 0 && waited == 0 && C.stale.Load() == 0 && lateN*100 <= offered
 	sum["measured"] = map[string]any{"offered": offered, "missed": missed, "late": lateN, "failed": failed, "valid": valid,
-		"seconds": actualEnd.Sub(measure).Seconds(), "from_schedule": percentiles(fromSched), "from_send": percentiles(fromSend)}
+		"seconds": actualEnd.Sub(measure).Seconds(), "from_schedule": percentiles(fromSched), "from_send": percentiles(fromSend),
+		"first_byte": percentiles(firstByte), "first_body": percentiles(firstBody)}
 	return recs
 }
 
@@ -2014,7 +2050,7 @@ func runClosed(sum map[string]any) [][]rec {
 		}(w)
 	}
 	wg.Wait()
-	var lat []int64
+	var lat, firstByte, firstBody []int64
 	var okN, bad int64
 	for _, rs := range recs {
 		for _, x := range rs {
@@ -2024,6 +2060,10 @@ func runClosed(sum map[string]any) [][]rec {
 			if x.flags&fOK != 0 {
 				okN++
 				lat = append(lat, x.done-x.sent)
+				firstByte = append(firstByte, x.first-x.sent)
+				if x.firstBody != 0 {
+					firstBody = append(firstBody, x.firstBody-x.sent)
+				}
 			} else {
 				bad++
 			}
@@ -2031,7 +2071,8 @@ func runClosed(sum map[string]any) [][]rec {
 	}
 	secs := end.Sub(measure).Seconds()
 	sum["measured"] = map[string]any{"ok": okN, "failed": bad, "valid": bad == 0 && C.stale.Load() == 0, "seconds": secs,
-		"throughput_rps": float64(okN) / secs, "latency": percentiles(lat)}
+		"throughput_rps": float64(okN) / secs, "latency": percentiles(lat),
+		"first_byte": percentiles(firstByte), "first_body": percentiles(firstBody)}
 	h := sha256.New()
 	for _, x := range hashes {
 		h.Write([]byte(x))
