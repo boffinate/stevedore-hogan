@@ -37,8 +37,8 @@ def campaign(name='comparison-bodies.list'):
 class BodyCampaignTest(unittest.TestCase):
     def test_cohorts_calibration_and_buffer_bounds(self):
         rows = campaign()
-        self.assertEqual(len(rows), 30)
-        self.assertEqual(len({name for name, _ in rows}), 30)
+        self.assertEqual(len(rows), 40)
+        self.assertEqual(len({name for name, _ in rows}), 40)
         calibrations = {ns['a'].body_size: ns['a'] for _, ns in rows if ns['a'].type == 'calibration'}
         for name, ns in rows:
             a = ns['a']
@@ -50,15 +50,21 @@ class BodyCampaignTest(unittest.TestCase):
             self.assertLessEqual(a.body_size*a.fill_workers, 256*2**20)
             self.assertLessEqual(a.body_size*a.hot, 256*2**20)
             if a.body_size > 128000:
-                self.assertEqual(a.body_size*a.objects, 20971520000)
-                self.assertEqual(2*a.probe_keys, a.objects//20)
+                target = int(18.5*2**30)
+                self.assertEqual(a.objects, target//a.body_size)
+                self.assertLessEqual(a.body_size*a.objects, target)
+                self.assertGreater(a.body_size*a.objects, target-a.body_size)
+                self.assertEqual(a.probe_keys, a.objects//40)
             if a.type != 'reads': continue
             self.assertEqual(a.mix_rates, '0')
             self.assertEqual(a.hot_rate, float(a.rates.split(',')[0]))
+            if a.body_size > 128000:
+                self.assertLessEqual(max(float(rate) * a.body_size / 2**20 for rate in a.rates.split(',')), 1000)
             cal = calibrations[a.body_size]
             for key in ('objects', 'hot', 'seed', 'read_workers', 'read_grow_max', 'closed_clients', 'fill_workers', 'verify_workers', 'fill_rate'):
                 self.assertEqual(getattr(a, key), getattr(cal, key), (name, key))
-            self.assertEqual([float(r)*1.25 for r in a.rates.split(',')], [float(r) for r in cal.rates.split(',')])
+            for rate, calibration_rate in zip(a.rates.split(','), cal.rates.split(',')):
+                self.assertAlmostEqual(float(rate)*1.25, float(calibration_rate), places=8)
 
     def test_historical_defaults_and_large_body_headroom(self):
         for _, ns in campaign('comparison.list'):
@@ -141,7 +147,7 @@ class BodyReportTest(unittest.TestCase):
 
     def test_fractional_calibration_sparse_p99_and_closed_headroom(self):
         report = self.report()
-        self.assertIn('| 52428800 | 400 | Vinyl | uniform | 2 | 2.0 | 100.0 | 60 | 1.000 | 2.000 (sparse)', report)
+        self.assertIn('| 52428800 | 378 | Vinyl | uniform | 2 | 2.0 | 100.0 | 60 | 1.000 | 2.000 (sparse)', report)
         self.assertIn('insufficient', report)
         self.assertIn('not maximum fill-speed measurements', report)
         self.assertNotIn('no matching calibration headroom', report)
