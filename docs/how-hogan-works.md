@@ -46,7 +46,7 @@ See [Memory sizing and disk reads](memory.md) and [Object and disk limits](stora
 
 ## Request flow and disk reloads
 
-When a client requests a URL whose body was evicted from RAM, Vinyl still finds the entry in its hash table and asks Hogan to reload the body from RocksDB.
+Vinyl can find an evicted object through its stub. This example shows a body up to 1 MiB. Larger bodies have separate records for each piece.
 
 ```mermaid
 sequenceDiagram
@@ -80,7 +80,7 @@ sequenceDiagram
 
 Two VCL checks protect clients from broken disk reads, even when tags are disabled:
 
-- `hogan.stale()` in `vcl_deliver` loads a disk-only body **before** Vinyl sends the HTTP response headers to the client. If the disk read fails, Vinyl can still `return (restart)` and fetch a clean copy from the origin instead of sending a cut-short body.
+- In `vcl_deliver`, `hogan.stale()` checks the first piece before headers so Vinyl can restart on failure. For a large HTTP/1.1 or HTTP/2 response, Hogan checks subsequent pieces as it sends the body. A later disk failure interrupts the transfer and invalidates the object. HTTP/1.0 and ESI includes need the entire body checked before delivery.
 - `hogan.stale()` in `vcl_backend_refresh` checks that an expired object's old disk body is readable before Vinyl copies it into a `304 Not Modified` response. If the read fails, `return (retry)` drops the conditional headers so the origin sends the full response.
 
 See [Read failures](memory.md#read-failures).
@@ -91,7 +91,7 @@ Hogan splits each object across three RocksDB column families, all keyed by the 
 
 - `meta`: mutable fields (TTL, grace, keep, ban time). A TTL or ban update rewrites only this tiny record.
 - `fixed`: immutable metadata (URL digest, `Vary`, packed tag digests). Startup and the background tag reaper scan this without reading response bodies.
-- `body`: headers, ESI metadata, and body stored via RocksDB BlobDB (`min_blob=0`). Compaction moves only small pointers instead of rewriting large bodies.
+- `body` holds headers, ESI metadata and bodies up to 1 MiB in the record keyed by object ID. Larger bodies use separate records keyed by that ID and a four byte piece index. The writer commits all the records together.
 
 Ordinary writes and tag purges use separate write paths:
 
@@ -195,7 +195,7 @@ sequenceDiagram
 Hogan needs `hogan.stale()` in both `vcl_hit` and `vcl_deliver`, plus a restart guard in `vcl_recv`:
 
 - `vcl_hit` rejects cached objects invalidated before the request arrived.
-- `vcl_deliver` catches purges that landed between `vcl_hit` and delivery, catches rejected misses and `304` responses (which never run `vcl_hit`), and pre-reads disk bodies.
+- `vcl_deliver` catches purges that landed after `vcl_hit`, checks rejected misses and `304` responses, and checks the start of a disk body before headers.
 - For `304 Not Modified`, Hogan checks the **old source object's** original tags too, so dropping or changing tags on a `304` cannot reuse an invalidated body.
 - In `vcl_recv`, `if (req.restarts >= 4) { return (pass); }` breaks purge-storm loops so Vinyl passes the request to the origin instead of returning HTTP 503 after `max_restarts`.
 

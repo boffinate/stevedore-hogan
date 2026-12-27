@@ -17,7 +17,7 @@ BOOL hogan.stale()
 Checks whether the current object is unusable and should be refetched. Finds the store automatically from the object.
 
 - **In `vcl_hit`:** Returns `true` if the object was invalidated by a tag purge, rejected at publication, or failed a lookup read. Call `return (restart);` when `true`.
-- **In `vcl_deliver`:** Checks the same conditions, removes failed-header placeholders, and pre-reads any body still on disk before headers go on the wire. Skips the body read for `HEAD`, bodyless statuses, zero-length objects, and `304` responses, so call it **after** any changes to `resp.status`, `ETag`, or `Last-Modified`. Call `return (restart);` when `true`.
+- **In `vcl_deliver`** call after any `std.rollback()` and changes to `resp.status`, `ETag` or `Last-Modified`. Hogan checks freshness, removes failed header placeholders and verifies the first piece of a large disk body before headers. It checks the whole body for HTTP/1.0 and ESI includes. It skips body reads for `HEAD`, bodyless statuses, empty objects and client responses of `304`. Call `return (restart);` when it returns `true`. If a later read fails during delivery, the transfer fails and Hogan invalidates the object for the next request.
 - **In `vcl_backend_refresh`:** Pre-reads an expired disk body before Vinyl copies it for an origin `304`. Kills the old object and returns `true` on failure so `return (retry);` fetches a full response. Does not check tags there.
 
 Required for **both tagged and untagged stores** in `vcl_deliver` and `vcl_backend_refresh`, and additionally in `vcl_hit` for tagged stores.

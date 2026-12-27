@@ -67,19 +67,29 @@ See [Tag filter sizing](disk-tags.md#purge-history-and-the-tag-filter).
 
 When the body RAM cap fills, Hogan evicts idle objects that are already saved in RocksDB. Eviction drops bodies, headers, and ESI data, leaving only the stub and Vinyl's hash entry. The next request reloads the object from disk. Objects that were not saved compete for RAM with saved ones: fetches and delivery reloads reclaim from either kind by approximate last use. A saved object loses its RAM copy of the body; an object that was not saved is removed from the cache, and its next request goes to the origin (see [Unsaved objects](storage-limits.md#unsaved-objects-during-disk-pressure-or-shutdown)). Private and hit-for-miss objects (and objects with a `Vary` value over 65,535 bytes) stay in Vinyl's simple storage and are never saved to RocksDB.
 
-- **Full delivery reload:** Reads headers, ESI data, and body in one RocksDB `Get`, then reclaims excess RAM after releasing the reload lock. It can drop saved bodies or remove cold unsaved objects. Concurrent deliveries can temporarily exceed the RAM cap.
+- **Bodies up to 1 MiB** share a record with headers and ESI data. A delivery can load them together in one RocksDB read.
 - **Header-only reload** (such as `obj.http` in VCL or a ban check): Reads only headers and ESI data. Because Vinyl may hold an object-head lock during this call, Hogan temporarily allocates above the RAM cap instead of evicting, and the background writer reclaims the excess (`c_overcommit`, `g_overcommit_bytes`, `c_reclaim`).
 - **Ban lurker warning:** An `obj.http` ban forces the ban lurker to reload headers for evicted objects. A `req.*` ban runs at lookup time and can block concurrent requests for the same URL for one disk read.
 - **Reloads under pressure:** If the bounded eviction search cannot reclaim enough RAM, a body reload keeps its temporary excess rather than truncating an active response. Fetch allocations can still fail under heavy pressure. Vinyl's LRU then removes nothing: a new object goes to Transient storage, and a body that cannot grow fails its fetch (`c_fail`, and Vinyl's `MAIN.n_lru_limited`).
+
+### Large bodies
+
+Hogan stores bodies larger than 1 MiB in pieces of up to 1 MiB. On a disk hit it checks each piece before sending it. A range ending near the end of a body still reads the prefix. The first read usually leaves the body on disk. If another request arrives before roughly one RAM budget of streamed bytes has passed, one delivery can keep the complete body in RAM. This applies to bodies up to a quarter of the RAM target. A scan of many different large objects therefore leaves more room for popular pages.
+
+Idle workers can read up to two pieces ahead per stream. A slow send pauses new speculative reads. Each store allows one outstanding read per 16 MiB of configured RAM, up to 32. This reserves space in the calculation for a pinned value and a copy. Completed pieces count until the delivery takes them. When a worker or slot is unavailable the delivery reads on demand.
+
+Allow additional memory for RocksDB, each active delivery's current piece, and the first piece held by a request before delivery. The limit on speculative reads does not bound process memory. Hogan reuses idle piece buffers within the RAM target. HTTP/1.0 responses, ESI includes and backend refreshes after a 304 can require the whole body in RAM, even above the retention threshold.
 
 ## Read failures
 
 Because Hogan restores stubs without reading bodies at startup, a corrupt or unreadable disk body is discovered when requested. Add `hogan.stale()` in `vcl_deliver` and `vcl_backend_refresh` (shown in the [README](../README.md#3-add-the-vcl-hooks)) even when tags are disabled:
 
-- In `vcl_deliver` (after any edits to `resp.status`, `ETag`, or `Last-Modified`), `hogan.stale()` removes failed-header placeholders and pre-reads disk bodies before response headers go to the client. On failure it kills the object and returns `true` so `return (restart)` fetches a clean copy from the origin. It skips body reads for `HEAD`, bodyless statuses, zero-length objects, and `304` responses.
+- In `vcl_deliver`, call `hogan.stale()` after any `std.rollback()` and changes to `resp.status`, `ETag` or `Last-Modified`. A rollback discards the checked piece. Hogan rejects failed header loads and checks the first piece before sending headers. It checks the entire body for HTTP/1.0 and ESI includes because a partial response could otherwise look complete. A failure invalidates the object and returns `true` so `return (restart)` can fetch a fresh copy. The check skips bodies for `HEAD`, bodyless statuses, empty objects and client responses of `304`.
 - In `vcl_backend_refresh`, after an origin `304`, `hogan.stale()` verifies the old disk body before Vinyl copies it. On failure it kills the old object so `return (retry)` requests a full response from the origin.
 
-Without these calls, a failed header read serves an empty 503 placeholder (`c_placeholder`), and a failed body read cuts the client response short or silently drops an ESI include (`c_body_read_fail`).
+If a later piece fails after headers, Hogan invalidates the entry and sends no more body bytes. HTTP/1.1 clients see a short body or an incomplete chunked transfer. HTTP/2 clients receive a stream reset. Discard the incomplete response and retry the request. Hogan never appends a fresh response to the verified prefix. The next lookup misses.
+
+Without these hooks a failed header read can serve an empty 503 placeholder (`c_placeholder`). A body read failure can interrupt the response or silently omit part of an ESI page (`c_body_read_fail`).
 
 ## RocksDB tuning and direct I/O
 

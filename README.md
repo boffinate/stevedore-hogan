@@ -1,13 +1,13 @@
 # Hogan
 
-Hogan is a persistent storage backend (a *stevedore*) for [Vinyl Cache](https://vinyl-cache.org/) and [Varnish Cache](https://www.varnish.org/) 9.1. It keeps hot responses in RAM and saves everything else to RocksDB on disk, making it ideal for ecommerce stores and large websites with millions of pages.
+Hogan is a persistent storage backend (a *stevedore*) for [Vinyl Cache](https://vinyl-cache.org/) and [Varnish Cache](https://www.varnish.org/) 9.1.1. It keeps hot responses in RAM and saves cacheable objects to RocksDB.
 
 ## Why Hogan?
 
 - **Cut RAM costs:** Store tens or hundreds of gigabytes of pages on NVMe while keeping only hot bodies and small stubs (~500 bytes per disk-only object) in RAM.
-- **Stay warm across restarts:** Cached objects and bans survive clean stops and restarts, so maintenance and upgrades do not empty your cache and hammer your origin.
+- **Stay warm across restarts.** Clean restarts with the same storage format keep cached objects and bans. Upgrading from format 5 to 6 or rolling back starts with a [cold cache](docs/persistence.md#format-compatibility-and-multiple-stores).
 - **Built-in persistent cache tagging:** Tag responses (such as `product-123`) and invalidate every older matching object across RAM and disk in milliseconds, without losing tags on restart.
-- **Strict freshness by design:** Mid-fetch purges cannot publish stale pages, disk read failures refetch cleanly from the origin, and crashes start empty so purged content can never come back.
+- **Protect freshness.** Hogan rejects responses invalidated during a fetch and starts empty after a crash.
 - **Built on Meta's battle-tested RocksDB:** Instead of a custom storage engine with its own on-disk edge cases, Hogan delegates files, checksums, and space reclamation to RocksDB, growing disk usage dynamically as your cache fills.
 
 <picture>
@@ -26,7 +26,7 @@ flowchart LR
     Vinyl -. "miss or refetch" .-> Origin
 ```
 
-Vinyl keeps a hash table of cached URLs in RAM, and Hogan attaches a small stub to each entry so lookups and expiry checks never touch disk. Hot response bodies stay in RAM, while cold bodies are reloaded from RocksDB on demand. For a fuller walkthrough with diagrams, see [How Hogan works](docs/how-hogan-works.md).
+Vinyl keeps a hash table of cached URLs in RAM, and Hogan attaches a small stub to each entry. On a disk hit for a body larger than 1 MiB, Hogan can start sending verified pieces while it reads the rest. See [How Hogan works](docs/how-hogan-works.md) and [Sizing for large objects](docs/persistence.md#sizing-for-large-objects).
 
 ## Quick start
 
@@ -58,13 +58,14 @@ Here, the first `hogan` is the store name, the second selects the storage backen
 
 ### 3. Add the VCL hooks
 
-Add these checks to your VCL so a failed disk read triggers a clean refetch instead of a truncated response, and keep-alive client connections close cleanly when the cache stops:
+Use these checks even if tags are disabled. If a read fails before headers, the hooks let Vinyl fetch a fresh copy. If a later piece fails during delivery, the transfer fails and the next request goes to the origin. See [Read failures](docs/memory.md#read-failures).
 
 ```vcl
 import hogan from "/opt/hogan/lib/libvmod_hogan.so";
 
 sub vcl_deliver {
-    # Call after any changes to resp.status, ETag, or Last-Modified.
+    # A rollback discards the checked first piece. Call after std.rollback()
+    # and after changes to resp.status, ETag or Last-Modified.
     if (hogan.stale()) { return (restart); }
     if (hogan.stopping("hogan")) { set resp.http.Connection = "close"; }
 }

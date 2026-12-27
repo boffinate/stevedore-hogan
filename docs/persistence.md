@@ -9,11 +9,17 @@ For the lifecycle diagram of clean stops vs crashes, see [How Hogan works](how-h
 Saves, metadata updates (TTL/ban changes), and deletes share one ordered in-memory queue. A single background writer commits them to RocksDB in batches (up to 256 mixed records, or 2,048 metadata-only records).
 
 - `queue=` caps pending save-record bytes. A finished fetch whose save does not fit in the queue is not saved: the object is served from RAM like any other, but it is gone after a restart, and once evicted its next request goes to the origin (`c_queue_full`). The fetch does not wait for room. This avoids holding a worker and a finished body until the writer makes progress. Capacity removals happen when the new object is admitted; refusing its save does not restore an earlier saved victim.
-- A save larger than `queue=` is made only when it finds the queue empty. A site with large bodies should size `queue=` to hold several of the largest.
+- Without `disk=`, a save larger than `queue=` can enter an empty queue. With `disk=`, the complete record must fit both `queue=` and one sixteenth of the disk target.
 - Deletes, metadata updates and ban lists always queue, and do not count against `queue=`.
 - If `c_queue_full` rises, saves are arriving faster than the writer accepts them. A larger `queue=` can absorb short bursts; sustained overload needs fewer new objects or more writer capacity.
 - `linger=1000` (default 1 ms) lets the writer wait briefly to build a fuller batch. Shutdown or a save turned away for a full queue ends the wait early.
 - If an object is freed before its queued save starts, Hogan cancels the save without writing (`c_cancel`).
+
+### Sizing for large objects
+
+Hogan holds the complete fetch in RAM before queuing a save. Include headers, metadata and piece keys when sizing the queue. A 100 MiB response needs more than 100 MiB of queue space. For example, `-s hogan=hogan,/var/lib/hogan,512M,disk=8G,queue=128M` can save one such object. Allow more RAM and queue space for simultaneous fills, and check the disk reserve at startup. Splitting saved bodies improves reads without increasing the maximum save size.
+
+With `disk=`, a known length over the limit goes to Transient storage. A response that grows past the limit during the fetch may stay in RAM without a disk copy. See [Object and disk limits](storage-limits.md).
 
 ## What survives a stop or crash
 
@@ -110,5 +116,6 @@ At startup, Hogan raises the soft open-file limit (`RLIMIT_NOFILE`) to the hard 
 ## Format compatibility and multiple stores
 
 - **One persistent store per child:** Two persistent Hogan stores in one `vinyld` child are unsupported because their startup restores share Vinyl's ban list.
-- **No automatic migration between on-disk formats:** Hogan uses storage format 5 with five column families (`default`, `meta`, `fixed`, `body`, `tag_gen`). If an older or incompatible object format is detected, Hogan clears object records while keeping bans (`c_restore_skip`). If a database contains unexpected column families or a non-zero legacy `tag_gen_floor`, startup fails; start from a fresh empty directory instead.
+- **Plan for a cold cache when switching formats.** Hogan uses format 6 with the same five column families (`default`, `meta`, `fixed`, `body`, `tag_gen`). On a healthy store after a clean stop, moving from format 5 to 6 or back clears incompatible objects of **all sizes** (`c_restore_skip`). Allow for extra origin traffic. Tag purge history survives. The format change leaves the ban records alone, but the engine can retire bans once no older objects remain. Never restore a snapshot that missed invalidations.
+- **Experimental stores.** A format 6 store with a different piece size refuses to open. Start with its matching build or an empty directory. Unexpected column families or a nonzero legacy `tag_gen_floor` also require a fresh directory.
 - **Changing `tags=`:** Enabling tags on an existing untagged database, changing the header name, or re-enabling tags clears cached objects before restoration while keeping ID ordering and purge history.

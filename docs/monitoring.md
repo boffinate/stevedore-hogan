@@ -13,7 +13,12 @@ Always read counters alongside Vinyl's logs and RocksDB's `LOG` file in the data
 | `g_resident`, `g_ondisk`, `g_stub` | Saved objects with resident bodies (`g_resident`), saved objects whose bodies are on disk only (`g_ondisk`, including header-resident objects), and disk-only stubs (`g_stub`, subset of `g_ondisk`). |
 | `c_evict`, `c_evict_bytes` | RAM body evictions and bytes freed from RAM (objects remain cached on disk). |
 | `c_attr_evict`, `c_attr_reload`, `c_attr_reload_body` | Whole-object RAM evictions (headers + body), stub reloads, and reloads that fetched the body together with headers (also counted in `c_reload`). |
-| `c_reload`, `c_reload_bytes` | Disk body reloads and body bytes reloaded (excluding attribute prefix). |
+| `c_reload`, `c_reload_bytes` | Successful body reloads, including streamed reads, and bytes read for them. |
+| `c_stream`, `c_stream_bytes`, `c_stream_publish` | Deliveries from disk in pieces, payload bytes handed to the delivery filter and complete bodies kept in RAM. |
+| `c_stream_fail`, `c_stream_park_fallback` | Transfers interrupted by read failures and attempts to prepare a full body when Hogan could not hold the first piece separately. |
+| `g_stream_parked`, `g_stream_ahead`, `g_stream_ahead_limit` | First pieces awaiting delivery, outstanding speculative reads and the store limit on those reads. The first two return to zero when requests finish. |
+| `c_stream_ahead`, `c_stream_ahead_busy`, `c_stream_ahead_limited` | Pieces used from idle workers and attempts declined for lack of a worker or a free slot. A refusal leaves the delivery free to read on demand. |
+| `g_idle_bytes`, `c_idle_reuse` | Bytes in reusable piece buffers within `g_space`, and allocations served from them. |
 | `c_overcommit`, `g_overcommit_bytes`, `c_reclaim` | Reloads that temporarily exceeded the RAM cap, current excess bytes, and background reclamation passes. |
 | `c_placeholder`, `c_body_read_fail`, `c_reload_fail` | Failed header reloads turned into 503 placeholders, failed body-only reloads, and total reload failures (includes the first two). |
 | `c_stub_slim` | Times Vinyl asked to slim an object that was already a disk-only stub (freed 0 body RAM). |
