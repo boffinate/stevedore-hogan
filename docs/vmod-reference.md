@@ -1,6 +1,6 @@
 # VMOD reference
 
-With `vinyl-vmod-hogan`, use `import hogan;`. For a source installation under `/opt/hogan`, import the companion VMOD built alongside `libhogan.so`.
+With `vinyl-stevedore-hogan` or `varnish-stevedore-hogan`, use `import hogan;`. For a source installation under `/opt/hogan`, import the companion VMOD built alongside `libhogan.so`.
 
 ```vcl
 import hogan from "/opt/hogan/lib/libvmod_hogan.so";
@@ -44,7 +44,7 @@ VOID hogan.begin_fetch(STRING store)
 
 Reserves a unique monotonic object ID from `store` before Vinyl contacts the origin. Call in `vcl_backend_fetch` for every backend attempt on a tagged store. Fails the VCL operation if the reservation cannot be made (for example when the store is uncertain).
 
-A tagged response cached without a valid `begin_fetch()` reservation cannot be reused.
+Call this hook only on a store configured with `tags=`. Calling it with tags disabled causes a VCL error. A tagged response cached without a valid `begin_fetch()` reservation cannot be reused.
 
 See [How Hogan works](how-hogan-works.md#tag-invalidation-and-freshness-races) and [Configure tags](disk-tags.md#configure-tags).
 

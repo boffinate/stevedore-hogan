@@ -1,6 +1,6 @@
 # Building and installing
 
-For a packaged Vinyl installation, [install `vinyl-vmod-hogan` and configure the service](../README.md#quick-start). The package includes both libraries and requires the matching Vinyl runtime. The steps below cover source builds and testing.
+For packaged engines, [install `vinyl-stevedore-hogan` or `varnish-stevedore-hogan` and configure the service](../README.md#quick-start). Each package includes both libraries and requires a matching runtime. The steps below cover source builds and testing.
 
 Build and test Hogan inside Docker on Linux (or OrbStack on macOS). Hogan supports unmodified Vinyl Cache 9.1.1 and Varnish Cache 9.1.1. The source harness selects either engine. The packaged harness tests Vinyl Cache distribution packages. Both 9.1.1 engines reset an HTTP/2 stream if a read fails during delivery. With other build versions the delivery hook prepares the whole HTTP/2 body before sending headers.
 
@@ -18,13 +18,9 @@ This script installs `vinyld`, `vinyltest`, and Vinyl's bundled VMODs from the V
 
 Override `VINYL_VERSION`, `VINYL_RELEASE`, and `VINYL_SHA256` at the top of the script to target another packaged release.
 
-### Store directory permissions with packaged Vinyl
+## Store directory permissions
 
-Packaged `vinyld` runs as root and drops privileges to the `vinyl` user for the cache process. If the store directory does not exist yet, Hogan creates it as root and the cache process fails with `Permission denied`. Create and chown the directory before starting `vinyld`:
-
-```sh
-install -d -o vinyl -g vinyl /var/lib/hogan
-```
+The daemon starts as root and drops privileges for the cache worker. If the store directory does not exist, Hogan may create it as root and the worker will fail with `Permission denied`. [Create the directory for the worker](../README.md#2-run) before starting the service. If you override the worker account, make that user the owner.
 
 ## Build from an engine source tree
 

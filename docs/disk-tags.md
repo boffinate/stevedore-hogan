@@ -8,7 +8,7 @@ Tags are disabled by default. To understand how Hogan's shared generation counte
 
 To enable tags on a store, you need all four pieces:
 
-1. `libhogan.so` and `libvmod_hogan.so` built for the exact Vinyl version loading them (see [Building and installing](building.md)).
+1. `libhogan.so` and `libvmod_hogan.so` built for the exact engine version loading them (see [Building and installing](building.md)).
 2. `tags=<header>` in `-s hogan=...`, with your origin returning that header and your VCL preserving it in cached responses.
 3. The VCL calls below (`hogan.begin_fetch()`, `hogan.stale()` in `vcl_hit`, `vcl_deliver`, and `vcl_backend_refresh`, `hogan.stopping()`, and the final-restart `pass` guard). Setting `tags=` alone is not enough: responses without a `begin_fetch()` reservation cannot be reused.
 4. An authenticated purge route calling `hogan.invalidate(store, tag)`. Treat a `false` return or dropped connection as an incomplete purge and retry it.
@@ -17,7 +17,7 @@ Enabling tags on an existing database, changing the tag header name, or re-enabl
 
 ## Configure tags
 
-Start `vinyld` with `tags=<header>`. These examples use a source build under `/opt/hogan`. With `vinyl-vmod-hogan`, keep the [packaged service paths](../README.md#2-run), add `tags=X-Cache-Tags` to the store options and use `import hogan;` in VCL.
+Start `vinyld` or `varnishd` with `tags=<header>`. These examples use a source build under `/opt/hogan`. With either Hogan package, keep the [packaged service paths](../README.md#2-run), add `tags=X-Cache-Tags` to the store options and use `import hogan;` in VCL.
 
 ```sh
 vinyld -f /etc/vinyl/default.vcl \
