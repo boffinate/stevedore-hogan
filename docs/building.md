@@ -1,6 +1,6 @@
 # Building and installing
 
-Build and test Hogan inside Docker on Linux (or OrbStack on macOS). Hogan supports unmodified Vinyl Cache and Varnish Cache 9.1. The source harness selects either engine; the packaged harness tests Vinyl Cache distribution packages.
+Build and test Hogan inside Docker on Linux (or OrbStack on macOS). Hogan supports unmodified Vinyl Cache 9.1.1 and Varnish Cache 9.1.1. The source harness selects either engine. The packaged harness tests Vinyl Cache distribution packages. Both 9.1.1 engines reset an HTTP/2 stream if a read fails during delivery. With other build versions the delivery hook prepares the whole HTTP/2 body before sending headers.
 
 Neither engine installs its internal storage headers or checks stevedore extension ABI versions at load time. Always build `libhogan.so` and `libvmod_hogan.so` against the exact engine source version that will load them. A common source tree does not make the compiled libraries interchangeable.
 
@@ -40,9 +40,9 @@ Run these commands from the repository root. You need Docker, Git, and `sha256su
    ```sh
    mkdir -p .work
    git clone --no-checkout https://code.vinyl-cache.org/vinyl-cache/vinyl-cache.git \
-       .work/vinyl-8b4fcbe36
-   git -C .work/vinyl-8b4fcbe36 checkout --detach 8b4fcbe36
-   git -C .work/vinyl-8b4fcbe36 submodule update --init --recursive
+       .work/vinyl-0941fd91a
+   git -C .work/vinyl-0941fd91a checkout --detach 0941fd91a
+   git -C .work/vinyl-0941fd91a submodule update --init --recursive
 
    git clone --no-checkout https://github.com/varnish/varnish.git \
        .work/varnish-590f84a4f

@@ -40,7 +40,7 @@ The image is built from tarballs only, and nothing is fetched while it builds: a
 
 | Source | Tarball | Why |
 | --- | --- | --- |
-| Vinyl `8b4fcbe36dc0` with vtest2 `075be0599d36` | `vinyl-8b4fcbe36-vtest2-075be05.tar.gz` | The Vinyl Hogan is built and tested against (`VINYL_COMMIT` in `scripts/docker-test.sh`). Built without patches. |
+| Vinyl 9.1.1 `0941fd91aa4e` with vtest2 `075be0599d36` | `vinyl-0941fd91a-vtest2-075be05.tar.gz` | The supported Vinyl release Hogan is built and tested against (`VINYL_COMMIT` in `scripts/docker-test.sh`). Built without patches. |
 | Slash `5c934c90d670` | `slash-5c934c9.tar.gz` | Upstream Fellow storage, without the local cachetag/shutdown patch stack. |
 | libvmod-cachetag 1.0.4 `120441fc70c9` | `cachetag-120441f.tar.gz` | Production cachetag VMOD and the xkey compatibility header. |
 | varnish-modules `7abe0e2a59a6` | `varnish-modules-7abe0e2.tar.gz` | xkey. Only `vmod_xkey.c` and its `.vcc` and `.vsc` are built. |

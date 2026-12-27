@@ -52,7 +52,7 @@ set -eu
 HOGAN_DIR=$(cd "$(dirname "$0")/.." && pwd)
 HOGAN_ENGINE=${HOGAN_ENGINE:-vinyl}
 case "$HOGAN_ENGINE" in
-    vinyl) DEFAULT_COMMIT=8b4fcbe36 ;;
+    vinyl) DEFAULT_COMMIT=0941fd91a ;;
     varnish) DEFAULT_COMMIT=590f84a4f ;;
     *) echo "unsupported HOGAN_ENGINE: $HOGAN_ENGINE (expected vinyl or varnish)" >&2; exit 2 ;;
 esac
