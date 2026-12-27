@@ -10,7 +10,10 @@
  *   fixed	URL digest, oa_present, VXID, length, flags, Vary, and packed
  *		tag digests, written once
  *   body	headers, ESI data, gzip bits, last-modified, and response body,
- *		written once with BlobDB enabled
+ *		written once with BlobDB enabled. A body longer than 1 MiB is
+ *		stored next to this record instead, in pieces of up to 1 MiB
+ *		keyed by the object id and a 4-byte big-endian index, so that a
+ *		delivery can send each one as soon as it is read
  *
  * The default column family holds Vinyl bans, id_mark, and tag_gen boundary
  * keys; cf_tag_gen holds the latest purge generation per 16-byte tag digest.
@@ -137,10 +140,29 @@
 
 /* Every record carries the format version. A database written in another
  * format is cleared by the loader, not converted. */
-#define HOGAN_FORMAT_VERSION 5
-#define HOGAN_META_MAGIC     0x354d4748 /* "HGM5" */
-#define HOGAN_FIXED_MAGIC    0x35464748 /* "HGF5" */
-#define HOGAN_ATTR_MAGIC     0x35414748 /* "HGA5" */
+#define HOGAN_FORMAT_VERSION 6
+#define HOGAN_META_MAGIC     0x364d4748 /* "HGM6" */
+#define HOGAN_FIXED_MAGIC    0x36464748 /* "HGF6" */
+#define HOGAN_ATTR_MAGIC     0x36414748 /* "HGA6" */
+
+/* The split point is part of the disk format. Only fixtures vary it. */
+#define HOGAN_PIECE_SIZE (1U << 20)
+#define HOGAN_PIECE_KEY	 12
+#define HOGAN_PIECE_MIN	 (64U << 10)
+/* RocksDB reads a piece into one buffer and copies it into another, and an
+ * allocator may give an allocation of several MiB straight back to the
+ * kernel when it is freed (jemalloc does from 8 MiB). Every read would then
+ * wait for new pages for both buffers, which costs more than the read. */
+#define HOGAN_PIECE_MAX (4U << 20)
+
+#define HOGAN_AHEAD_STORE_MAX 32
+/* Maximum depth per stream and the seconds per MiB above which sending a
+ * piece counts as slow and the ones after it are not read ahead. */
+#define HOGAN_AHEAD_MAX	 4
+#define HOGAN_AHEAD_SLOW 2e-3
+/* For a delete of an object whose body length is not known. */
+#define HOGAN_LEN_UNKNOWN	UINT64_MAX
+#define HOGAN_MAX_POINT_DELETES 4096
 
 /* disk=: live bytes are kept at or under this share of it. Above about
  * 0.55, saves stopped right after a fill, when the oldest blob files still
@@ -180,6 +202,9 @@ static const char hogan_ban_prefix[] = "ban+";
  * another format is cleared, and the cache restarts. Moved ahead a block
  * at a time, in the batch of the first save that needs it. */
 static const char hogan_idmark_key[] = "id_mark";
+/* CF default: 8 bytes, big-endian. The piece size the store was written with,
+ * which with the body length says where each body is. */
+static const char hogan_piece_size_key[] = "piece";
 static const char hogan_taggen_floor_key[] = "tag_gen_floor";
 static const char hogan_taggen_high_key[] = "tag_gen_high";
 #define HOGAN_ID_BLOCK (1ULL << 20)
@@ -261,6 +286,9 @@ struct hogan_rec {
 		struct {
 			/* The charge of the records deleted, for rec_bytes. */
 			uint64_t qbytes;
+			/* For the keys of the pieces; HOGAN_LEN_UNKNOWN for a
+			 * placeholder. */
+			uint64_t body_len;
 		} del;
 		/* Vinyl's exported list, and the bound of the ban+ keys it
 		 * replaces: those numbered below it (hogan_banexport()). */
@@ -390,6 +418,12 @@ struct hogan_res {
 	uint16_t	  ndigests;
 	/* Listed on unsaved_list rather than res_list. Under res_mtx. */
 	uint8_t unsaved;
+	/* A delivery is collecting the pieces of the body to publish them
+	 * (hogan_keep_claim()). Atomic, under no lock. */
+	uint8_t keeping;
+	/* When the body was last sent from disk (hogan_stream_again()), or 0.
+	 * Atomic, under no lock. */
+	uint32_t streamed;
 };
 
 _Static_assert(sizeof(struct hogan_obj) == 48, "hogan_obj grew");
@@ -460,6 +494,15 @@ struct hogan_sc {
 
 	struct lock mtx;
 	VCL_BYTES   mem_alloc;
+	/* Unused buffers of one piece each, the last freed first, for the
+	 * next pieces: allocated and freed by whichever threads read and evict
+	 * bodies, they would pile up in the allocator's arenas while others
+	 * ask the kernel for more. They only take what mem_alloc leaves of the
+	 * RAM size (hogan_space_locked()). */
+	struct hogan_idle *idle;
+	VCL_BYTES	   idle_bytes;
+	/* Bytes deliveries have read from disk. Atomic. */
+	uint64_t streamed;
 
 	pthread_mutex_t res_mtx;
 	VTAILQ_HEAD(hogan_reshead, hogan_res) res_list;
@@ -474,6 +517,9 @@ struct hogan_sc {
 	 * oh->mtx, so whoever holds it must never wait for an oh->mtx. */
 	pthread_mutex_t	     stripes[HOGAN_STRIPES];
 	struct hogan_mstripe meta_stripes[HOGAN_STRIPES];
+	/* Full preparation may take the reload stripe to publish, but
+	 * must never wait for a client collecting a body as it sends. */
+	pthread_mutex_t prepare[HOGAN_STRIPES];
 
 	uint64_t next_id;
 	/* Writer thread only: the mark as queued in a batch, and as last
@@ -526,11 +572,22 @@ struct hogan_sc {
 		size_t	  memtable;
 		size_t	  blockcache;
 		uint64_t  min_blob;
-		int	  direct_reads;
-		int	  direct_writes;
-		int	  blob_gc;
-		double	  gc_cutoff;
-		int	  max_open_files;
+		/* The longest body kept in one record; 0 never splits one. */
+		unsigned piece;
+		/* Whether a delivery of a split body leaves it in RAM: never,
+		 * always, or 2, once it is asked for again soon enough
+		 * (hogan_stream_again()). */
+		unsigned stream_retain;
+		/* How many pieces a delivery has read while it sends the one
+		 * before them. Up to so many per delivery wait in RAM without
+		 * being counted against the RAM size, as the first piece does
+		 * that hogan.stale() reads (struct hogan_park). */
+		unsigned readahead;
+		int	 direct_reads;
+		int	 direct_writes;
+		int	 blob_gc;
+		double	 gc_cutoff;
+		int	 max_open_files;
 		/* The caps; 0 when off. */
 		uint64_t cap_objects;
 		uint64_t cap_disk;
@@ -789,12 +846,17 @@ struct hogan_sc {
 #ifdef HOGAN_DEBUG
 	uint64_t test_read_fail;
 	uint64_t test_reads; /* atomic */
+	int	 test_park_fail;
+	uint64_t test_piece_fail;
+	uint64_t test_piece_reads; /* atomic */
+	unsigned test_ahead_delay; /* µs */
 	char	*test_write_fail;
 	unsigned test_nofile;
 	char	*test_write_gate;
 	char	*test_flush_fail;
 	char	*test_late_free;
 	uint64_t test_late_ids[16];
+	uint64_t test_late_lens[16];
 	unsigned test_late_n; /* atomic */
 	unsigned test_free_delay; /* µs */
 	unsigned test_esi_nuke;
@@ -830,7 +892,8 @@ struct hogan_sc {
 struct hogan_st {
 	unsigned magic;
 #define HOGAN_ST_MAGIC 0x48535432
-	struct storage	 s;
+	struct storage s;
+	/* The bytes counted in mem_alloc: s.space, or 0 (hogan_seg_new()). */
 	size_t		 sz;
 	struct hogan_sc *sc;
 	/* Only the allocation containing struct object owns a resident record.
@@ -902,7 +965,7 @@ struct hogan_fixed {
 	uint16_t vary_len;
 	uint8_t	 fa_flags; /* OA_FLAGS */
 	/* Bit zero agrees with the packed tag payload. Rejecting other bits
-	 * prevents an unknown record layout from being restored as format 5. */
+	 * prevents an unknown record layout from being restored as this format. */
 	uint8_t flags;
 	/* The headers and ESI data in front of the body in the body record,
 	 * so the loader can count the object's size for the caps without
@@ -913,7 +976,9 @@ struct hogan_fixed {
 
 /* CF body: the value starts with this, then headers_len bytes of
  * OA_HEADERS, esidata_len bytes of OA_ESIDATA and the body, whose length
- * is the fixed record's OA_LEN. One Get returns all of it. */
+ * is the fixed record's OA_LEN. One Get returns all of it, unless the body
+ * spans several pieces: then the value ends with the ESI data, and the
+ * body is in the piece records. */
 struct hogan_attr {
 	uint32_t magic;
 	uint16_t version;
@@ -1035,6 +1100,13 @@ static inline struct hogan_res *hogan_res_of(const struct objcore *oc)
 		return NULL;
 	CAST_OBJ_NOTNULL(hs, o->objstore->priv, HOGAN_ST_MAGIC);
 	return __atomic_load_n(&hs->res, __ATOMIC_ACQUIRE);
+}
+
+/* Whether the body is in piece records. Valid with FA_FINAL, and never true
+ * of a placeholder, whose length is 0. */
+static inline int hogan_split(const struct hogan_sc *sc, const struct hogan_obj *ho)
+{
+	return hogan_npieces(hogan_body_len(ho), sc->cfg.piece) > 0;
 }
 
 /* Call with res_mtx held, or before publishing the object wrapper. */
@@ -1520,11 +1592,18 @@ static size_t hogan_evict_round(struct hogan_sc *sc, size_t want, int *more)
 
 static uint64_t hogan_obj_ram(const struct object *o);
 
+/* In the buffer it stands for. */
+struct hogan_idle {
+	struct hogan_idle *next;
+};
+
 /* Call with sc->mtx held. Set rather than adjusted: a forced reload takes
  * mem_alloc past mem_max, and these gauges are unsigned. */
 static void hogan_space_locked(struct hogan_sc *sc)
 {
 
+	assert(sc->idle_bytes == 0 || sc->mem_alloc + sc->idle_bytes <= sc->cfg.mem_max);
+	sc->stats->g_idle_bytes = (uint64_t)sc->idle_bytes;
 	sc->stats->g_bytes = (uint64_t)sc->mem_alloc;
 	if (sc->mem_alloc < sc->cfg.mem_max) {
 		sc->stats->g_space = (uint64_t)(sc->cfg.mem_max - sc->mem_alloc);
@@ -1532,6 +1611,64 @@ static void hogan_space_locked(struct hogan_sc *sc)
 	} else {
 		sc->stats->g_space = 0;
 		sc->stats->g_overcommit_bytes = (uint64_t)(sc->mem_alloc - sc->cfg.mem_max);
+	}
+}
+
+/* A buffer from the idle list, or NULL when it has none of this size. Call
+ * with sc->mtx held, and hogan_space_locked() after it. */
+static void *hogan_idle_take_locked(struct hogan_sc *sc, size_t size)
+{
+	struct hogan_idle *b;
+
+	b = sc->idle;
+	if (b == NULL || size != sc->cfg.piece)
+		return NULL;
+	sc->idle = b->next;
+	sc->idle_bytes -= (VCL_BYTES)size;
+	sc->stats->c_idle_reuse++;
+	return b;
+}
+
+/* Whether the idle list took the buffer, which mem_alloc no longer counts.
+ * Call with sc->mtx held, and hogan_space_locked() after it. */
+static int hogan_idle_put_locked(struct hogan_sc *sc, void *ptr, size_t size)
+{
+	struct hogan_idle *b = ptr;
+
+	if (sc->cfg.piece == 0 || size != sc->cfg.piece ||
+	    sc->mem_alloc + sc->idle_bytes + (VCL_BYTES)size > sc->cfg.mem_max)
+		return 0;
+	b->next = sc->idle;
+	sc->idle = b;
+	sc->idle_bytes += (VCL_BYTES)size;
+	return 1;
+}
+
+/* Count bytes against the RAM size, with sc->mtx held. Returns the idle
+ * buffers there is no room for any more, for hogan_idle_free() once the lock
+ * is released. */
+static struct hogan_idle *hogan_ram_charge_locked(struct hogan_sc *sc, size_t bytes)
+{
+	struct hogan_idle *b, *drop = NULL;
+
+	sc->mem_alloc += (VCL_BYTES)bytes;
+	while ((b = sc->idle) != NULL && sc->mem_alloc + sc->idle_bytes > sc->cfg.mem_max) {
+		sc->idle = b->next;
+		sc->idle_bytes -= (VCL_BYTES)sc->cfg.piece;
+		b->next = drop;
+		drop = b;
+	}
+	hogan_space_locked(sc);
+	return drop;
+}
+
+static void hogan_idle_free(struct hogan_idle *drop)
+{
+	struct hogan_idle *b;
+
+	while ((b = drop) != NULL) {
+		drop = b->next;
+		free(b);
 	}
 }
 
@@ -1562,11 +1699,12 @@ enum hogan_alloc_mode {
 static struct storage *hogan_alloc_ram(
     struct hogan_sc *sc, size_t size, enum hogan_alloc_mode mode, int *over)
 {
-	struct hogan_st *hs;
-	unsigned	 attempt, tries = 0, empty = 0;
-	size_t		 want, freed = 0, f;
-	int		 ok = 0, last = 0, nofree = 0, wentover = 0, more;
-	void		*p;
+	struct hogan_st	  *hs;
+	struct hogan_idle *drop = NULL;
+	unsigned	   attempt, tries = 0, empty = 0;
+	size_t		   want, freed = 0, f;
+	int		   ok = 0, last = 0, nofree = 0, wentover = 0, more;
+	void		  *p = NULL;
 
 	assert(size <= UINT_MAX);
 
@@ -1592,8 +1730,8 @@ static struct storage *hogan_alloc_ram(
 		}
 		want = size;
 		if (ok) {
-			sc->mem_alloc += size;
-			hogan_space_locked(sc);
+			p = hogan_idle_take_locked(sc, size);
+			drop = hogan_ram_charge_locked(sc, size);
 		} else if (sc->mem_alloc > sc->cfg.mem_max) {
 			/* Drop the overshoot too. Otherwise each allocation
 			 * only drops its own size, and the overshoot stays
@@ -1619,7 +1757,9 @@ static struct storage *hogan_alloc_ram(
 		}
 	}
 
-	p = malloc(size);
+	hogan_idle_free(drop);
+	if (p == NULL)
+		p = malloc(size);
 	ALLOC_OBJ(hs, HOGAN_ST_MAGIC);
 	if (p == NULL || hs == NULL) {
 		free(p);
@@ -1644,6 +1784,61 @@ static struct storage *hogan_alloc_ram(
 	return &hs->s;
 }
 
+/* A segment for a piece that may be kept, not counted against the RAM size
+ * until hogan_seg_count(): one read ahead belongs to nobody until the
+ * delivery gets to it. Returns NULL only when malloc fails. */
+static struct storage *hogan_seg_new(struct hogan_sc *sc, size_t size)
+{
+	struct hogan_st *hs;
+	void		*p;
+
+	assert(size > 0 && size <= UINT_MAX);
+	Lck_Lock(&sc->mtx);
+	sc->stats->c_req++;
+	p = hogan_idle_take_locked(sc, size);
+	hogan_space_locked(sc);
+	Lck_Unlock(&sc->mtx);
+	if (p == NULL)
+		p = malloc(size);
+	ALLOC_OBJ(hs, HOGAN_ST_MAGIC);
+	if (p == NULL || hs == NULL) {
+		free(p);
+		free(hs);
+		Lck_Lock(&sc->mtx);
+		sc->stats->c_fail++;
+		Lck_Unlock(&sc->mtx);
+		return NULL;
+	}
+	hs->sc = sc;
+	hs->s.magic = STORAGE_MAGIC;
+	hs->s.priv = hs;
+	hs->s.ptr = p;
+	hs->s.space = (unsigned)size;
+	return &hs->s;
+}
+
+/* Count a segment from hogan_seg_new(), like an HA_FORCE allocation. Returns
+ * whether that went past the RAM size. */
+static int hogan_seg_count(struct storage *st)
+{
+	struct hogan_st	  *hs;
+	struct hogan_sc	  *sc;
+	struct hogan_idle *drop;
+	int		   over;
+
+	CHECK_OBJ_NOTNULL(st, STORAGE_MAGIC);
+	CAST_OBJ_NOTNULL(hs, st->priv, HOGAN_ST_MAGIC);
+	AZ(hs->sz);
+	sc = hs->sc;
+	hs->sz = st->space;
+	Lck_Lock(&sc->mtx);
+	drop = hogan_ram_charge_locked(sc, hs->sz);
+	over = sc->mem_alloc > sc->cfg.mem_max;
+	Lck_Unlock(&sc->mtx);
+	hogan_idle_free(drop);
+	return over;
+}
+
 static struct storage *hogan_alloc(const struct stevedore *stv, size_t size)
 {
 	struct hogan_sc *sc;
@@ -1656,17 +1851,21 @@ static void hogan_free(struct storage *s)
 {
 	struct hogan_sc *sc;
 	struct hogan_st *hs;
+	void		*p;
 
 	CHECK_OBJ_NOTNULL(s, STORAGE_MAGIC);
 	CAST_OBJ_NOTNULL(hs, s->priv, HOGAN_ST_MAGIC);
 	sc = hs->sc;
-	assert(hs->sz == hs->s.space);
+	assert(hs->sz == hs->s.space || hs->sz == 0);
+	p = hs->s.ptr;
 	Lck_Lock(&sc->mtx);
 	assert(sc->mem_alloc >= (VCL_BYTES)hs->sz);
 	sc->mem_alloc -= hs->sz;
+	if (hogan_idle_put_locked(sc, p, hs->s.space))
+		p = NULL;
 	hogan_space_locked(sc);
 	Lck_Unlock(&sc->mtx);
-	free(hs->s.ptr);
+	free(p);
 	FREE_OBJ(hs);
 }
 
@@ -1701,10 +1900,11 @@ static void hogan_res_free(struct hogan_sc *sc, struct hogan_res *res)
 static void hogan_res_attach_digests(
     struct hogan_sc *sc, struct objcore *oc, const struct hg_digest *digests, unsigned n)
 {
-	struct hogan_res *res;
-	struct hg_digest *buf;
-	size_t		  sz;
-	int		  over = 0, attached = 0;
+	struct hogan_res  *res;
+	struct hg_digest  *buf;
+	struct hogan_idle *drop;
+	size_t		   sz;
+	int		   over = 0, attached = 0;
 
 	if (n == 0 || n > UINT16_MAX)
 		return;
@@ -1717,10 +1917,10 @@ static void hogan_res_attach_digests(
 	/* Charge before attaching under res_mtx so a concurrent eviction or
 	 * free cannot uncharge before mem_alloc reflects these bytes. */
 	Lck_Lock(&sc->mtx);
-	sc->mem_alloc += (VCL_BYTES)sz;
+	drop = hogan_ram_charge_locked(sc, sz);
 	over = (sc->mem_alloc > sc->cfg.mem_max);
-	hogan_space_locked(sc);
 	Lck_Unlock(&sc->mtx);
+	hogan_idle_free(drop);
 
 	PTOK(pthread_mutex_lock(&sc->res_mtx));
 	res = hogan_res_of(oc);
@@ -1756,6 +1956,7 @@ static void hogan_res_attach_digests(
 static void hogan_tag_pending_to_ram(struct hogan_sc *sc, uint64_t id)
 {
 	struct hogan_tag_pending *p;
+	struct hogan_idle	 *drop;
 	size_t			  bytes = 0;
 	int			  over;
 
@@ -1774,10 +1975,10 @@ static void hogan_tag_pending_to_ram(struct hogan_sc *sc, uint64_t id)
 	if (bytes == 0)
 		return;
 	Lck_Lock(&sc->mtx);
-	sc->mem_alloc += (VCL_BYTES)bytes;
+	drop = hogan_ram_charge_locked(sc, bytes);
 	over = (sc->mem_alloc > sc->cfg.mem_max);
-	hogan_space_locked(sc);
 	Lck_Unlock(&sc->mtx);
+	hogan_idle_free(drop);
 	if (over)
 		hogan_reclaim_wake(sc);
 }
@@ -2168,12 +2369,13 @@ static size_t hogan_evict_unsaved(struct hogan_sc *sc, size_t want, int *more)
 	return freed;
 }
 
-/* A delivery holds its reloaded object but no Hogan lock here. Reclaim
+/* A delivery holds its object but no eviction or reload lock here. Reclaim
  * only the actual excess, so concurrent readers of one stub do not each
  * evict an estimated body before discovering that another reader loaded it.
  * Each reload reclaims at most its own allocations when concurrent reloads
- * observe the same excess; whole-object victims can exceed that target. */
-static int hogan_reclaim_delivery(struct hogan_sc *sc, size_t budget)
+ * observe the same excess; whole-object victims can exceed that target.
+ * need is room to leave free besides. Returns whether there is less. */
+static int hogan_reclaim_delivery(struct hogan_sc *sc, size_t need, size_t budget)
 {
 	size_t	 over, freed;
 	unsigned tries = 0, empty = 0;
@@ -2181,8 +2383,9 @@ static int hogan_reclaim_delivery(struct hogan_sc *sc, size_t budget)
 
 	for (;;) {
 		Lck_Lock(&sc->mtx);
-		over =
-		    sc->mem_alloc > sc->cfg.mem_max ? (size_t)(sc->mem_alloc - sc->cfg.mem_max) : 0;
+		over = sc->mem_alloc + (VCL_BYTES)need > sc->cfg.mem_max
+		    ? (size_t)(sc->mem_alloc + (VCL_BYTES)need - sc->cfg.mem_max)
+		    : 0;
 		Lck_Unlock(&sc->mtx);
 		if (over == 0 || tries >= 4 || budget == 0)
 			return over != 0;
@@ -2995,25 +3198,45 @@ static size_t hogan_attr_check(const char *val, size_t len, uint64_t body_len, s
 	return (size_t)want;
 }
 
-/* Every record of one object, in every column family keyed by id. */
-static void hogan_wb_delete(const struct hogan_sc *sc, rocksdb_writebatch_t *wb, uint64_t id)
+/* Every record of one object, in every column family keyed by id, and the
+ * pieces of its body. The pieces go one by one: a range delete for each
+ * object deleted would leave as many range tombstones for every later read
+ * to look through. Bound the batch even if a rejected record claims a
+ * huge length. A range covers all its pieces without trusting that length. */
+static void hogan_wb_delete(
+    const struct hogan_sc *sc, rocksdb_writebatch_t *wb, uint64_t id, uint64_t body_len)
 {
-	char	 key[8];
+	char	 key[8], pkey[HOGAN_PIECE_KEY];
+	uint64_t k, n;
 	unsigned u;
 
 	hogan_key(id, key);
 	for (u = 0; u < HOGAN_OBJ_CFS; u++)
 		rocksdb_writebatch_delete_cf(wb, sc->obj_cfs[u], key, sizeof key);
+	n = hogan_npieces(body_len, sc->cfg.piece);
+	if (n > HOGAN_MAX_POINT_DELETES || (body_len == HOGAN_LEN_UNKNOWN && sc->cfg.piece)) {
+		/* No object is ever given this id. */
+		assert(id < UINT64_MAX);
+		hogan_piece_key(id, 0, pkey);
+		hogan_key(id + 1, key);
+		rocksdb_writebatch_delete_range_cf(
+		    wb, sc->cf_body, pkey, sizeof pkey, key, sizeof key);
+		return;
+	}
+	for (k = 0; k < n; k++) {
+		hogan_piece_key(id, k, pkey);
+		rocksdb_writebatch_delete_cf(wb, sc->cf_body, pkey, sizeof pkey);
+	}
 }
 
 /* After the final close, when the writer has gone. */
-static void hogan_db_delete(struct hogan_sc *sc, uint64_t id)
+static void hogan_db_delete(struct hogan_sc *sc, uint64_t id, uint64_t body_len)
 {
 	rocksdb_writebatch_t *wb;
 	char		     *err = NULL;
 
 	wb = rocksdb_writebatch_create();
-	hogan_wb_delete(sc, wb, id);
+	hogan_wb_delete(sc, wb, id, body_len);
 	rocksdb_write(sc->db, sc->wopt_sync, wb, &err);
 	rocksdb_writebatch_destroy(wb);
 	/* For the compaction request in a quiet cache, like the writer's
@@ -3267,6 +3490,44 @@ static inline void hogan_wake(struct hogan_sc *sc, int wake)
 		PTOK(pthread_cond_signal(&sc->q.work));
 }
 
+/* Copy a body into the batch in pieces. vals and lens are its n segments,
+ * oldest first. A segment that crosses the end of a piece is cut there: its
+ * entry is shortened for that piece and then moved on to what is left of
+ * it, so the arrays do not survive the call. */
+static void hogan_batch_pieces(const struct hogan_sc *sc, rocksdb_writebatch_t *wb, uint64_t id,
+    uint64_t npieces, const char **vals, size_t *lens, unsigned n)
+{
+	const char *keyp;
+	char	    key[HOGAN_PIECE_KEY];
+	size_t	    keylen = sizeof key, room, rest;
+	uint64_t    k;
+	unsigned    s = 0, e;
+
+	keyp = key;
+	for (k = 0; k < npieces; k++) {
+		room = sc->cfg.piece;
+		for (e = s; e < n && lens[e] < room; e++)
+			room -= lens[e];
+		rest = 0;
+		assert(e < n || k + 1 == npieces);
+		if (e < n) {
+			rest = lens[e] - room;
+			lens[e] = room;
+			e++;
+		}
+		assert(e > s);
+		hogan_piece_key(id, k, key);
+		rocksdb_writebatch_putv_cf(
+		    wb, sc->cf_body, 1, &keyp, &keylen, (int)(e - s), vals + s, lens + s);
+		s = e;
+		if (rest > 0) {
+			s--;
+			vals[s] += lens[s];
+			lens[s] = rest;
+		}
+	}
+}
+
 /* Copy one object into the batch. Its qstate is HQ_COPYING, so objfree and
  * slim wait and the body stays put, and it is not listed, so it cannot be
  * evicted. Returns the body length. With nothing added, it returns
@@ -3294,6 +3555,7 @@ static int64_t hogan_batch_save(
 	struct hogan_mstripe	 *ms;
 	vtim_real		  ban_t;
 	char			  key[8];
+	uint64_t		  npieces;
 	struct hogan_tag_pending *pending = NULL;
 #ifdef HOGAN_DEBUG
 	int copy_fail;
@@ -3428,7 +3690,11 @@ static int64_t hogan_batch_save(
 	keylen = sizeof key;
 	/* Every call copies the bytes into the batch, which is what lets
 	 * objfree go ahead once we mark the object saved. */
-	rocksdb_writebatch_putv_cf(wb, sc->cf_body, 1, &keyp, &keylen, (int)nv, vals, lens);
+	npieces = hogan_npieces(body_len, sc->cfg.piece);
+	rocksdb_writebatch_putv_cf(
+	    wb, sc->cf_body, 1, &keyp, &keylen, npieces > 0 ? 3 : (int)nv, vals, lens);
+	if (npieces > 0)
+		hogan_batch_pieces(sc, wb, ho->id, npieces, vals + 3, lens + 3, n);
 	rocksdb_writebatch_putv_cf(wb, sc->cf_fixed, 1, &keyp, &keylen, 3, fvals, flens);
 	rocksdb_writebatch_put_cf(
 	    wb, sc->cf_meta, key, sizeof key, (const char *)&meta, sizeof meta);
@@ -3453,7 +3719,7 @@ static int64_t hogan_batch_save(
 			hogan_res_attach_digests(sc, oc, d, nd);
 	}
 	free(packed);
-	*charge = hogan_fixed_charge(&fixed, flens[0] + flens[1] + flens[2]);
+	*charge = hogan_fixed_charge(&fixed, flens[0] + flens[1] + flens[2], sc->cfg.piece);
 	return (int64_t)body_len;
 }
 
@@ -3740,7 +4006,7 @@ static void *hogan_writer(void *priv)
 			case HR_SAVE:
 				ho = hogan_ho(r->u.save.oc);
 				queued_bytes += r->u.save.qbytes;
-				/* Savepoint isolates each object's 3-CF writes so a
+				/* Savepoint isolates each object's writes so a
 				 * cancelled or failed copy rolls back cleanly without
 				 * discarding the rest of the batch. */
 				rocksdb_writebatch_set_save_point(wb);
@@ -3790,7 +4056,7 @@ static void *hogan_writer(void *priv)
 				nmeta++;
 				break;
 			case HR_DELETE:
-				hogan_wb_delete(sc, wb, r->id);
+				hogan_wb_delete(sc, wb, r->id, r->u.del.body_len);
 				ndel++;
 				deleted_charge += r->u.del.qbytes;
 				break;
@@ -4029,13 +4295,14 @@ static void v_printflike_(2, 3) hogan_log(const struct worker *wrk, const char *
 }
 
 /* One Get of the object's CF body value, checked against the stub's body
- * length. Returns the slice and sets *off to the start of the body, or
- * returns NULL after logging why. */
+ * length, or against no body for one in pieces. Returns the slice and sets
+ * *off to the start of the body, or returns NULL after logging why. */
 static rocksdb_pinnableslice_t *hogan_read(const struct worker *wrk, struct hogan_sc *sc,
     const struct hogan_obj *ho, struct hogan_attr *attr, const char **val, size_t *vlen,
     size_t *off)
 {
 	rocksdb_pinnableslice_t *ps;
+	uint64_t		 body_len;
 	char			 key[8], *err = NULL;
 
 #ifdef HOGAN_DEBUG
@@ -4059,16 +4326,328 @@ static rocksdb_pinnableslice_t *hogan_read(const struct worker *wrk, struct hoga
 		return NULL;
 	}
 	*val = rocksdb_pinnableslice_value(ps, vlen);
-	*off = hogan_attr_check(*val, *vlen, hogan_body_len(ho), attr);
+	body_len = hogan_split(sc, ho) ? 0 : hogan_body_len(ho);
+	*off = hogan_attr_check(*val, *vlen, body_len, attr);
 	if (*off == 0) {
 		hogan_log(wrk,
 		    "hogan: id %ju: body record of %zu bytes does "
 		    "not hold a %ju byte body",
-		    (uintmax_t)ho->id, *vlen, (uintmax_t)hogan_body_len(ho));
+		    (uintmax_t)ho->id, *vlen, (uintmax_t)body_len);
 		rocksdb_pinnableslice_destroy(ps);
 		return NULL;
 	}
 	return ps;
+}
+
+/* One Get of piece k of a split body, which must be want bytes long. Returns
+ * the slice, or NULL with the reason in why. It takes no object and no
+ * worker, because a read-ahead runs it on a thread that has no reference to
+ * the object and no log of its own. */
+#define HOGAN_WHY 160
+static rocksdb_pinnableslice_t *hogan_piece_read(
+    struct hogan_sc *sc, uint64_t id, uint64_t k, size_t want, char why[HOGAN_WHY])
+{
+	rocksdb_pinnableslice_t *ps;
+	char			 key[HOGAN_PIECE_KEY], *err = NULL;
+	size_t			 len;
+
+#ifdef HOGAN_DEBUG
+	if (sc->test_piece_fail > 0 &&
+	    __atomic_add_fetch(&sc->test_piece_reads, 1, __ATOMIC_RELAXED) == sc->test_piece_fail) {
+		(void)snprintf(why, HOGAN_WHY, "read failed (test_piece_fail)");
+		return NULL;
+	}
+#endif
+	hogan_piece_key(id, k, key);
+	ps = rocksdb_get_pinned_cf(sc->db, sc->ropt, sc->cf_body, key, sizeof key, &err);
+	if (err != NULL) {
+		(void)snprintf(why, HOGAN_WHY, "read: %s", err);
+		rocksdb_free(err);
+		if (ps != NULL)
+			rocksdb_pinnableslice_destroy(ps);
+		return NULL;
+	}
+	if (ps == NULL) {
+		(void)snprintf(why, HOGAN_WHY, "no record");
+		return NULL;
+	}
+	(void)rocksdb_pinnableslice_value(ps, &len);
+	if (len != want) {
+		(void)snprintf(why, HOGAN_WHY, "%zu bytes, not %zu", len, want);
+		rocksdb_pinnableslice_destroy(ps);
+		return NULL;
+	}
+	return ps;
+}
+
+/* The length of piece k of a body. */
+static size_t hogan_piece_len(const struct hogan_sc *sc, uint64_t body_len, uint64_t k)
+{
+	uint64_t len;
+
+	len = body_len - k * sc->cfg.piece;
+	return len < sc->cfg.piece ? (size_t)len : sc->cfg.piece;
+}
+
+static void hogan_piece_log(const struct worker *wrk, uint64_t id, uint64_t k, const char *why)
+{
+
+	hogan_log(wrk, "hogan: id %ju: piece %ju: %s", (uintmax_t)id, (uintmax_t)k, why);
+}
+
+/* A piece in hand: as RocksDB returned it, or copied into a segment that is
+ * not counted against the RAM size yet. Empty after a failed read. */
+struct hogan_piece {
+	rocksdb_pinnableslice_t *ps;
+	struct storage		*st;
+};
+
+static int hogan_piece_empty(const struct hogan_piece *pc)
+{
+	return pc->ps == NULL && pc->st == NULL;
+}
+
+static void hogan_piece_drop(struct hogan_piece *pc)
+{
+
+	if (pc->ps != NULL)
+		rocksdb_pinnableslice_destroy(pc->ps);
+	if (pc->st != NULL)
+		hogan_free(pc->st);
+	pc->ps = NULL;
+	pc->st = NULL;
+}
+
+/* A piece that is kept must be a copy. RocksDB's own buffer would be freed
+ * much later than it was allocated, and by another thread, and the allocator
+ * then holds on to that memory while the next read asks the kernel for more.
+ * Copied and freed at once by the thread that read it, the same few buffers
+ * serve every read. Returns 0, with the piece as it was, when malloc fails. */
+static int hogan_piece_copy(struct hogan_sc *sc, struct hogan_piece *pc)
+{
+	struct storage *st;
+	const char     *ptr;
+	size_t		len;
+
+	if (pc->st != NULL)
+		return 1;
+	ptr = rocksdb_pinnableslice_value(pc->ps, &len);
+	st = hogan_seg_new(sc, len);
+	if (st == NULL)
+		return 0;
+	memcpy(st->ptr, ptr, len);
+	st->len = (unsigned)len;
+	rocksdb_pinnableslice_destroy(pc->ps);
+	pc->ps = NULL;
+	pc->st = st;
+	return 1;
+}
+
+/* Read a piece, and copy it if it is to be kept. Without memory for the copy
+ * it comes back as read: it can still be sent. */
+static struct hogan_piece hogan_piece_load(
+    struct hogan_sc *sc, uint64_t id, uint64_t k, size_t want, int copy, char why[HOGAN_WHY])
+{
+	struct hogan_piece pc;
+
+	pc.st = NULL;
+	pc.ps = hogan_piece_read(sc, id, k, want, why);
+	if (pc.ps != NULL && copy)
+		(void)hogan_piece_copy(sc, &pc);
+	return pc;
+}
+
+/* The pieces a delivery is having read ahead of the one it is sending, each
+ * by an idle worker thread. It lives in the delivery's frame, which the
+ * readers write to, so the delivery cannot return before hogan_ahead_fini().
+ *
+ * Pieces k + 1 to k + n are asked for once piece k is in hand, so that piece
+ * p can always have slot p % n: the one before in it, p - n, has been taken
+ * by then. asked, k, want and copy belong to the delivery, the rest to the
+ * reader until it sets done under mtx. */
+struct hogan_slot {
+	struct hogan_ahead *ra;
+	uint64_t	    k;
+	size_t		    want;
+	int		    copy;
+	int		    asked;
+	struct hogan_piece  pc;
+	int		    done;
+	char		    why[HOGAN_WHY];
+};
+
+struct hogan_ahead {
+	unsigned magic;
+#define HOGAN_AHEAD_MAGIC 0x6d1f03b7
+	unsigned	  n;
+	struct hogan_sc	 *sc;
+	uint64_t	  id;
+	uint64_t	  body_len;
+	uint64_t	  next; /* the first piece not asked for */
+	pthread_mutex_t	  mtx;
+	pthread_cond_t	  cond;
+	struct hogan_slot slot[HOGAN_AHEAD_MAX];
+};
+
+static void v_matchproto_(task_func_t) hogan_ahead_task(struct worker *wrk, void *priv)
+{
+	struct hogan_slot  *s = priv;
+	struct hogan_ahead *ra;
+	struct hogan_piece  pc;
+
+	(void)wrk;
+	ra = s->ra;
+	CHECK_OBJ_NOTNULL(ra, HOGAN_AHEAD_MAGIC);
+#ifdef HOGAN_DEBUG
+	if (ra->sc->test_ahead_delay > 0)
+		(void)usleep(ra->sc->test_ahead_delay);
+#endif
+	pc = hogan_piece_load(ra->sc, ra->id, s->k, s->want, s->copy, s->why);
+	CHECK_OBJ_NOTNULL(ra, HOGAN_AHEAD_MAGIC);
+	PTOK(pthread_mutex_lock(&ra->mtx));
+	s->pc = pc;
+	s->done = 1;
+	/* Before the unlock: from then on the frame may be gone. */
+	PTOK(pthread_cond_signal(&ra->cond));
+	PTOK(pthread_mutex_unlock(&ra->mtx));
+}
+
+static void hogan_ahead_init(
+    struct hogan_ahead *ra, struct hogan_sc *sc, const struct hogan_obj *ho, unsigned n)
+{
+
+	INIT_OBJ(ra, HOGAN_AHEAD_MAGIC);
+	assert(n <= HOGAN_AHEAD_MAX);
+	ra->n = n;
+	ra->sc = sc;
+	ra->id = ho->id;
+	ra->body_len = hogan_body_len(ho);
+	if (n == 0)
+		return;
+	PTOK(pthread_mutex_init(&ra->mtx, NULL));
+	PTOK(pthread_cond_init(&ra->cond, NULL));
+}
+
+/* Wait for the reader of a slot and empty it. */
+static struct hogan_piece hogan_ahead_wait(struct hogan_ahead *ra, struct hogan_slot *s)
+{
+
+	AN(s->asked);
+	PTOK(pthread_mutex_lock(&ra->mtx));
+	while (!s->done)
+		PTOK(pthread_cond_wait(&ra->cond, &ra->mtx));
+	PTOK(pthread_mutex_unlock(&ra->mtx));
+	s->asked = 0;
+	HSTAT_SUB(ra->sc, g_stream_ahead, 1);
+	return s->pc;
+}
+
+/* A completed piece still occupies memory until the delivery takes it.
+ * A slot covers a full piece even if this is the shorter last one. */
+static int hogan_ahead_reserve(struct hogan_sc *sc)
+{
+	uint64_t used;
+
+	used = __atomic_load_n(&sc->stats->g_stream_ahead, __ATOMIC_RELAXED);
+	while (used < sc->stats->g_stream_ahead_limit) {
+		if (__atomic_compare_exchange_n(&sc->stats->g_stream_ahead, &used, used + 1, 0,
+			__ATOMIC_RELAXED, __ATOMIC_RELAXED))
+			return 1;
+	}
+	HSTAT_ADD(sc, c_stream_ahead_limited, 1);
+	return 0;
+}
+
+/* Have the pieces after k read, and copied if they are to be kept. A task of
+ * this priority runs at once on an idle thread above the pool's reserve or
+ * is refused, and is never queued: it cannot hold up a request, and with no
+ * thread to spare the delivery reads the piece itself. */
+static void hogan_ahead_ask(struct worker *wrk, struct hogan_ahead *ra, uint64_t k, int copy)
+{
+	struct hogan_slot *s;
+	struct pool_task   task;
+	uint64_t	   npieces;
+
+	if (ra->n == 0 || wrk->pool == NULL)
+		return;
+	npieces = hogan_npieces(ra->body_len, ra->sc->cfg.piece);
+	if (ra->next <= k)
+		ra->next = k + 1;
+	for (; ra->next <= k + ra->n && ra->next < npieces; ra->next++) {
+		s = &ra->slot[ra->next % ra->n];
+		AZ(s->asked);
+		if (!hogan_ahead_reserve(ra->sc))
+			return;
+		s->ra = ra;
+		s->k = ra->next;
+		s->want = hogan_piece_len(ra->sc, ra->body_len, s->k);
+		s->copy = copy;
+		s->done = 0;
+		memset(&task, 0, sizeof task);
+		task.func = hogan_ahead_task;
+		task.priv = s;
+		/* It copies the two members, so task may go. */
+		if (Pool_Task(wrk->pool, &task, TASK_QUEUE_BG)) {
+			HSTAT_SUB(ra->sc, g_stream_ahead, 1);
+			HSTAT_ADD(ra->sc, c_stream_ahead_busy, 1);
+			return;
+		}
+		s->asked = 1;
+	}
+}
+
+/* Piece k, from the thread that is reading it ahead or read here. Returns an
+ * empty one after logging why. A read-ahead that failed is not tried again,
+ * like any other read. */
+static struct hogan_piece hogan_ahead_get(
+    struct worker *wrk, struct hogan_ahead *ra, uint64_t k, int copy)
+{
+	struct hogan_piece pc;
+	struct hogan_slot *s;
+	char		   why[HOGAN_WHY];
+
+	if (ra->n > 0) {
+		s = &ra->slot[k % ra->n];
+		if (s->asked && s->k == k) {
+			pc = hogan_ahead_wait(ra, s);
+			if (hogan_piece_empty(&pc))
+				hogan_piece_log(wrk, ra->id, k, s->why);
+			else
+				HSTAT_ADD(ra->sc, c_stream_ahead, 1);
+			return pc;
+		}
+	}
+	pc = hogan_piece_load(
+	    ra->sc, ra->id, k, hogan_piece_len(ra->sc, ra->body_len, k), copy, why);
+	if (hogan_piece_empty(&pc))
+		hogan_piece_log(wrk, ra->id, k, why);
+	return pc;
+}
+
+/* Every hogan_ahead must come here before its frame goes: a reader that is
+ * still running writes to it. */
+static int hogan_ahead_fini(struct worker *wrk, struct hogan_ahead *ra)
+{
+	int		   failed = 0;
+	struct hogan_piece pc;
+	unsigned	   u;
+
+	for (u = 0; u < ra->n; u++) {
+		if (!ra->slot[u].asked)
+			continue;
+		pc = hogan_ahead_wait(ra, &ra->slot[u]);
+		if (hogan_piece_empty(&pc)) {
+			hogan_piece_log(wrk, ra->id, ra->slot[u].k, ra->slot[u].why);
+			failed = 1;
+		}
+		hogan_piece_drop(&pc);
+	}
+	if (ra->n > 0) {
+		PTOK(pthread_cond_destroy(&ra->cond));
+		PTOK(pthread_mutex_destroy(&ra->mtx));
+	}
+	FINI_OBJ(ra);
+	return failed;
 }
 
 /* Fill in struct object for a stub, in the storage that will hold it. The
@@ -4160,8 +4739,9 @@ static struct object *hogan_placeholder(
 
 /* Rebuild struct object for a stub. With body, for a delivery (a reference,
  * no lock): the body is read in the same Get, then excess RAM is reclaimed
- * after releasing the stripe. Only a failed malloc leaves the body on disk,
- * for hogan_ensure_body() to try again.
+ * after releasing the stripe. A split body stays on disk, for
+ * hogan_iterator() to send piece by piece; any other only does after a
+ * failed malloc, for hogan_ensure_body() to try again.
  * Without body, for an attribute read that may hold oh->mtx:
  * nothing is evicted and nothing fails (HA_NOEVICT), and the object goes at
  * the head of res_list, to be dropped again first. */
@@ -4284,7 +4864,7 @@ static void hogan_stub_reload(
 			allocated += o->aa_esidata->space;
 		if (bst != NULL)
 			allocated += bst->space;
-		over = hogan_reclaim_delivery(sc, allocated);
+		over = hogan_reclaim_delivery(sc, 0, allocated);
 		nevict_over = 0;
 	}
 	if (over || nevict_over)
@@ -4302,19 +4882,412 @@ static void hogan_stub_reload(
 	}
 }
 
+/* Give an object its body: the segments in body, newest first, which this
+ * empties, and nres unless the object has a hogan_res already. Returns
+ * whether nres was taken. Call with the reload stripe held and the body
+ * still on disk. */
+static int hogan_body_attach(struct hogan_sc *sc, struct objcore *oc, struct hogan_obj *ho,
+    struct storagehead *body, struct hogan_res *nres)
+{
+	struct hogan_res *res;
+	struct object	 *o;
+	int		  took = 0;
+
+	CAST_OBJ_NOTNULL(o, hogan_priv(oc), OBJECT_MAGIC);
+	PTOK(pthread_mutex_lock(&sc->res_mtx));
+	/* An attribute reload may have listed the object already. Eviction
+	 * cannot free that hogan_res while the stripe is held. */
+	res = hogan_res_of(oc);
+	if (res == NULL) {
+		AN(nres);
+		nres->oc = oc;
+		hogan_res_set(oc, nres);
+		res = nres;
+		took = 1;
+	} else if (hogan_flags(ho) & HO_F_LISTED) {
+		VTAILQ_REMOVE(&sc->res_list, res, list);
+	}
+	assert(VTAILQ_EMPTY(&o->list));
+	VTAILQ_CONCAT(&o->list, body, list);
+	/* save_seq stays 0: the save this body came from is on disk. */
+	res->touched = VTIM_real();
+	VTAILQ_INSERT_TAIL(&sc->res_list, res, list);
+	hogan_flag_set(ho, HO_F_LISTED);
+	hogan_flag_clear(ho, HO_F_EVICTED);
+	PTOK(pthread_mutex_unlock(&sc->res_mtx));
+	HSTAT_SUB(sc, g_ondisk, 1);
+	HSTAT_ADD(sc, g_resident, 1);
+	return took;
+}
+
+/* A restart may move to another worker. The request owns the pin until
+ * its iterator takes it, or until VCL diverts delivery and the task ends. */
+struct hogan_park {
+	struct hogan_sc		*sc;
+	uint64_t		 id;
+	rocksdb_pinnableslice_t *ps;
+};
+
+static const char hogan_park_key;
+
+static void hogan_park_drop(struct hogan_park *p)
+{
+
+	if (p->ps == NULL)
+		return;
+	rocksdb_pinnableslice_destroy(p->ps);
+	p->ps = NULL;
+	HSTAT_SUB(p->sc, g_stream_parked, 1);
+}
+
+static void v_matchproto_(vmod_priv_fini_f) hogan_park_fini(VRT_CTX, void *priv)
+{
+	struct hogan_park *p = priv;
+
+	(void)ctx;
+	hogan_park_drop(p);
+	free(p);
+}
+
+static const struct vmod_priv_methods hogan_park_methods = {
+    .magic = VMOD_PRIV_METHODS_MAGIC,
+    .type = "hogan first piece",
+    .fini = hogan_park_fini,
+};
+
+static rocksdb_pinnableslice_t *hogan_park_take(
+    struct hogan_sc *sc, struct objcore *oc, uint64_t id)
+{
+	struct vrt_ctx		 ctx = {.magic = VRT_CTX_MAGIC, .req = THR_GetRequest()};
+	struct vmod_priv	*vp;
+	struct hogan_park	*p;
+	rocksdb_pinnableslice_t *ps;
+
+	/* An iterator can also run outside a client request. Looking up
+	 * task data needs only req and must leave VCL handling untouched. */
+	if (ctx.req == NULL || ctx.req->objcore != oc)
+		return NULL;
+	vp = VRT_priv_task_get(&ctx, &hogan_park_key);
+	if (vp == NULL || vp->priv == NULL)
+		return NULL;
+	p = vp->priv;
+	if (p->ps == NULL || p->sc != sc || p->id != id)
+		return NULL;
+	ps = p->ps;
+	p->ps = NULL;
+	HSTAT_SUB(sc, g_stream_parked, 1);
+	return ps;
+}
+
+/* A body that could not be read once usually cannot be read again, and
+ * while the headers stay in RAM nothing else would notice, so every later
+ * client would get the same short response. Killed, the object is fetched
+ * again by the next request. HSH_Kill() takes oh->mtx, so the caller must
+ * hold a reference and no lock. */
+static void hogan_body_fail(struct hogan_sc *sc, struct objcore *oc)
+{
+
+	HSTAT_ADD(sc, c_reload_fail, 1);
+	HSTAT_ADD(sc, c_body_read_fail, 1);
+	if (!(oc->flags & OC_F_DYING))
+		HSH_Kill(oc);
+}
+
+static int hogan_ensure_body(struct worker *wrk, struct objcore *oc);
+
+/* If there is nowhere to keep the checked piece, prepare the entire body
+ * while VCL can still restart. A second read after headers could fail. */
+static int hogan_park_first(VRT_CTX, struct objcore *oc)
+{
+	struct hogan_sc	  *sc = hogan_sc_of(oc);
+	struct hogan_obj  *ho = hogan_ho(oc);
+	struct vmod_priv  *vp;
+	struct hogan_park *p;
+	char		   why[HOGAN_WHY];
+
+	vp = VRT_priv_task(ctx, &hogan_park_key);
+	if (vp == NULL)
+		goto fallback;
+	p = vp->priv;
+	if (p == NULL) {
+#ifdef HOGAN_DEBUG
+		if (sc->test_park_fail)
+			goto fallback;
+#endif
+		p = calloc(1, sizeof *p);
+		if (p == NULL)
+			goto fallback;
+		vp->priv = p;
+		vp->methods = &hogan_park_methods;
+	} else if (p->ps != NULL && p->sc == sc && p->id == ho->id) {
+		return 0;
+	}
+	hogan_park_drop(p);
+	p->sc = sc;
+	p->id = ho->id;
+	p->ps = hogan_piece_read(sc, ho->id, 0, hogan_piece_len(sc, hogan_body_len(ho), 0), why);
+	if (p->ps == NULL) {
+		hogan_piece_log(ctx->req->wrk, ho->id, 0, why);
+		hogan_body_fail(sc, oc);
+		return -1;
+	}
+	HSTAT_ADD(sc, g_stream_parked, 1);
+	return 0;
+
+fallback:
+	HSTAT_ADD(sc, c_stream_park_fallback, 1);
+	return hogan_ensure_body(ctx->req->wrk, oc);
+}
+
+static void hogan_segs_free(struct storagehead *segs)
+{
+	struct storage *st, *stn;
+
+	VTAILQ_FOREACH_SAFE (st, segs, list, stn) {
+		VTAILQ_REMOVE(segs, st, list);
+		hogan_free(st);
+	}
+}
+
+/* Make the pieces kept from a complete read the object's body. Another
+ * thread may have done so meanwhile, and then the segments stay with the
+ * caller, as they do when malloc fails. */
+static int hogan_stream_publish(
+    struct hogan_sc *sc, struct objcore *oc, struct hogan_obj *ho, struct storagehead *segs)
+{
+	struct hogan_res *nres = NULL;
+	pthread_mutex_t	 *stripe;
+	int		  done = 0;
+
+	/* The caller's reference keeps a hogan_res once there is one. */
+	if (hogan_res_of(oc) == NULL && (nres = calloc(1, sizeof *nres)) == NULL)
+		return 0;
+	stripe = &sc->stripes[ho->id % HOGAN_STRIPES];
+	PTOK(pthread_mutex_lock(stripe));
+	if ((hogan_flags(ho) & (HO_F_EVICTED | HO_F_STUB | HO_F_BROKEN)) == HO_F_EVICTED) {
+		if (hogan_body_attach(sc, oc, ho, segs, nres))
+			nres = NULL;
+		done = 1;
+	}
+	PTOK(pthread_mutex_unlock(stripe));
+	free(nres);
+	return done;
+}
+
+/* One delivery at a time collects the pieces of an object, or many clients of
+ * one cold body would each hold a copy of it until the first is done. The
+ * claim is in hogan_res, which the caller's reference keeps. An object
+ * without one was reloaded while malloc failed, and nothing is kept. */
+static struct hogan_res *hogan_keep_claim(const struct objcore *oc)
+{
+	struct hogan_res *res;
+
+	res = hogan_res_of(oc);
+	if (res == NULL || __atomic_exchange_n(&res->keeping, 1, __ATOMIC_ACQ_REL))
+		return NULL;
+	return res;
+}
+
+/* Free what was collected and not published, then give up the claim. */
+static void hogan_keep_end(struct storagehead *segs, struct hogan_res **claim)
+{
+
+	hogan_segs_free(segs);
+	if (*claim != NULL)
+		__atomic_store_n(&(*claim)->keeping, 0, __ATOMIC_RELEASE);
+	*claim = NULL;
+}
+
+/* Whether a body kept in RAM by its previous delivery from disk would still
+ * be there: whether the bodies read since, this one included, fit in the RAM
+ * size. One that nobody asks for again then never pushes other objects out.
+ * The time is counted in MiB read, plus one because 0 means never. Deliveries
+ * that race here only lose a hint, and so does a record that has been freed
+ * with the object's headers and made anew. */
+static int hogan_stream_again(struct hogan_sc *sc, const struct objcore *oc)
+{
+	struct hogan_res *res;
+	uint32_t	  now, last;
+
+	res = hogan_res_of(oc);
+	if (res == NULL)
+		return 0;
+	now = (uint32_t)(__atomic_load_n(&sc->streamed, __ATOMIC_RELAXED) >> 20) + 1;
+	last = __atomic_exchange_n(&res->streamed, now, __ATOMIC_RELAXED);
+	return last != 0 && now - last <= (uint64_t)sc->cfg.mem_max >> 20;
+}
+
+/* Evict before a delivery that keeps the body takes the buffers for piece k
+ * and those it has read ahead of it. Once they are counted it is too late:
+ * with the RAM full, the idle list is empty when a buffer is needed, and it
+ * refuses those of the evicted body while mem_alloc is past the RAM size, so
+ * every delivery would allocate some buffers and free as many. When nothing
+ * can be evicted, the pieces go past the RAM size. */
+static void hogan_stream_room(
+    struct hogan_sc *sc, const struct hogan_ahead *ra, uint64_t k, int ask)
+{
+	uint64_t end, need;
+
+	end = k + 1;
+	if (ask)
+		end += ra->n;
+	else if (ra->next > end)
+		end = ra->next;
+	end *= sc->cfg.piece;
+	need = (end < ra->body_len ? end : ra->body_len) - k * sc->cfg.piece;
+	(void)hogan_reclaim_delivery(sc, (size_t)need, (size_t)need);
+}
+
+/* Read a split body that is on disk, one piece at a time, and hand each
+ * piece to func. The pieces can stay behind as the object's body, so that the
+ * next delivery is served from RAM. Without func, only that is wanted: 0 then
+ * means the body is in RAM.
+ *
+ * No lock is held across a call to func, which may wait for a slow
+ * client. The caller's reference is enough: eviction leaves struct object
+ * alone while there is one, the records are deleted only once the last one
+ * is gone, and no record is ever written again under the same id.
+ *
+ * The next pieces are read while func sends this one, unless
+ * func is slow: a slow client gains nothing, and would have the pieces wait
+ * in RAM for as long as its download takes.
+ *
+ * Every piece carries OBJ_ITER_FLUSH, after which func holds no pointer into
+ * it, as for the leases SML_iterator() returns. What func returns is treated
+ * as SML_iterator() treats it. After a failed read func gets no
+ * OBJ_ITER_END, which says that the body is complete. */
+static int hogan_stream(
+    struct worker *wrk, struct objcore *oc, struct hogan_obj *ho, void *priv, objiterate_f *func)
+{
+	struct hogan_sc	  *sc = hogan_sc_of(oc);
+	struct hogan_ahead ra;
+	struct hogan_res  *claim = NULL;
+	struct storagehead segs;
+	struct hogan_piece pc;
+	const char	  *ptr;
+	uint64_t	   k, n, body_len, bytes = 0;
+	size_t		   len;
+	vtim_mono	   t0 = 0;
+	unsigned	   u;
+	int		   r = 0, keep, over, excess = 0, failed = 0, fast = 1;
+
+	body_len = hogan_body_len(ho);
+	n = hogan_npieces(body_len, sc->cfg.piece);
+	assert(n > 1);
+	keep = func == NULL;
+	if (func != NULL && sc->cfg.stream_retain && body_len <= (uint64_t)sc->cfg.mem_max / 4 &&
+	    (sc->cfg.stream_retain == 1 || hogan_stream_again(sc, oc))) {
+		claim = hogan_keep_claim(oc);
+		keep = claim != NULL;
+	}
+	VTAILQ_INIT(&segs);
+	hogan_ahead_init(&ra, sc, ho, sc->cfg.readahead);
+	pc.ps = func != NULL ? hogan_park_take(sc, oc, ho->id) : NULL;
+	pc.st = NULL;
+	for (k = 0; k < n && r == 0; k++) {
+		if (keep && (hogan_flags(ho) & HO_F_EVICTED))
+			hogan_stream_room(sc, &ra, k, fast);
+		if (hogan_piece_empty(&pc))
+			pc = hogan_ahead_get(wrk, &ra, k, keep);
+		if (hogan_piece_empty(&pc)) {
+			failed = 1;
+			break;
+		}
+		/* Another thread has given the object its body: these copies
+		 * would only take RAM until they are thrown away. */
+		if (keep && !(hogan_flags(ho) & HO_F_EVICTED)) {
+			keep = 0;
+			hogan_keep_end(&segs, &claim);
+			if (func == NULL) {
+				hogan_piece_drop(&pc);
+				break;
+			}
+		}
+		if (fast)
+			hogan_ahead_ask(wrk, &ra, k, keep);
+		over = 0;
+		if (keep && hogan_piece_copy(sc, &pc)) {
+			over = hogan_seg_count(pc.st);
+		} else if (keep) {
+			hogan_log(wrk, "hogan: malloc failed for body");
+			keep = 0;
+			hogan_keep_end(&segs, &claim);
+			if (func == NULL) {
+				hogan_piece_drop(&pc);
+				failed = 1;
+				break;
+			}
+		}
+		if (pc.st != NULL) {
+			ptr = (const char *)pc.st->ptr;
+			len = pc.st->len;
+		} else {
+			ptr = rocksdb_pinnableslice_value(pc.ps, &len);
+		}
+		bytes += len;
+		if (func != NULL) {
+			u = OBJ_ITER_FLUSH;
+			if (k == n - 1)
+				u |= OBJ_ITER_END;
+			if (ra.n > 0)
+				t0 = VTIM_mono();
+			r = func(priv, u, ptr, (ssize_t)len);
+			if (ra.n > 0)
+				fast =
+				    (VTIM_mono() - t0) * (1 << 20) < HOGAN_AHEAD_SLOW * (double)len;
+		}
+		if (keep && (r == 0 || (r > 0 && k == n - 1))) {
+			VTAILQ_INSERT_HEAD(&segs, pc.st, list);
+			pc.st = NULL;
+		}
+		hogan_piece_drop(&pc);
+		if (over && hogan_reclaim_delivery(sc, 0, len))
+			excess = 1;
+	}
+	/* A failed read past a completed Range invalidates the stored
+	 * object without changing the result for the verified range. */
+	if (hogan_ahead_fini(wrk, &ra) && !failed)
+		hogan_body_fail(sc, oc);
+	if (excess)
+		HSTAT_ADD(sc, c_overcommit, 1);
+	if (func != NULL) {
+		HSTAT_ADD(sc, c_stream, 1);
+		HSTAT_ADD(sc, c_stream_bytes, bytes);
+		(void)__atomic_add_fetch(&sc->streamed, bytes, __ATOMIC_RELAXED);
+		if (failed)
+			HSTAT_ADD(sc, c_stream_fail, 1);
+		else if (r != 0 && k < n)
+			(void)func(priv, OBJ_ITER_END, NULL, 0);
+	}
+	if (failed) {
+		hogan_keep_end(&segs, &claim);
+		hogan_body_fail(sc, oc);
+		return -1;
+	}
+	HSTAT_ADD(sc, c_reload, 1);
+	HSTAT_ADD(sc, c_reload_bytes, bytes);
+	if (keep && r >= 0 && k == n && hogan_stream_publish(sc, oc, ho, &segs) && func != NULL)
+		HSTAT_ADD(sc, c_stream_publish, 1);
+	hogan_keep_end(&segs, &claim);
+	/* The reference keeps the body in RAM once it is there, so without
+	 * func the flag can only still be set when publishing failed. */
+	if (func == NULL && (hogan_flags(ho) & HO_F_EVICTED)) {
+		hogan_log(wrk, "hogan: malloc failed for reload");
+		hogan_body_fail(sc, oc);
+		return -1;
+	}
+	return r;
+}
+
 /* Make sure the body is in RAM, for a delivery. On failure the object is
- * killed: a body that could not be read once usually cannot be read again,
- * and while the headers stay in RAM nothing else would notice, so every
- * later client would get the same short response. Killed, it is fetched
- * again by the next request. Every caller holds a reference and no
- * oh->mtx, which HSH_Kill() takes. */
+ * killed (hogan_body_fail()). Every caller holds a reference and no lock. */
 static int hogan_ensure_body(struct worker *wrk, struct objcore *oc)
 {
 	struct hogan_sc		*sc;
 	struct hogan_obj	*ho;
-	struct hogan_res	*res, *nres = NULL;
+	struct hogan_res	*nres = NULL;
 	struct hogan_attr	 attr;
-	struct object		*o;
+	struct storagehead	 body;
 	struct storage		*st = NULL;
 	rocksdb_pinnableslice_t *ps;
 	pthread_mutex_t		*stripe;
@@ -4331,6 +5304,15 @@ static int hogan_ensure_body(struct worker *wrk, struct objcore *oc)
 	if ((hogan_flags(ho) & (HO_F_EVICTED | HO_F_BROKEN)) != HO_F_EVICTED)
 		return 0;
 	sc = hogan_sc_of(oc);
+	if (hogan_split(sc, ho)) {
+		/* Several includes or refreshes can need the whole body.
+		 * Only the first has to assemble it. */
+		stripe = &sc->prepare[ho->id % HOGAN_STRIPES];
+		PTOK(pthread_mutex_lock(stripe));
+		r = (hogan_flags(ho) & HO_F_EVICTED) ? hogan_stream(wrk, oc, ho, NULL, NULL) : 0;
+		PTOK(pthread_mutex_unlock(stripe));
+		return r;
+	}
 
 	stripe = &sc->stripes[ho->id % HOGAN_STRIPES];
 	PTOK(pthread_mutex_lock(stripe));
@@ -4338,19 +5320,14 @@ static int hogan_ensure_body(struct worker *wrk, struct objcore *oc)
 		PTOK(pthread_mutex_unlock(stripe));
 		return 0;
 	}
-	CAST_OBJ_NOTNULL(o, hogan_priv(oc), OBJECT_MAGIC);
 
-	/* An attribute reload may have listed the object already. Eviction
-	 * cannot free that hogan_res while we hold the stripe. */
-	res = hogan_res_of(oc);
-	if (res == NULL) {
+	if (hogan_res_of(oc) == NULL) {
 		/* Before the read, so that a failed malloc costs no I/O. */
 		nres = calloc(1, sizeof *nres);
 		if (nres == NULL) {
 			hogan_log(wrk, "hogan: malloc failed for reload");
 			goto fail;
 		}
-		nres->oc = oc;
 	}
 
 	ps = hogan_read(wrk, sc, ho, &attr, &val, &vlen, &off);
@@ -4371,39 +5348,23 @@ static int hogan_ensure_body(struct worker *wrk, struct objcore *oc)
 	}
 	rocksdb_pinnableslice_destroy(ps);
 
-	/* save_seq stays 0: the save this body came from is on disk. */
-	PTOK(pthread_mutex_lock(&sc->res_mtx));
+	VTAILQ_INIT(&body);
 	if (st != NULL)
-		VTAILQ_INSERT_HEAD(&o->list, st, list);
-	if (nres != NULL) {
-		AZ(hogan_res_of(oc));
-		hogan_res_set(oc, nres);
-		res = nres;
-	} else if (hogan_flags(ho) & HO_F_LISTED) {
-		VTAILQ_REMOVE(&sc->res_list, res, list);
-	}
-	res->touched = VTIM_real();
-	VTAILQ_INSERT_TAIL(&sc->res_list, res, list);
-	hogan_flag_set(ho, HO_F_LISTED);
-	hogan_flag_clear(ho, HO_F_EVICTED);
-	PTOK(pthread_mutex_unlock(&sc->res_mtx));
+		VTAILQ_INSERT_HEAD(&body, st, list);
+	(void)hogan_body_attach(sc, oc, ho, &body, nres);
 	HSTAT_ADD(sc, c_reload, 1);
 	HSTAT_ADD(sc, c_reload_bytes, blen);
-	HSTAT_SUB(sc, g_ondisk, 1);
-	HSTAT_ADD(sc, g_resident, 1);
 	r = 0;
 	goto out;
 
 fail:
 	free(nres);
-	HSTAT_ADD(sc, c_reload_fail, 1);
-	HSTAT_ADD(sc, c_body_read_fail, 1);
 out:
 	PTOK(pthread_mutex_unlock(stripe));
-	if (r == 0 && over && hogan_reclaim_delivery(sc, st != NULL ? st->space : 0))
+	if (r == 0 && over && hogan_reclaim_delivery(sc, 0, st != NULL ? st->space : 0))
 		HSTAT_ADD(sc, c_overcommit, 1);
-	if (r != 0 && !(oc->flags & OC_F_DYING))
-		HSH_Kill(oc);
+	if (r != 0)
+		hogan_body_fail(sc, oc);
 	return r;
 }
 
@@ -4488,7 +5449,7 @@ static int v_matchproto_(storage_allocobj_f) hogan_allocobj(
 	if (bo != NULL && bo->fetch_objcore == oc)
 		cl = http_GetContentLength(bo->beresp);
 	if (cl >= 0)
-		bytes = hogan_rec_bytes((uint64_t)cl, 0, wsl);
+		bytes = hogan_rec_bytes((uint64_t)cl, 0, wsl, sc->cfg.piece);
 	else
 		bytes = __atomic_load_n(&sc->disk.avg_bytes, __ATOMIC_RELAXED);
 
@@ -4960,7 +5921,8 @@ static void v_matchproto_(objbocdone_f)
 	VTAILQ_FOREACH (st, &o->list, list)
 		len += st->len;
 	bytes = hogan_rec_bytes(len, hogan_vary_len(sc, ho),
-	    (uint64_t)o->va_headers_len + (o->aa_esidata != NULL ? o->aa_esidata->len : 0));
+	    (uint64_t)o->va_headers_len + (o->aa_esidata != NULL ? o->aa_esidata->len : 0),
+	    sc->cfg.piece);
 	if (hogan_flags(ho) & HO_F_TAGGED) {
 		struct hogan_tag_pending *pending;
 		PTOK(pthread_mutex_lock(&sc->tags.view_mtx));
@@ -5099,9 +6061,12 @@ nosave:
 static void hogan_free_delete(struct hogan_sc *sc, const struct hogan_obj *ho, int saved)
 {
 	struct hogan_rec *r;
+	uint64_t	  body_len;
 
 	if (!saved)
 		return;
+	/* hogan_placeholder() has zeroed the length of an object it made. */
+	body_len = (hogan_flags(ho) & HO_F_BROKEN) ? HOGAN_LEN_UNKNOWN : hogan_body_len(ho);
 #ifdef HOGAN_DEBUG
 	if (sc->test_late_free != NULL && access(sc->test_late_free, F_OK) == 0) {
 		unsigned n;
@@ -5109,6 +6074,7 @@ static void hogan_free_delete(struct hogan_sc *sc, const struct hogan_obj *ho, i
 		n = __atomic_fetch_add(&sc->test_late_n, 1, __ATOMIC_ACQ_REL);
 		if (n < 16) {
 			sc->test_late_ids[n] = ho->id;
+			sc->test_late_lens[n] = body_len;
 			return;
 		}
 	}
@@ -5118,9 +6084,10 @@ static void hogan_free_delete(struct hogan_sc *sc, const struct hogan_obj *ho, i
 	r->kind = HR_DELETE;
 	r->id = ho->id;
 	r->u.del.qbytes = ho->charged;
+	r->u.del.body_len = body_len;
 	if (!hogan_enqueue(sc, r, NULL)) {
 		FREE_OBJ(r);
-		hogan_db_delete(sc, ho->id);
+		hogan_db_delete(sc, ho->id, body_len);
 	}
 }
 
@@ -5224,7 +6191,18 @@ static void v_matchproto_(objslim_f) hogan_slim(struct worker *wrk, struct objco
 static int v_matchproto_(objiterator_f) hogan_iterator(
     struct worker *wrk, struct objcore *oc, void *priv, objiterate_f *func, int final)
 {
+	struct hogan_obj *ho;
 
+	if (oc->stobj->priv2 != 0) {
+		ho = hogan_ho(oc);
+		if (hogan_flags(ho) & HO_F_STUB)
+			hogan_stub_reload(wrk, oc, ho, 1);
+		/* The flags first: until the fetch has ended the length is not
+		 * known, and until then no body is on disk only. */
+		if ((hogan_flags(ho) & (HO_F_EVICTED | HO_F_BROKEN)) == HO_F_EVICTED &&
+		    hogan_split(hogan_sc_of(oc), ho))
+			return hogan_stream(wrk, oc, ho, priv, func);
+	}
 	if (hogan_ensure_body(wrk, oc))
 		return -1;
 	return SML_iterator(wrk, oc, priv, func, final);
@@ -5255,8 +6233,8 @@ static void v_matchproto_(objtouch_f)
 	ho = hogan_ho(oc);
 	/* Vinyl's only caller is cnt_deliver(), with a reference and no
 	 * lock, just before Resp_Setup_Deliver() reads the headers and the
-	 * flags. Reloading here, body included, finds a failed read before
-	 * any delivery code looks at the object. */
+	 * flags. Reloading here, with the body unless it is split, finds a
+	 * failed read before any delivery code looks at the object. */
 	if (hogan_flags(ho) & HO_F_STUB)
 		hogan_stub_reload(wrk, oc, ho, 1);
 	/* Our reference keeps eviction, and so the free of res, away until
@@ -6254,11 +7232,12 @@ static int hogan_load_delete_flush(struct hogan_sc *sc, rocksdb_writebatch_t **w
 	return 1;
 }
 
-static int hogan_load_delete_add(
-    struct hogan_sc *sc, rocksdb_writebatch_t **wbp, unsigned *nids, uint64_t id)
+/* fv is the object's CF fixed value, or NULL when it has none. */
+static int hogan_load_delete_add(struct hogan_sc *sc, rocksdb_writebatch_t **wbp, unsigned *nids,
+    uint64_t id, const char *fv, size_t fvl)
 {
 	assert(*nids < HOGAN_BATCH);
-	hogan_wb_delete(sc, *wbp, id);
+	hogan_wb_delete(sc, *wbp, id, hogan_fixed_len(fv, fvl));
 	if (++*nids == HOGAN_BATCH)
 		return hogan_load_delete_flush(sc, wbp, nids);
 	return 1;
@@ -6336,7 +7315,9 @@ static const uint8_t *hogan_load_usable(struct hogan_sc *sc, uint64_t id,
 	if (m == NULL || fv == NULL || EXP_WHEN(m) < t_now)
 		return NULL;
 	vary = hogan_fixed_parse(fv, fvl, f, &digests, ntags);
-	if (vary == NULL)
+	/* The last zero-based piece index must fit in its four key bytes. */
+	if (vary == NULL || vbe64dec(f->fa_len) > INT64_MAX ||
+	    hogan_npieces(vbe64dec(f->fa_len), sc->cfg.piece) > (uint64_t)UINT32_MAX + 1)
 		return NULL;
 	if (sc->cfg.tags_header != NULL && *ntags > 0 &&
 	    hogan_tag_digests_check(sc, id, digests, *ntags, NULL, NULL, NULL) != HTG_FRESH)
@@ -6406,7 +7387,7 @@ static uint64_t hogan_load_cut(struct hogan_sc *sc, vtim_real t_now, uint64_t *d
 		if (hogan_load_usable(sc, id, &m, fv, fvl, t_now, &f, &ntags, &ban) == NULL)
 			continue;
 		n++;
-		bytes += hogan_fixed_charge(&f, fvl);
+		bytes += hogan_fixed_charge(&f, fvl, sc->cfg.piece);
 		if ((sc->cfg.cap_objects > 0 && n > sc->cfg.cap_objects) ||
 		    (sc->cfg.cap_disk > 0 && bytes > sc->cfg.live_target)) {
 			cut = id + 1;
@@ -6532,7 +7513,7 @@ static int hogan_restore_one(struct worker *wrk, struct hogan_sc *sc, uint64_t i
 	if (ntags != 0)
 		hogan_flag_set(ho, HO_F_TAGGED);
 	ho->qstate = HQ_SAVED;
-	ho->charged = hogan_fixed_charge(&f, fvl);
+	ho->charged = hogan_fixed_charge(&f, fvl, sc->cfg.piece);
 	oc->stobj->priv2 = (uintptr_t)ho;
 	EXP_COPY(oc, m);
 	/* Not yet visible to events, so no meta stripe needed. With the ban
@@ -6701,7 +7682,8 @@ static void *hogan_loader(struct worker *wrk, void *priv)
 		}
 		/* A fixed record below id has lost its meta record. */
 		while (have_f && fid < id) {
-			if (!hogan_load_delete_add(sc, &delete_wb, &ndeleted, fid)) {
+			fv = rocksdb_iter_value(fit, &fvl);
+			if (!hogan_load_delete_add(sc, &delete_wb, &ndeleted, fid, fv, fvl)) {
 				delete_failed = 1;
 				break;
 			}
@@ -6725,7 +7707,7 @@ static void *hogan_loader(struct worker *wrk, void *priv)
 			moved += m;
 		} else
 			skipped++;
-		if (!one && !hogan_load_delete_add(sc, &delete_wb, &ndeleted, id)) {
+		if (!one && !hogan_load_delete_add(sc, &delete_wb, &ndeleted, id, fv, fvl)) {
 			delete_failed = 1;
 			break;
 		}
@@ -6744,7 +7726,8 @@ static void *hogan_loader(struct worker *wrk, void *priv)
 	/* Fixed records above the last meta record have lost theirs too. */
 	if (!cleared && !delete_failed && !scan_failed) {
 		while (have_f) {
-			if (!hogan_load_delete_add(sc, &delete_wb, &ndeleted, fid)) {
+			fv = rocksdb_iter_value(fit, &fvl);
+			if (!hogan_load_delete_add(sc, &delete_wb, &ndeleted, fid, fv, fvl)) {
 				delete_failed = 1;
 				break;
 			}
@@ -7073,9 +8056,11 @@ static void hogan_db_open(struct hogan_sc *sc)
 	 * command line does not show. */
 	fprintf(stderr,
 	    "hogan: running with flush_threads=%u small_memtable_div=%u "
-	    "body_memtables=%u read_filter=%u read_pin_l0=%u\n",
+	    "body_memtables=%u read_filter=%u read_pin_l0=%u piece=%u "
+	    "stream_retain=%u readahead=%u\n",
 	    sc->cfg.flush_threads, sc->cfg.small_memtable_div, sc->cfg.body_memtables,
-	    sc->cfg.read_filter, sc->cfg.read_pin_l0);
+	    sc->cfg.read_filter, sc->cfg.read_pin_l0, sc->cfg.piece, sc->cfg.stream_retain,
+	    sc->cfg.readahead);
 	sc->cf_default = cfh[0];
 	sc->cf_meta = cfh[1];
 	sc->cf_fixed = cfh[2];
@@ -7189,7 +8174,8 @@ static void hogan_db_open(struct hogan_sc *sc)
 		rocksdb_iter_seek_to_last(it);
 		if (rocksdb_iter_valid(it)) {
 			k = rocksdb_iter_key(it, &kl);
-			if (kl == 8 && hogan_key_id(k) >= sc->next_id) {
+			/* The last key of body can be that of a piece. */
+			if ((kl == 8 || kl == HOGAN_PIECE_KEY) && hogan_key_id(k) >= sc->next_id) {
 				if (hogan_key_id(k) == UINT64_MAX)
 					WRONG("hogan: exhausted object id sequence");
 				sc->next_id = hogan_key_id(k) + 1;
@@ -7204,6 +8190,25 @@ static void hogan_db_open(struct hogan_sc *sc)
 		sc->next_id = 1;
 	if (sc->load.wiped && sc->load.wipe_next_id > sc->next_id)
 		sc->next_id = sc->load.wipe_next_id;
+	/* Nothing in the store says how a body was split but this. Refused
+	 * ahead of the marker, so that a start with the right size still finds
+	 * a cleanly stopped store. */
+	v = rocksdb_get_cf(sc->db, sc->ropt, sc->cf_default, hogan_piece_size_key,
+	    sizeof hogan_piece_size_key - 1, &vl, &err);
+	if (err != NULL)
+		WRONG("hogan: cannot read the piece size");
+	if (v != NULL) {
+		if (vl != 8)
+			WRONG("hogan: invalid piece size");
+		if (hogan_key_id(v) != sc->cfg.piece) {
+			fprintf(stderr,
+			    "hogan: %s was written with piece=%ju, not piece=%u: start with "
+			    "a matching build or an empty database directory\n",
+			    sc->cfg.path, (uintmax_t)hogan_key_id(v), sc->cfg.piece);
+			WRONG("hogan: the store was written with another piece size");
+		}
+		rocksdb_free((void *)(uintptr_t)v);
+	}
 	/* Before hogan's first write of the run. RocksDB has written already,
 	 * in opening, but only to replay what was on disk. */
 	sc->load.id_promised = hogan_id_bound(sc->next_id, HOGAN_ID_PROMISE);
@@ -7258,6 +8263,9 @@ static void hogan_db_open(struct hogan_sc *sc)
 		}
 		rocksdb_writebatch_put_cf(
 		    change, sc->cf_default, marker, sizeof marker - 1, header, strlen(header));
+		hogan_key(sc->cfg.piece, mkey);
+		rocksdb_writebatch_put_cf(change, sc->cf_default, hogan_piece_size_key,
+		    sizeof hogan_piece_size_key - 1, mkey, sizeof mkey);
 		rocksdb_write(sc->db, sc->wopt, change, &err);
 		rocksdb_writebatch_destroy(change);
 		if (err != NULL)
@@ -7696,6 +8704,9 @@ static void v_matchproto_(storage_init_f)
 	sc->cfg.small_memtable_div = 4;
 	sc->cfg.body_memtables = 3;
 	sc->cfg.read_filter = 10;
+	sc->cfg.piece = HOGAN_PIECE_SIZE;
+	sc->cfg.stream_retain = 2;
+	sc->cfg.readahead = 2;
 	sc->cfg.compact_idle = HOGAN_COMPACT_IDLE;
 	sc->disk.c_gap = HOGAN_COMPACT_GAP;
 	sc->cfg.tag_max_count = 512;
@@ -7852,6 +8863,7 @@ static void v_matchproto_(storage_open_f) hogan_open(struct stevedore *st)
 		PTOK(pthread_mutex_init(&sc->reg[i].mtx, NULL));
 	for (i = 0; i < HOGAN_STRIPES; i++) {
 		PTOK(pthread_mutex_init(&sc->stripes[i], NULL));
+		PTOK(pthread_mutex_init(&sc->prepare[i], NULL));
 		PTOK(pthread_mutex_init(&sc->meta_stripes[i].mtx, NULL));
 	}
 	VTAILQ_INIT(&sc->res_list);
@@ -7886,6 +8898,14 @@ static void v_matchproto_(storage_open_f) hogan_open(struct stevedore *st)
 	VTAILQ_INIT(&sc->q.list);
 	sc->stats = VSC_hogan_New(NULL, NULL, "%s", st->ident);
 	sc->stats->g_space = sc->cfg.mem_max;
+	/* Budget one eighth of the RAM target for speculative payloads.
+	 * A worker may hold both a pinned value and its copy. Demand reads
+	 * need no reservation, even when a small store has no spare slots. */
+	if (sc->cfg.piece != 0) {
+		uint64_t slots = (uint64_t)sc->cfg.mem_max / (16 * sc->cfg.piece);
+		sc->stats->g_stream_ahead_limit =
+		    slots < HOGAN_AHEAD_STORE_MAX ? slots : HOGAN_AHEAD_STORE_MAX;
+	}
 	sc->stats->g_gc_cutoff = sc->cfg.blob_gc ? (uint64_t)(sc->cfg.gc_cutoff * 1000.0 + 0.5) : 0;
 	/* Indices are process-local. Saturation keeps new values inline. */
 	sc->vary = hogan_vary_new(4096, 1024 * 1024);
@@ -8097,7 +9117,7 @@ static void v_matchproto_(storage_close_f) hogan_close(const struct stevedore *s
 #ifdef HOGAN_DEBUG
 	i = __atomic_load_n(&sc->test_late_n, __ATOMIC_ACQUIRE);
 	for (unsigned u = 0; u < 16 && u < (unsigned)i; u++)
-		hogan_db_delete(sc, sc->test_late_ids[u]);
+		hogan_db_delete(sc, sc->test_late_ids[u], sc->test_late_lens[u]);
 #endif
 }
 

@@ -1,0 +1,158 @@
+vtest "hogan: a body sent in pieces is kept in RAM when it fits, and evicted again"
+
+# Six bodies of 1000000 bytes against 4 MiB of RAM: the first has been
+# dropped from it by the time the last is in. Its next delivery keeps it,
+# and the one after reads nothing. A body of more than a quarter of the RAM
+# is not kept, and with test_stream_retain=0 none is.
+
+shell {
+	python3 -I ${testdir}/hogan_pieces.py origin ${tmpdir}/origin.port \
+	    </dev/null >/dev/null 2>&1 &
+	echo $! > ${tmpdir}/origin.pid
+	for i in $(seq 100); do
+		test -f ${tmpdir}/origin.port && break
+		sleep 0.1
+	done
+	cat > ${tmpdir}/test.vcl <<-EOV
+	vcl 4.1;
+	import hogan from "${vmodhogan}";
+	backend origin {
+		.host = "127.0.0.1";
+		.port = "$(cat ${tmpdir}/origin.port)";
+	}
+	sub vcl_recv {
+		if (req.method == "PURGE") {
+			return (purge);
+		}
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+	sub vcl_deliver {
+		set resp.http.X-Hogan-ID = hogan.object_id();
+	}
+	EOV
+}
+
+vcache v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-f${tmpdir}/test.vcl" \
+	-arg "-shogan=hogan,${tmpdir}/v1.db,4M,test_piece=64K,test_stream_retain=1" \
+	-start
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} "$@"; }
+	get "/b/1000000?1" hit=0
+}
+vcache v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} "$@"; }
+	get "/b/1000000?2" hit=0
+}
+vcache v1 -expect HOGAN.hogan.c_persist == 2
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} "$@"; }
+	get "/b/1000000?3" hit=0
+}
+vcache v1 -expect HOGAN.hogan.c_persist == 3
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} "$@"; }
+	get "/b/1000000?4" hit=0
+}
+vcache v1 -expect HOGAN.hogan.c_persist == 4
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} "$@"; }
+	get "/b/1000000?5" hit=0
+}
+vcache v1 -expect HOGAN.hogan.c_persist == 5
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} "$@"; }
+	get "/b/1000000?6" hit=0
+}
+vcache v1 -expect HOGAN.hogan.c_persist == 6
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_evict >= 2
+
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} "$@"; }
+	get "/b/1000000?1" hit=1
+	get "/b/1000000?1" hit=1
+}
+vcache v1 -expect HOGAN.hogan.c_stream == 1
+vcache v1 -expect HOGAN.hogan.c_stream_bytes == 1000000
+vcache v1 -expect HOGAN.hogan.c_stream_publish == 1
+
+# What it kept can be evicted like any other body: these push it out.
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} "$@"; }
+	get "/b/1000000?2" hit=1
+	get "/b/1000000?3" hit=1
+	get "/b/1000000?4" hit=1
+	get "/b/1000000?5" hit=1
+	get "/b/1000000?6" hit=1
+	get "/b/1000000?2" hit=1
+	get "/b/1000000?3" hit=1
+	get "/b/1000000?4" hit=1
+	get "/b/1000000?5" hit=1
+	get "/b/1000000?6" hit=1
+}
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} "$@"; }
+	get "/b/1000000?1" hit=1
+}
+vcache v1 -expect HOGAN.hogan.c_stream >= 3
+vcache v1 -expect HOGAN.hogan.g_bytes <= 4194304
+vcache v1 -expect HOGAN.hogan.c_reload_fail == 0
+
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} "$@"; }
+	get /b/1500000 hit=0
+}
+vcache v1 -expect HOGAN.hogan.c_persist == 7
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} "$@"; }
+	get "/b/1000000?2" hit=1
+	get "/b/1000000?3" hit=1
+	get "/b/1000000?4" hit=1
+	get "/b/1000000?5" hit=1
+	get "/b/1000000?6" hit=1
+}
+shell {
+	stat() { ${vcache_stat} -n ${v1_name} -1 -f HOGAN.hogan.$1 | awk '{ print $2 }'; }
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} "$@"; }
+	n=$(stat c_stream)
+	p=$(stat c_stream_publish)
+	get /b/1500000 hit=1
+	get /b/1500000 hit=1
+	test $(stat c_stream) -eq $((n + 2))
+	test $(stat c_stream_publish) -eq $p
+}
+vcache v1 -expect HOGAN.hogan.c_fail == 0
+vcache v1 -vsc HOGAN.*
+vcache v1 -stop
+shell {python3 -I ${testdir}/hogan_pieces.py records ${tmpdir}/v1.db 7 119}
+
+vcache v2 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-f${tmpdir}/test.vcl" \
+	-arg "-shogan=hogan,${tmpdir}/v1.db,4M,test_piece=64K,test_stream_retain=0" \
+	-start
+vcache v2 -expect HOGAN.hogan.c_restored == 7
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v2_addr} ${v2_port} "$@"; }
+	get "/b/1000000?1" hit=1
+	get "/b/1000000?1" hit=1
+}
+vcache v2 -expect HOGAN.hogan.c_stream == 2
+vcache v2 -expect HOGAN.hogan.c_stream_bytes == 2000000
+vcache v2 -expect HOGAN.hogan.c_stream_publish == 0
+vcache v2 -expect HOGAN.hogan.g_ondisk == 7
+vcache v2 -expect HOGAN.hogan.g_bytes < 65536
+vcache v2 -stop
+
+shell {kill $(cat ${tmpdir}/origin.pid)}

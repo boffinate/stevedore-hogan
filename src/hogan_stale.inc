@@ -92,15 +92,28 @@ static int hogan_stale_body_on_disk(const struct hogan_obj *ho)
 	return (hogan_flags(ho) & (HO_F_EVICTED | HO_F_STUB | HO_F_BROKEN)) == HO_F_EVICTED;
 }
 
-/* Read such a body while VCL can still restart or retry;
- * hogan_ensure_body() kills the object on failure, so that the restart or
- * retry fetches it again. */
+/* Read such a body while VCL can still restart or retry; a failed read
+ * kills the object, so that the restart or retry fetches it again. */
 static int hogan_stale_body(struct worker *wrk, struct objcore *oc)
 {
 
 	if (!hogan_stale_body_on_disk(hogan_ho(oc)))
 		return 0;
 	return hogan_ensure_body(wrk, oc) != 0;
+}
+
+/* An ESI parent can ignore an include failure after receiving a prefix.
+ * HTTP/1.0 also uses EOF to signal success when the length is unknown.
+ * HTTP/2 needs an engine that resets the stream on iterator failure.
+ * On an unqualified build, verify the whole body while VCL can restart. */
+static int hogan_stale_deliver_body(VRT_CTX, struct objcore *oc)
+{
+	unsigned proto = ctx->req->http->protover;
+
+	if (IS_TOPREQ(ctx->req) && hogan_split(hogan_sc_of(oc), hogan_ho(oc)) &&
+	    (proto == 11 || (proto == 20 && !strcmp(PACKAGE_VERSION, "9.1.1"))))
+		return hogan_park_first(ctx, oc) != 0;
+	return hogan_stale_body(ctx->req->wrk, oc);
 }
 
 /* In vcl_backend_refresh the backend has answered 304, and Vinyl is about
@@ -230,9 +243,10 @@ int hogan_tag_stale(const struct vrt_ctx *ctx)
 
 	if (ctx == NULL)
 		return 0;
+	oc = ctx->req != NULL ? ctx->req->objcore : NULL;
 	if (ctx->method == VCL_MET_BACKEND_REFRESH)
 		return hogan_stale_refresh(ctx);
-	if (ctx->req == NULL || (oc = ctx->req->objcore) == NULL)
+	if (oc == NULL)
 		return 0;
 	CHECK_OBJ_NOTNULL(oc, OBJCORE_MAGIC);
 	hogan_reject_sweep(ctx->req->wrk);
@@ -256,7 +270,7 @@ int hogan_tag_stale(const struct vrt_ctx *ctx)
 		return 1;
 	}
 	if (ctx->method == VCL_MET_DELIVER && hogan_stale_body_on_disk(ho) &&
-	    hogan_stale_sends_body(ctx->req, oc) && hogan_stale_body(ctx->req->wrk, oc))
+	    hogan_stale_sends_body(ctx->req, oc) && hogan_stale_deliver_body(ctx, oc))
 		return 1;
 	if (sc->cfg.tags_header == NULL)
 		return 0;

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
-"""Audit a stopped format-5 store against an external, checkpoint-bound ledger."""
+"""Audit a stopped format-6 store against an external, checkpoint-bound ledger."""
 import argparse
 import ctypes as C
 import fcntl
@@ -193,9 +193,11 @@ def fixed_record(value):
     magic, version = struct.unpack_from('<IH', value)
     vary = struct.unpack_from('<H', value, 56)[0]
     body_length = int.from_bytes(value[40:48], 'big')
+    if body_length > (1 << 63) - 1:
+        raise ValueError('invalid body length')
     attr_length = struct.unpack_from('<I', value, 60)[0]
     payload = value[64 + vary:]
-    if magic != 0x35464748 or version != 5 or len(payload) < 4:
+    if magic != 0x36464748 or version != 6 or len(payload) < 4:
         raise ValueError('unsupported or malformed fixed record')
     count = int.from_bytes(payload[2:4], 'big')
     if payload[:2] != bytes((1, int(count > 0))) or len(payload) != 4 + 16 * count:
@@ -267,8 +269,12 @@ def audit(store, ledger_path, store_id):
             result['ledger_sha256'] = sha.hexdigest()
             result['boundary'] = checkpoint['boundary']
             result['coverage_witness'] = checkpoint['witness']
-            floor = high = None
+            floor = high = piece = None
             for key, value in store.rows('default'):
+                if key == b'piece':
+                    piece = int.from_bytes(value, 'big')
+                    if len(value) != 8 or (piece and not 65536 <= piece <= 4194304):
+                        raise ValueError('malformed piece size')
                 if key in (b'tag_gen_floor', b'tag_gen_high'):
                     if len(value) != 8:
                         raise ValueError('malformed durable history boundary')
@@ -276,6 +282,8 @@ def audit(store, ledger_path, store_id):
                         floor = int.from_bytes(value, 'big')
                     else:
                         high = int.from_bytes(value, 'big')
+            if piece is None:
+                raise ValueError('missing piece size')
             for key, value in store.rows('tag_gen'):
                 if len(key) != 16 or len(value) != 8 or int.from_bytes(value, 'big') in (0, MASK):
                     raise ValueError('malformed durable generation')
@@ -301,8 +309,39 @@ def audit(store, ledger_path, store_id):
                 problem('history_mismatch', 'expected_history:' + key.hex() + ':' + value.hex())
             result.update(history_rows=history_count, floor=floor, high=high)
             invalidated = retained = 0
+            # The body whose records are being read: its key, what it must
+            # hash to, its hash and length so far, its attribute length and
+            # its next piece. A split body's pieces follow its own record.
+            body = None
+            def body_end():
+                if body is None:
+                    return
+                key, want, sha_body, length, attr, count = body
+                if bool(count) != bool(piece and length > piece):
+                    problem('piece_size_mismatch', key.hex())
+                sql.execute('INSERT INTO lengths(id,actual_body,actual_attr) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET actual_body=excluded.actual_body,actual_attr=excluded.actual_attr', (key, length, attr))
+                if want is not None and sha_body.hexdigest() != want:
+                    problem('body_version_mismatch', int.from_bytes(key, 'big'))
             for family in ('meta', 'fixed', 'body'):
                 for key, value in store.rows(family):
+                    if family == 'body' and len(key) == 12:
+                        if body is None or body[0] != key[:8]:
+                            problem('orphan_piece', key.hex())
+                            continue
+                        index = int.from_bytes(key[8:], 'big')
+                        if index != body[5]:
+                            problem('missing_piece', key.hex())
+                        # Matching the hash alone misses a shifted boundary.
+                        # Hogan requests a full piece at each nonfinal index.
+                        if body[3] != index * piece or not 0 < len(value) <= piece:
+                            problem('piece_size_mismatch', key.hex())
+                        body[2].update(value)
+                        body[3] += len(value)
+                        body[5] = index + 1
+                        continue
+                    if family == 'body':
+                        body_end()
+                        body = None
                     if len(key) != 8 or int.from_bytes(key, 'big') in (0, MASK):
                         problem('malformed_primary', family + ':' + key.hex())
                         continue
@@ -312,10 +351,12 @@ def audit(store, ledger_path, store_id):
                         problem('unexpected_primary', family + ':' + str(int.from_bytes(key, 'big')))
                     try:
                         if family == 'meta':
-                            if len(value) != 40 or struct.unpack_from('<IH', value) != (0x354d4748, 5):
+                            if len(value) != 40 or struct.unpack_from('<IH', value) != (0x364d4748, 6):
                                 raise ValueError('malformed metadata')
                         elif family == 'fixed':
                             body_length, attr_length, packed = fixed_record(value)
+                            if piece and body_length > piece * (1 << 32):
+                                raise ValueError('unrepresentable piece index')
                             sql.execute('INSERT INTO lengths(id,fixed_body,fixed_attr) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET fixed_body=excluded.fixed_body,fixed_attr=excluded.fixed_attr', (key, body_length, attr_length))
                             if expected and packed != sorted(digest(t) for t in json.loads(expected[2])):
                                 problem('fixed_tags_mismatch', int.from_bytes(key, 'big'))
@@ -326,17 +367,16 @@ def audit(store, ledger_path, store_id):
                             invalidated += int(stale)
                             retained += int(not stale)
                         else:
-                            if len(value) < 56 or struct.unpack_from('<IH', value) != (0x35414748, 5):
+                            if len(value) < 56 or struct.unpack_from('<IH', value) != (0x36414748, 6):
                                 raise ValueError('malformed body header')
                             headers, esi = struct.unpack_from('<II', value, 8)
                             if 56 + headers + esi > len(value):
                                 raise ValueError('short body attributes')
-                            body_hash = hashlib.sha256(value[56 + headers + esi:]).hexdigest()
-                            sql.execute('INSERT INTO lengths(id,actual_body,actual_attr) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET actual_body=excluded.actual_body,actual_attr=excluded.actual_attr', (key, len(value) - 56 - headers - esi, headers + esi))
-                            if expected and body_hash != expected[1]:
-                                problem('body_version_mismatch', int.from_bytes(key, 'big'))
+                            body = [key, expected[1] if expected else None, hashlib.sha256(value[56 + headers + esi:]),
+                                    len(value) - 56 - headers - esi, headers + esi, 0]
                     except ValueError as exc:
                         problem('malformed_primary', family + ':' + key.hex() + ':' + str(exc))
+            body_end()
             for (oid,) in sql.execute('''SELECT id FROM expected e
                                          WHERE state='retained' AND (SELECT count(*) FROM primary_rows p WHERE p.id=e.id) != 3'''):
                 problem('missing_primary', int.from_bytes(oid, 'big'))

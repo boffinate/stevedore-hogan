@@ -1,0 +1,49 @@
+vtest "hogan: the production piece defaults stream and retain a body larger than one MiB"
+
+# The store format and reader policy must not depend on tuning flags.
+shell {
+	for opt in piece=64K readahead=1 stream_retain=0 precheck=1; do
+		if timeout 10 ${vcache_daemon} -j none -F -n ${tmpdir}/bad -a 127.0.0.1:0 \
+		    -b none -E ${libhogan} -s "hogan=hogan,${tmpdir}/bad.db,16M,$opt" \
+		    >${tmpdir}/bad.log 2>&1; then
+			exit 1
+		fi
+		grep -F "unknown option \"$opt\"" ${tmpdir}/bad.log
+	done
+}
+
+shell {
+	python3 -I ${testdir}/hogan_pieces.py origin ${tmpdir}/origin.port </dev/null >/dev/null 2>&1 &
+	echo $! > ${tmpdir}/origin.pid
+	for i in $(seq 100); do test -f ${tmpdir}/origin.port && break; sleep 0.1; done
+	cat > ${tmpdir}/test.vcl <<-EOV
+	vcl 4.1;
+	import hogan from "${vmodhogan}";
+	backend origin { .host = "127.0.0.1"; .port = "$(cat ${tmpdir}/origin.port)"; }
+	sub vcl_backend_response { set beresp.ttl = 1h; }
+	sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	EOV
+}
+
+vcache v1 -jail "-jnone" -arg "-E${libhogan}" -arg "-f${tmpdir}/test.vcl" \
+	-arg "-shogan=hogan,${tmpdir}/v1.db,32M" -start
+shell { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} /b/3145728 hit=0 }
+vcache v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -stop
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.c_restored == 1
+shell { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} /b/3145728 hit=1 }
+vcache v1 -expect HOGAN.hogan.c_stream == 1
+vcache v1 -expect HOGAN.hogan.c_stream_publish == 0
+vcache v1 -expect HOGAN.hogan.g_resident == 0
+vcache v1 -expect HOGAN.hogan.g_stream_parked == 0
+vcache v1 -expect HOGAN.hogan.g_stream_ahead == 0
+shell { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} /b/3145728 hit=1 }
+vcache v1 -expect HOGAN.hogan.c_stream == 2
+vcache v1 -expect HOGAN.hogan.c_stream_publish == 1
+vcache v1 -expect HOGAN.hogan.g_resident == 1
+shell { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} /b/3145728 hit=1 }
+vcache v1 -expect HOGAN.hogan.c_stream == 2
+vcache v1 -expect MAIN.backend_req == 0
+vcache v1 -stop
+shell { kill $(cat ${tmpdir}/origin.pid) }

@@ -1,0 +1,59 @@
+vtest "hogan: an HTTP/2 ESI response resets after a late piece read failure"
+
+# ESI removes the known final length. A failed cached parent must still end as
+# an HTTP/2 error, rather than silently presenting its emitted prefix as a
+# complete chunked response.
+
+shell {
+	python3 -I ${testdir}/hogan_pieces.py origin ${tmpdir}/origin.port \
+	    </dev/null >/dev/null 2>&1 &
+	echo $! > ${tmpdir}/origin.pid
+	for i in $(seq 100); do
+		test -f ${tmpdir}/origin.port && break
+		sleep 0.1
+	done
+	cat > ${tmpdir}/test.vcl <<-EOV
+	vcl 4.1;
+	import hogan from "${vmodhogan}";
+	backend origin {
+		.host = "127.0.0.1";
+		.port = "$(cat ${tmpdir}/origin.port)";
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+		set beresp.do_esi = (bereq.url ~ "^/esi");
+	}
+	sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	EOV
+}
+
+vcache v1 -jail "-jnone" -arg "-E${libhogan}" -arg "-f${tmpdir}/test.vcl" \
+	-arg "-pfeature=+esi_disable_xml_check,+http2" \
+	-arg "-shogan=hogan,${tmpdir}/v1.db,16M,test_piece=64K,test_readahead=0,test_piece_fail=4" \
+	-start
+shell { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} /esi/200000 hit=0 }
+vcache v1 -expect HOGAN.hogan.c_persist == 2
+vcache v1 -stop
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.c_restored == 2
+
+client c1 -connect ${v1_sock} {
+	stream 0 { txwinup -size 524288 } -run
+	stream 1 {
+		txreq -url /esi/200000 -hdr "host" "hogan"
+		txwinup -size 524288
+		rxhdrs
+		rxdata -some 10
+		rxrst
+		expect rst.err == INTERNAL_ERROR
+		expect resp.status == 200
+		expect resp.http.content-length == <undef>
+		expect resp.bodylen == 135507
+	} -run
+} -run
+vcache v1 -expect HOGAN.hogan.c_stream_fail == 1
+vcache v1 -expect HOGAN.hogan.g_stream_parked == 0
+vcache v1 -expect HOGAN.hogan.g_stream_ahead == 0
+shell { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} /esi/200000 hit=0 gen=2 }
+vcache v1 -stop
+shell { kill $(cat ${tmpdir}/origin.pid) }

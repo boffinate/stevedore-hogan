@@ -174,6 +174,11 @@ client c3 {
 	expect resp.status == 206
 	expect resp.body == "01234567"
 
+	txreq -url "/cl" -hdr "Range: bytes=2999992-"
+	rxresp
+	expect resp.status == 206
+	expect resp.body == "01234567"
+
 	txreq -url "/gz" -hdr "Accept-Encoding: gzip"
 	rxresp
 	expect resp.http.Content-Encoding == "gzip"
@@ -207,7 +212,9 @@ client c3 {
 
 vcache v1 -expect MAIN.backend_req == 0
 vcache v1 -expect MAIN.cache_miss == 0
-vcache v1 -expect HOGAN.hogan.c_reload == 8
+vcache v1 -expect HOGAN.hogan.c_reload == 10
+vcache v1 -expect HOGAN.hogan.c_stream == 4
+vcache v1 -expect HOGAN.hogan.c_stream_publish == 2
 vcache v1 -expect HOGAN.hogan.c_reload_fail == 0
 vcache v1 -expect HOGAN.hogan.g_ondisk == 0
 vcache v1 -expect HOGAN.hogan.g_resident == 8

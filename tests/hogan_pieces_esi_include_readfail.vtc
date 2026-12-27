@@ -1,0 +1,54 @@
+vtest "hogan: an ESI include refetches before it emits bytes when its later piece fails"
+
+# The include keeps ESI's default onerror=continue. VCL sees the stale child
+# before child bytes are emitted and restarts it, so continue never turns a
+# disk fault into a page with a silently missing include.
+
+server s1 {
+	rxreq
+	expect req.url == "/i"
+	txresp -hdr "Connection: close" -bodylen 200000
+	accept
+	rxreq
+	expect req.url == "/p"
+	txresp -hdr "Connection: close" -body {<p><esi:include src="/i"/></p>}
+	accept
+	rxreq
+	expect req.url == "/i"
+	txresp -hdr "X-Refetched: yes" -bodylen 200000
+} -start
+
+vcache v1 -jail "-jnone" -arg "-E${libhogan}" \
+	-arg "-pfeature=+esi_disable_xml_check" \
+	-arg "-shogan=hogan,${tmpdir}/v1.db,16M,test_piece=64K,test_readahead=0,test_piece_fail=2" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+		sub vcl_backend_response {
+			set beresp.ttl = 1h;
+			if (bereq.url == "/p") { set beresp.do_esi = true; }
+		}
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	} -start
+
+client c1 {
+	txreq -url /i
+	rxresp
+	expect resp.bodylen == 200000
+} -run
+vcache v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -stop
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.c_restored == 1
+
+client c2 {
+	txreq -url /p
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 200007
+} -run
+server s1 -wait
+vcache v1 -expect HOGAN.hogan.c_body_read_fail == 1
+vcache v1 -expect HOGAN.hogan.c_stream_fail == 0
+vcache v1 -expect HOGAN.hogan.g_stream_parked == 0
+vcache v1 -expect HOGAN.hogan.g_stream_ahead == 0
+vcache v1 -stop

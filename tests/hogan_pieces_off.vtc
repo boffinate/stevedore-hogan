@@ -1,0 +1,79 @@
+vtest "hogan: a store written without splitting rejects a change of piece size"
+
+# A start with another piece size is refused, and leaves the store as it was.
+
+shell {
+	python3 -I ${testdir}/hogan_pieces.py origin ${tmpdir}/origin.port \
+	    </dev/null >/dev/null 2>&1 &
+	echo $! > ${tmpdir}/origin.pid
+	for i in $(seq 100); do
+		test -f ${tmpdir}/origin.port && break
+		sleep 0.1
+	done
+	cat > ${tmpdir}/test.vcl <<-EOV
+	vcl 4.1;
+	import hogan from "${vmodhogan}";
+	backend origin {
+		.host = "127.0.0.1";
+		.port = "$(cat ${tmpdir}/origin.port)";
+	}
+	sub vcl_recv {
+		if (req.method == "PURGE") {
+			return (purge);
+		}
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+	sub vcl_deliver {
+		set resp.http.X-Hogan-ID = hogan.object_id();
+	}
+	EOV
+}
+
+
+vcache v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-f${tmpdir}/test.vcl" \
+	-arg "-shogan=hogan,${tmpdir}/v1.db,16M,test_piece=0" \
+	-start
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} "$@"; }
+	get /b/3000000 hit=0
+}
+vcache v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -stop
+shell {python3 -I ${testdir}/hogan_pieces.py records ${tmpdir}/v1.db 1 0}
+
+shell {
+	timeout 30 ${vcache_daemon} -j none -F -n ${tmpdir}/other -a 127.0.0.1:0 \
+	    -b none -E ${libhogan} -s "hogan=hogan,${tmpdir}/v1.db,16M,test_piece=64K" \
+	    > ${tmpdir}/other.out 2>&1 &
+	pid=$!
+	for i in $(seq 200); do
+		grep -q "written with piece=0, not piece=65536" ${tmpdir}/other.out && break
+		sleep 0.05
+	done
+	# It may have stopped by itself after refusing the store.
+	kill $pid 2>/dev/null || true
+	wait $pid || true
+	grep "written with piece=0, not piece=65536" ${tmpdir}/other.out || {
+		cat ${tmpdir}/other.out >&2
+		exit 1
+	}
+}
+
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.c_restored == 1
+vcache v1 -expect HOGAN.hogan.g_unclean_wipe == 0
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} "$@"; }
+	get /b/3000000 hit=1
+	get /b/3000000 hit=1
+}
+vcache v1 -expect HOGAN.hogan.c_reload == 1
+vcache v1 -expect HOGAN.hogan.c_reload_bytes == 3000000
+vcache v1 -expect HOGAN.hogan.c_stream == 0
+vcache v1 -stop
+
+shell {kill $(cat ${tmpdir}/origin.pid)}

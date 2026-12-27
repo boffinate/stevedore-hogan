@@ -1,0 +1,121 @@
+vtest "hogan: a slow delivery in pieces beside another of the same body, a purge, and a client that goes away"
+
+# 16 MiB is more than the socket buffers between the cache and a client that
+# has stopped reading, so its delivery is still under way during the other
+# request. With the production retention default the second delivery makes the
+# resident copy, while the first remains valid until it can finish. After a
+# purge the records stay until the delivery is done.
+
+shell {
+	python3 -I ${testdir}/hogan_pieces.py origin ${tmpdir}/origin.port \
+	    </dev/null >/dev/null 2>&1 &
+	echo $! > ${tmpdir}/origin.pid
+	for i in $(seq 100); do
+		test -f ${tmpdir}/origin.port && break
+		sleep 0.1
+	done
+	cat > ${tmpdir}/test.vcl <<-EOV
+	vcl 4.1;
+	import hogan from "${vmodhogan}";
+	backend origin {
+		.host = "127.0.0.1";
+		.port = "$(cat ${tmpdir}/origin.port)";
+	}
+	sub vcl_recv {
+		if (req.method == "PURGE") {
+			return (purge);
+		}
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+	sub vcl_deliver {
+		if (hogan.stale()) { return (restart); }
+		set resp.http.X-Hogan-ID = hogan.object_id();
+	}
+	EOV
+}
+
+vcache v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-f${tmpdir}/test.vcl" \
+	-arg "-shogan=hogan,${tmpdir}/v1.db,128M" \
+	-start
+
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} "$@"; }
+	get /b/16777216 hit=0
+	get "/b/16777216?2" hit=0
+	get "/b/16777216?3" hit=0
+}
+vcache v1 -expect HOGAN.hogan.c_persist == 3
+vcache v1 -stop
+shell {python3 -I ${testdir}/hogan_pieces.py records ${tmpdir}/v1.db 3 48}
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.c_restored == 3
+
+shell {
+	python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} \
+	    /b/16777216 hit=1 wait=${tmpdir}/go >${tmpdir}/first.out 2>&1 </dev/null &
+	echo $! > ${tmpdir}/first.pid
+	for i in $(seq 200); do
+		test -f ${tmpdir}/go.ready && break
+		sleep 0.05
+	done
+	python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} /b/16777216 hit=1
+}
+vcache v1 -expect HOGAN.hogan.c_stream == 1
+vcache v1 -expect HOGAN.hogan.c_stream_publish == 1
+vcache v1 -expect HOGAN.hogan.g_resident == 1
+shell {
+	touch ${tmpdir}/go
+	for i in $(seq 200); do
+		kill -0 $(cat ${tmpdir}/first.pid) 2>/dev/null || break
+		sleep 0.05
+	done
+	cat ${tmpdir}/first.out
+	grep -qx "[0-9]*" ${tmpdir}/first.out
+	! grep -q "[^0-9]" ${tmpdir}/first.out
+}
+vcache v1 -expect HOGAN.hogan.c_stream == 2
+vcache v1 -expect HOGAN.hogan.c_stream_publish == 1
+vcache v1 -expect HOGAN.hogan.c_stream_bytes == 33554432
+vcache v1 -expect HOGAN.hogan.g_resident == 1
+vcache v1 -expect HOGAN.hogan.g_bytes > 16777216
+vcache v1 -expect HOGAN.hogan.g_bytes < 17000000
+
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} "$@"; }
+	get "/b/16777216?2" hit=1 pause=100000 during=PURGE
+}
+vcache v1 -expect HOGAN.hogan.c_stream == 3
+vcache v1 -expect HOGAN.hogan.c_stream_fail == 0
+vcache v1 -expect HOGAN.hogan.c_delete == 1
+vcache v1 -expect HOGAN.hogan.g_bytes < 17000000
+
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} "$@"; }
+	get "/b/16777216?3" hit=1 stop=100000
+}
+vcache v1 -expect HOGAN.hogan.c_stream == 4
+vcache v1 -expect HOGAN.hogan.c_stream_publish == 1
+vcache v1 -expect HOGAN.hogan.c_stream_fail == 0
+vcache v1 -expect HOGAN.hogan.c_body_read_fail == 0
+
+# Only the first body, whole, and nothing of the abandoned delivery.
+vcache v1 -expect HOGAN.hogan.g_resident == 1
+vcache v1 -expect HOGAN.hogan.g_ondisk == 1
+vcache v1 -expect HOGAN.hogan.g_bytes < 17000000
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} "$@"; }
+	get "/b/16777216?3" hit=1
+}
+vcache v1 -expect HOGAN.hogan.c_stream_fail == 0
+vcache v1 -expect HOGAN.hogan.g_stream_parked == 0
+vcache v1 -expect HOGAN.hogan.g_stream_ahead == 0
+vcache v1 -expect HOGAN.hogan.c_stream_publish == 2
+vcache v1 -vsc HOGAN.*
+vcache v1 -stop
+shell {python3 -I ${testdir}/hogan_pieces.py records ${tmpdir}/v1.db 2 32}
+
+shell {kill $(cat ${tmpdir}/origin.pid)}

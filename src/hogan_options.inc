@@ -9,10 +9,7 @@ static int hogan_isdigit(char c)
 	return c >= '0' && c <= '9';
 }
 
-/* Parse RocksDB tuning options (flush_threads, small_memtable_div,
- * read_filter) plus internal measurement switches (body_memtables,
- * read_pin_l0). Returns 1 if arg matched one of these options (with *ep set
- * to an error message on invalid values, or NULL on success), 0 otherwise. */
+/* A match returns 1 with any parse error in *ep. */
 static int hogan_tuning_arg(struct hogan_sc *sc, const char *arg, const char **ep)
 {
 	const char   *v, *e;
@@ -44,6 +41,20 @@ static int hogan_tuning_arg(struct hogan_sc *sc, const char *arg, const char **e
 		lo = 1;
 		hi = 64;
 		e = "small_memtable_div must be 1 to 64";
+#ifdef HOGAN_DEBUG
+	} else if (!strncmp(arg, "test_stream_retain=", 19)) {
+		v = arg + 19;
+		dst = &sc->cfg.stream_retain;
+		lo = 0;
+		hi = 2;
+		e = "test_stream_retain must be 0, 1 or 2";
+	} else if (!strncmp(arg, "test_readahead=", 15)) {
+		v = arg + 15;
+		dst = &sc->cfg.readahead;
+		lo = 0;
+		hi = HOGAN_AHEAD_MAX;
+		e = "test_readahead must be 0 to 4 (pieces)";
+#endif
 	} else if (!strncmp(arg, "body_memtables=", 15)) {
 		/* RocksDB raises 1 to 2 itself; each one more is another
 		 * memtable= of RAM outside the RAM size. */
@@ -202,6 +213,28 @@ static void hogan_parse_args(struct hogan_sc *sc, const char *name, int ac, char
 				*gc_cutoff_setp = 1;
 			}
 #ifdef HOGAN_DEBUG
+		} else if (!strncmp(arg, "test_piece=", 11)) {
+			e = VNUM_2bytes(arg + 11, &u, 0);
+			if (e == NULL && u != 0 && (u < HOGAN_PIECE_MIN || u > HOGAN_PIECE_MAX))
+				e = "test_piece must be 0 or 64K to 4M";
+			if (e == NULL)
+				sc->cfg.piece = (unsigned)u;
+		} else if (!strcmp(arg, "test_park_fail=1")) {
+			sc->test_park_fail = 1;
+		} else if (!strncmp(arg, "test_piece_fail=", 16)) {
+			errno = 0;
+			u = strtoumax(arg + 16, &p, 10);
+			if (errno != 0 || !hogan_isdigit(arg[16]) || *p != '\0' || u == 0)
+				e = "test_piece_fail must be a read number from 1";
+			else
+				sc->test_piece_fail = u;
+		} else if (!strncmp(arg, "test_ahead_delay=", 17)) {
+			errno = 0;
+			lu = strtoul(arg + 17, &p, 10);
+			if (errno != 0 || !hogan_isdigit(arg[17]) || *p != '\0' || lu > 10000000)
+				e = "test_ahead_delay must be 0 to 10000000 (µs)";
+			else
+				sc->test_ahead_delay = (unsigned)lu;
 		} else if (!strncmp(arg, "test_write_gate=", 16)) {
 			if (arg[16] != '/')
 				e = "test_write_gate must be an absolute path";

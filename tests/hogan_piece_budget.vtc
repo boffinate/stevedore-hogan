@@ -1,0 +1,95 @@
+vtest "hogan: speculative reads share the store budget and demand reads always proceed"
+
+shell {
+	python3 -I ${testdir}/hogan_pieces.py origin ${tmpdir}/origin.port \
+	    </dev/null >/dev/null 2>&1 &
+	echo $! > ${tmpdir}/origin.pid
+	for i in $(seq 100); do
+		test -f ${tmpdir}/origin.port && break
+		sleep 0.1
+	done
+	cat > ${tmpdir}/test.vcl <<-EOV
+	vcl 4.1;
+	import hogan from "${vmodhogan}";
+	backend origin {
+		.host = "127.0.0.1";
+		.port = "$(cat ${tmpdir}/origin.port)";
+	}
+	sub vcl_backend_response { set beresp.ttl = 1h; }
+	sub vcl_deliver {
+		if (hogan.stale()) { return (restart); }
+	}
+	EOV
+}
+
+vcache v1 -jail "-jnone" \
+	-arg "-E${libhogan}" -arg "-f${tmpdir}/test.vcl" \
+	-arg "-pthread_pool_min=50" -arg "-pfeature=+http2" \
+	-arg "-shogan=hogan,${tmpdir}/v1.db,16M" -start
+shell {python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} /b/5100001 hit=0}
+vcache v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -stop
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.c_restored == 1
+vcache v1 -expect HOGAN.hogan.g_stream_ahead_limit == 1
+
+# Withhold HTTP/2 window updates. The first send blocks with the store's
+# only slot occupied. A second delivery must finish entirely on demand.
+barrier b1 cond 2
+barrier b2 cond 2
+client c1 -connect ${v1_sock} {
+	stream 1 {
+		txreq -url /b/5100001 -hdr "host" "hogan"
+		rxhdrs
+		expect resp.status == 200
+		rxdata -some 1
+		barrier b1 sync
+		barrier b2 sync
+		txrst -err 8
+	} -run
+} -start
+barrier b1 sync
+vcache v1 -expect HOGAN.hogan.g_stream_ahead == 1
+shell {python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} /b/5100001 hit=1}
+vcache v1 -expect HOGAN.hogan.c_stream == 1
+vcache v1 -expect HOGAN.hogan.c_stream_ahead == 0
+vcache v1 -expect HOGAN.hogan.g_stream_ahead == 1
+barrier b2 sync
+client c1 -wait
+vcache v1 -expect HOGAN.hogan.c_stream == 2
+vcache v1 -expect HOGAN.hogan.g_stream_ahead == 0
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} /b/5100001 hit=1 "$@"; }
+	get
+	get clients=6
+}
+vcache v1 -expect HOGAN.hogan.c_stream_ahead_limited > 0
+vcache v1 -expect HOGAN.hogan.c_stream_ahead > 0
+vcache v1 -expect HOGAN.hogan.g_stream_ahead == 0
+vcache v1 -expect HOGAN.hogan.g_stream_parked == 0
+vcache v1 -expect HOGAN.hogan.c_stream_fail == 0
+vcache v1 -stop
+
+vcache v2 -jail "-jnone" \
+	-arg "-E${libhogan}" -arg "-f${tmpdir}/test.vcl" \
+	-arg "-pthread_pool_min=50" \
+	-arg "-shogan=hogan,${tmpdir}/v2.db,8M" -start
+shell {python3 -I ${testdir}/hogan_pieces.py get ${v2_addr} ${v2_port} /b/4100002 hit=0}
+vcache v2 -expect HOGAN.hogan.c_persist == 1
+vcache v2 -stop
+vcache v2 -start
+vcache v2 -expect HOGAN.hogan.c_restored == 1
+vcache v2 -expect HOGAN.hogan.g_stream_ahead_limit == 0
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v2_addr} ${v2_port} /b/4100002 hit=1 "$@"; }
+	get
+	get clients=6
+}
+vcache v2 -expect HOGAN.hogan.c_stream_ahead_limited > 0
+vcache v2 -expect HOGAN.hogan.c_stream_ahead == 0
+vcache v2 -expect HOGAN.hogan.g_stream_ahead == 0
+vcache v2 -expect HOGAN.hogan.g_stream_parked == 0
+vcache v2 -expect HOGAN.hogan.c_stream_fail == 0
+vcache v2 -stop
+
+shell {kill $(cat ${tmpdir}/origin.pid)}

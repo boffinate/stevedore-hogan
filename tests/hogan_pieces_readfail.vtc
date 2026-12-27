@@ -1,0 +1,197 @@
+vtest "hogan: a piece that cannot be read ends the response short, or restarts when it is the first and VCL asks"
+
+# test_piece_fail=n makes the n-th read of a piece fail. test_readahead=0 has them
+# read in order. v1: the second
+# piece of a body with a Content-Length. v2: the second piece of an ESI
+# page, sent chunked, after both pieces of its include. Either way the
+# client sees the response break off, the object is gone, and the next
+# request fetches it again.
+#
+# hogan.stale() in vcl_deliver reads the first piece while VCL can still
+# restart. v3: that read fails, and the client gets a whole response from
+# the backend. v4: that read works and the second fails, so the delivery
+# sends the piece that was read ahead without reading it again. v5: a
+# request that turns away in vcl_deliver leaves such a piece unused.
+
+shell {
+	python3 -I ${testdir}/hogan_pieces.py origin ${tmpdir}/origin.port \
+	    </dev/null >/dev/null 2>&1 &
+	echo $! > ${tmpdir}/origin.pid
+	for i in $(seq 100); do
+		test -f ${tmpdir}/origin.port && break
+		sleep 0.1
+	done
+	cat > ${tmpdir}/test.vcl <<-EOV
+	vcl 4.1;
+	import hogan from "${vmodhogan}";
+	backend origin {
+		.host = "127.0.0.1";
+		.port = "$(cat ${tmpdir}/origin.port)";
+	}
+	sub vcl_recv {
+		if (req.method == "PURGE") {
+			return (purge);
+		}
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+		set beresp.do_esi = (bereq.url ~ "^/esi");
+	}
+	sub vcl_deliver {
+		set resp.http.X-Hogan-ID = hogan.object_id();
+	}
+	EOV
+}
+shell {
+	sed 's/set resp.http.X-Hogan-ID.*/if (hogan.stale()) { return (restart); } \
+	    if (req.http.X-Turn-Away) { return (synth(200)); }/' \
+	    ${tmpdir}/test.vcl > ${tmpdir}/stale.vcl
+}
+
+vcache v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-f${tmpdir}/test.vcl" \
+	-arg "-pfeature=+esi_disable_xml_check" \
+	-arg "-shogan=hogan,${tmpdir}/v1.db,16M,test_piece=64K,test_readahead=0,test_piece_fail=2" \
+	-start
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} "$@"; }
+	get /b/200000 hit=0
+}
+vcache v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -stop
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.c_restored == 1
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} "$@"; }
+	get /b/200000 hit=1 short=65536
+}
+vcache v1 -expect HOGAN.hogan.c_stream == 1
+vcache v1 -expect HOGAN.hogan.c_stream_bytes == 65536
+vcache v1 -expect HOGAN.hogan.c_stream_fail == 1
+vcache v1 -expect HOGAN.hogan.c_body_read_fail == 1
+vcache v1 -expect HOGAN.hogan.c_reload_fail == 1
+vcache v1 -expect HOGAN.hogan.c_reload == 0
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} "$@"; }
+	get /b/200000 hit=0 gen=2
+	get /b/200000 hit=1 gen=2
+}
+vcache v1 -expect HOGAN.hogan.c_stream == 1
+vcache v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -stop
+shell {python3 -I ${testdir}/hogan_pieces.py records ${tmpdir}/v1.db 1 4}
+
+vcache v2 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-f${tmpdir}/test.vcl" \
+	-arg "-pfeature=+esi_disable_xml_check" \
+	-arg "-shogan=hogan,${tmpdir}/v2.db,16M,test_piece=64K,test_stream_retain=1,test_readahead=0,test_piece_fail=4" \
+	-start
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v2_addr} ${v2_port} "$@"; }
+	get /esi/200000 hit=0
+}
+vcache v2 -expect HOGAN.hogan.c_persist == 2
+vcache v2 -stop
+vcache v2 -start
+vcache v2 -expect HOGAN.hogan.c_restored == 2
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v2_addr} ${v2_port} "$@"; }
+	get /esi/200000 hit=1 short=135507
+}
+vcache v2 -expect HOGAN.hogan.c_stream == 2
+vcache v2 -expect HOGAN.hogan.c_stream_fail == 1
+vcache v2 -expect HOGAN.hogan.c_stream_publish == 1
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v2_addr} ${v2_port} "$@"; }
+	get /esi/200000 hit=0 gen=2
+}
+vcache v2 -expect HOGAN.hogan.c_persist == 1
+vcache v2 -expect HOGAN.hogan.g_queue_items == 0
+vcache v2 -stop
+shell {python3 -I ${testdir}/hogan_pieces.py records ${tmpdir}/v2.db 2 6}
+
+vcache v3 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-f${tmpdir}/stale.vcl" \
+	-arg "-shogan=hogan,${tmpdir}/v3.db,16M,test_piece=64K,test_piece_fail=1" \
+	-start
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v3_addr} ${v3_port} "$@"; }
+	get "/b/200000?v3" hit=0
+}
+vcache v3 -expect HOGAN.hogan.c_persist == 1
+vcache v3 -stop
+vcache v3 -start
+vcache v3 -expect HOGAN.hogan.c_restored == 1
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v3_addr} ${v3_port} "$@"; }
+	get "/b/200000?v3" hit=0 gen=2
+}
+vcache v3 -expect HOGAN.hogan.c_stream == 0
+vcache v3 -expect HOGAN.hogan.c_body_read_fail == 1
+vcache v3 -expect HOGAN.hogan.c_reload_fail == 1
+vcache v3 -expect HOGAN.hogan.c_persist == 1
+vcache v3 -expect HOGAN.hogan.g_queue_items == 0
+vcache v3 -stop
+shell {python3 -I ${testdir}/hogan_pieces.py records ${tmpdir}/v3.db 1 4}
+
+vcache v4 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-f${tmpdir}/stale.vcl" \
+	-arg "-shogan=hogan,${tmpdir}/v4.db,16M,test_piece=64K,test_readahead=0,test_piece_fail=2" \
+	-start
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v4_addr} ${v4_port} "$@"; }
+	get "/b/200000?v4" hit=0
+	get "/b/70000?v4" hit=0
+}
+vcache v4 -expect HOGAN.hogan.c_persist == 2
+vcache v4 -stop
+vcache v4 -start
+vcache v4 -expect HOGAN.hogan.c_restored == 2
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v4_addr} ${v4_port} "$@"; }
+	get "/b/200000?v4" hit=1 short=65536
+	get "/b/70000?v4" hit=1
+}
+vcache v4 -expect HOGAN.hogan.c_stream == 2
+vcache v4 -expect HOGAN.hogan.c_stream_bytes == 135536
+vcache v4 -expect HOGAN.hogan.c_stream_fail == 1
+vcache v4 -expect HOGAN.hogan.c_body_read_fail == 1
+vcache v4 -stop
+
+vcache v5 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-f${tmpdir}/stale.vcl" \
+	-arg "-shogan=hogan,${tmpdir}/v5.db,16M,test_piece=64K" \
+	-start
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v5_addr} ${v5_port} "$@"; }
+	get "/b/200000?v5" hit=0
+	get "/b/70000?v5" hit=0
+}
+vcache v5 -expect HOGAN.hogan.c_persist == 2
+vcache v5 -stop
+vcache v5 -start
+vcache v5 -expect HOGAN.hogan.c_restored == 2
+client c5 -connect ${v5_sock} -repeat 20 {
+	txreq -url "/b/200000?v5" -hdr "Host: hogan" -hdr "X-Turn-Away: 1"
+	rxresp
+	expect resp.status == 200
+	expect resp.reason == "OK"
+	expect resp.http.X-Gen == <undef>
+} -run
+vcache v5 -expect HOGAN.hogan.c_stream == 0
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v5_addr} ${v5_port} "$@"; }
+	get "/b/70000?v5" hit=1 clients=20
+	get "/b/200000?v5" hit=1 clients=20
+}
+vcache v5 -expect HOGAN.hogan.c_stream_fail == 0
+vcache v5 -expect HOGAN.hogan.c_reload_fail == 0
+vcache v5 -stop
+
+shell {kill $(cat ${tmpdir}/origin.pid)}

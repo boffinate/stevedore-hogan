@@ -26,6 +26,11 @@ shell {
 	check read_filter=-1 "read_filter must be 0 to 20"
 	check read_filter=10M "read_filter must be 0 to 20"
 	check read_pin_l0=2 "read_pin_l0 must be 0 or 1"
+	check test_piece=65535 "test_piece must be 0 or 64K to 4M"
+	check test_piece=4194305 "test_piece must be 0 or 64K to 4M"
+	check test_piece=big "\"test_piece=big\":"
+	check test_stream_retain=3 "test_stream_retain must be 0, 1 or 2"
+	check test_readahead=5 "test_readahead must be 0 to 4"
 	check memtable=bogus "\"memtable=bogus\":"
 }
 
@@ -57,12 +62,15 @@ shell {
 		fi
 	}
 	if [ -z "$HOGAN_EXPERIMENT_SUITE" ]; then
-		running "" "flush_threads=2 small_memtable_div=4 body_memtables=3 read_filter=10 read_pin_l0=0"
+		running "" "flush_threads=2 small_memtable_div=4 body_memtables=3 read_filter=10 read_pin_l0=0 piece=1048576 stream_retain=2 readahead=2"
 		running ",objects=10,linger=1000,gc_cutoff=0.1" \
-		    "flush_threads=2 small_memtable_div=4 body_memtables=3 read_filter=10 read_pin_l0=0"
+		    "flush_threads=2 small_memtable_div=4 body_memtables=3 read_filter=10 read_pin_l0=0 piece=1048576 stream_retain=2 readahead=2"
 	fi
 	running ",flush_threads=1,small_memtable_div=8,read_filter=0" \
 	    "flush_threads=1 small_memtable_div=8 "
+	running ",flush_threads=2,small_memtable_div=4,body_memtables=3,read_filter=10,read_pin_l0=0,test_piece=0,test_stream_retain=0,test_readahead=4" \
+	    "flush_threads=2 small_memtable_div=4 body_memtables=3 read_filter=10 read_pin_l0=0 piece=0 stream_retain=0 readahead=4"
+	running ",test_piece=1M,test_stream_retain=2,test_readahead=2" "flush_threads=2 small_memtable_div=4 body_memtables=3 read_filter=10 read_pin_l0=0 piece=1048576 stream_retain=2 readahead=2"
 }
 
 server s1 {

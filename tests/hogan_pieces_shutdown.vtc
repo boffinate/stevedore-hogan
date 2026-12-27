@@ -1,0 +1,52 @@
+vtest "hogan: clean shutdown releases a client paused in an active streamed read"
+
+# The client has read 100000 bytes of a restored 16 MiB object and deliberately
+# pauses. Stopping the cache then must not strand the delivery or its retained
+# stream state, and the persisted object must remain usable after the restart.
+
+shell {
+	python3 -I ${testdir}/hogan_pieces.py origin ${tmpdir}/origin.port </dev/null >/dev/null 2>&1 &
+	echo $! > ${tmpdir}/origin.pid
+	for i in $(seq 100); do test -f ${tmpdir}/origin.port && break; sleep 0.1; done
+	cat > ${tmpdir}/test.vcl <<-EOV
+	vcl 4.1;
+	import hogan from "${vmodhogan}";
+	backend origin { .host = "127.0.0.1"; .port = "$(cat ${tmpdir}/origin.port)"; }
+	sub vcl_recv { if (req.url == "/__stopping") { return (synth(200)); } }
+	sub vcl_synth { set resp.http.X-Stopping = hogan.stopping("hogan"); }
+	sub vcl_backend_response { set beresp.ttl = 1h; }
+	sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	EOV
+}
+
+vcache v1 -jail "-jnone" -arg "-E${libhogan}" -arg "-f${tmpdir}/test.vcl" \
+	-arg "-shogan=hogan,${tmpdir}/v1.db,32M" -start
+shell { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} /b/16777216 hit=0 }
+vcache v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -stop
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.c_restored == 1
+
+shell {
+	python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} /b/16777216 hit=1 shutdown=${tmpdir}/go.ready \
+	    >${tmpdir}/reader.out 2>&1 </dev/null &
+	echo $! > ${tmpdir}/reader.pid
+	for i in $(seq 200); do test -f ${tmpdir}/go.ready && break; sleep 0.05; done
+	test -f ${tmpdir}/go.ready
+}
+vcache v1 -expect HOGAN.hogan.c_stream == 0
+vcache v1 -stop
+shell {
+	for i in $(seq 200); do kill -0 $(cat ${tmpdir}/reader.pid) 2>/dev/null || break; sleep 0.05; done
+	cat ${tmpdir}/reader.out
+	grep -qx "[0-9][0-9]*" ${tmpdir}/reader.out
+	test ! -e ${tmpdir}/v1.db/hogan.open
+}
+
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.c_restored == 1
+shell { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} /b/16777216 hit=1 }
+vcache v1 -expect HOGAN.hogan.g_stream_parked == 0
+vcache v1 -expect HOGAN.hogan.g_stream_ahead == 0
+vcache v1 -stop
+shell { kill $(cat ${tmpdir}/origin.pid) }

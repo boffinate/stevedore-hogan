@@ -1,0 +1,185 @@
+vtest "hogan: a 304 copies a body in pieces that is on disk"
+
+# The object has expired and is kept, and a restart has left it on disk. A
+# 304 makes Vinyl copy its body into a new object, which gets pieces of its
+# own. v1 reads them while copying. v2 has hogan.stale() in
+# vcl_backend_refresh, which reads the whole body into RAM first. v3: that
+# read fails, and the retry fetches the object whole. v4 and v5 are v2 and
+# v3 with the pieces read ahead.
+
+shell {
+	python3 -I ${testdir}/hogan_pieces.py origin ${tmpdir}/origin.port \
+	    </dev/null >/dev/null 2>&1 &
+	echo $! > ${tmpdir}/origin.pid
+	for i in $(seq 100); do
+		test -f ${tmpdir}/origin.port && break
+		sleep 0.1
+	done
+	cat > ${tmpdir}/test.vcl <<-EOV
+	vcl 4.1;
+	import hogan from "${vmodhogan}";
+	backend origin {
+		.host = "127.0.0.1";
+		.port = "$(cat ${tmpdir}/origin.port)";
+	}
+	sub vcl_recv {
+		if (req.method == "PURGE") {
+			return (purge);
+		}
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1s;
+		set beresp.grace = 0s;
+		set beresp.keep = 1h;
+	}
+	sub vcl_deliver {
+		set resp.http.X-Hogan-ID = hogan.object_id();
+	}
+	EOV
+}
+
+shell {
+	sed 's/^sub vcl_backend_response/sub vcl_backend_refresh { \
+	    if (hogan.stale()) { return (retry); } }\n&/' \
+	    ${tmpdir}/test.vcl > ${tmpdir}/stale.vcl
+	grep -q vcl_backend_refresh ${tmpdir}/stale.vcl
+}
+
+vcache v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-f${tmpdir}/test.vcl" \
+	-arg "-shogan=hogan,${tmpdir}/v1.db,16M,test_piece=64K" \
+	-start
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} "$@"; }
+	get /ims/200000 hit=0
+}
+vcache v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -stop
+delay 1.5
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.c_restored == 1
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} "$@"; }
+	get /ims/200000 hit=0
+}
+vcache v1 -expect HOGAN.hogan.c_stream == 1
+vcache v1 -expect HOGAN.hogan.c_reload_fail == 0
+vcache v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -expect HOGAN.hogan.c_delete == 1
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -stop
+shell {python3 -I ${testdir}/hogan_pieces.py records ${tmpdir}/v1.db 1 4}
+
+vcache v2 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-f${tmpdir}/stale.vcl" \
+	-arg "-shogan=hogan,${tmpdir}/v2.db,16M,test_piece=64K" \
+	-start
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v2_addr} ${v2_port} "$@"; }
+	get "/ims/200000?v2" hit=0
+}
+vcache v2 -expect HOGAN.hogan.c_persist == 1
+vcache v2 -stop
+delay 1.5
+vcache v2 -start
+vcache v2 -expect HOGAN.hogan.c_restored == 1
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v2_addr} ${v2_port} "$@"; }
+	get "/ims/200000?v2" hit=0
+}
+vcache v2 -expect HOGAN.hogan.c_stream == 0
+vcache v2 -expect HOGAN.hogan.c_reload == 1
+vcache v2 -expect HOGAN.hogan.c_reload_bytes == 200000
+vcache v2 -expect HOGAN.hogan.c_reload_fail == 0
+vcache v2 -expect HOGAN.hogan.c_persist == 1
+vcache v2 -expect HOGAN.hogan.c_delete == 1
+vcache v2 -expect HOGAN.hogan.g_queue_items == 0
+vcache v2 -stop
+shell {python3 -I ${testdir}/hogan_pieces.py records ${tmpdir}/v2.db 1 4}
+
+vcache v3 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-f${tmpdir}/stale.vcl" \
+	-arg "-shogan=hogan,${tmpdir}/v3.db,16M,test_piece=64K,test_piece_fail=3" \
+	-start
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v3_addr} ${v3_port} "$@"; }
+	get "/ims/200000?v3" hit=0
+}
+vcache v3 -expect HOGAN.hogan.c_persist == 1
+vcache v3 -stop
+delay 1.5
+vcache v3 -start
+vcache v3 -expect HOGAN.hogan.c_restored == 1
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v3_addr} ${v3_port} "$@"; }
+	get "/ims/200000?v3" hit=0 gen=2
+}
+vcache v3 -expect HOGAN.hogan.c_reload == 0
+vcache v3 -expect HOGAN.hogan.c_body_read_fail == 1
+vcache v3 -expect HOGAN.hogan.c_persist == 1
+vcache v3 -expect HOGAN.hogan.c_delete == 1
+vcache v3 -expect HOGAN.hogan.g_queue_items == 0
+vcache v3 -stop
+shell {python3 -I ${testdir}/hogan_pieces.py records ${tmpdir}/v3.db 1 4}
+
+vcache v4 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-f${tmpdir}/stale.vcl" \
+	-arg "-pthread_pool_min=50" \
+	-arg "-shogan=hogan,${tmpdir}/v4.db,16M,test_piece=64K,test_readahead=2" \
+	-start
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v4_addr} ${v4_port} "$@"; }
+	get "/ims/200000?v4" hit=0
+}
+vcache v4 -expect HOGAN.hogan.c_persist == 1
+vcache v4 -stop
+delay 1.5
+vcache v4 -start
+vcache v4 -expect HOGAN.hogan.c_restored == 1
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v4_addr} ${v4_port} "$@"; }
+	get "/ims/200000?v4" hit=0
+}
+vcache v4 -expect HOGAN.hogan.c_stream == 0
+vcache v4 -expect HOGAN.hogan.c_reload == 1
+vcache v4 -expect HOGAN.hogan.c_stream_ahead > 0
+vcache v4 -expect HOGAN.hogan.c_reload_bytes == 200000
+vcache v4 -expect HOGAN.hogan.c_reload_fail == 0
+vcache v4 -expect HOGAN.hogan.c_persist == 1
+vcache v4 -expect HOGAN.hogan.c_delete == 1
+vcache v4 -expect HOGAN.hogan.g_queue_items == 0
+vcache v4 -stop
+shell {python3 -I ${testdir}/hogan_pieces.py records ${tmpdir}/v4.db 1 4}
+
+vcache v5 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-f${tmpdir}/stale.vcl" \
+	-arg "-pthread_pool_min=50" \
+	-arg "-shogan=hogan,${tmpdir}/v5.db,16M,test_piece=64K,test_readahead=2,test_piece_fail=3" \
+	-start
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v5_addr} ${v5_port} "$@"; }
+	get "/ims/200000?v5" hit=0
+}
+vcache v5 -expect HOGAN.hogan.c_persist == 1
+vcache v5 -stop
+delay 1.5
+vcache v5 -start
+vcache v5 -expect HOGAN.hogan.c_restored == 1
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v5_addr} ${v5_port} "$@"; }
+	get "/ims/200000?v5" hit=0 gen=2
+}
+vcache v5 -expect HOGAN.hogan.c_reload == 0
+vcache v5 -expect HOGAN.hogan.c_body_read_fail == 1
+vcache v5 -expect HOGAN.hogan.c_persist == 1
+vcache v5 -expect HOGAN.hogan.c_delete == 1
+vcache v5 -expect HOGAN.hogan.g_queue_items == 0
+vcache v5 -stop
+shell {python3 -I ${testdir}/hogan_pieces.py records ${tmpdir}/v5.db 1 4}
+
+shell {kill $(cat ${tmpdir}/origin.pid)}

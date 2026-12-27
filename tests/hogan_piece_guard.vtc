@@ -1,0 +1,131 @@
+vtest "hogan: check the first piece before headers even without room to hold it"
+
+shell {
+	python3 -I ${testdir}/hogan_pieces.py origin ${tmpdir}/origin.port \
+	    </dev/null >/dev/null 2>&1 &
+	echo $! > ${tmpdir}/origin.pid
+	for i in $(seq 100); do
+		test -f ${tmpdir}/origin.port && break
+		sleep 0.1
+	done
+	cat > ${tmpdir}/test.vcl <<-EOV
+	vcl 4.1;
+	import hogan from "${vmodhogan}";
+	backend origin {
+		.host = "127.0.0.1";
+		.port = "$(cat ${tmpdir}/origin.port)";
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+		set beresp.do_esi = (bereq.url ~ "^/esi");
+	}
+	sub vcl_deliver {
+		if (hogan.stale()) { return (restart); }
+		set resp.http.Restarts = req.restarts;
+		if (req.http.Divert == "synth") { return (synth(204)); }
+		if (req.http.Divert == "restart" && req.restarts == 0) {
+			return (restart);
+		}
+	}
+	EOV
+}
+
+# A failure reading piece zero must trigger a complete refetch. On the
+# other object the fallback can use the verified copy on the next hit.
+vcache v1 -jail "-jnone" \
+	-arg "-E${libhogan}" -arg "-f${tmpdir}/test.vcl" \
+	-arg "-shogan=hogan,${tmpdir}/v1.db,32M,test_park_fail=1,test_piece_fail=1" \
+	-start
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} "$@"; }
+	get /b/1200000 hit=0
+	get /b/1400000 hit=0
+}
+vcache v1 -expect HOGAN.hogan.c_persist == 2
+vcache v1 -stop
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.c_restored == 2
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} "$@"; }
+	get /b/1200000 hit=0 gen=2
+	get /b/1200000 hit=1 gen=2
+	get /b/1400000 hit=1
+	get /b/1400000 hit=1
+}
+vcache v1 -expect HOGAN.hogan.c_stream_park_fallback == 2
+vcache v1 -expect HOGAN.hogan.c_stream == 0
+vcache v1 -expect HOGAN.hogan.c_body_read_fail == 1
+vcache v1 -expect HOGAN.hogan.g_stream_parked == 0
+vcache v1 -expect HOGAN.hogan.g_stream_ahead == 0
+vcache v1 -stop
+
+# Check cleanup before sending any other request. A future request on the
+# same worker could otherwise mask a pin that outlived the diverted task.
+vcache v2 -jail "-jnone" \
+	-arg "-E${libhogan}" -arg "-f${tmpdir}/test.vcl" \
+	-arg "-shogan=hogan,${tmpdir}/v2.db,32M" -start
+shell {python3 -I ${testdir}/hogan_pieces.py get ${v2_addr} ${v2_port} /b/1700000 hit=0}
+vcache v2 -expect HOGAN.hogan.c_persist == 1
+vcache v2 -stop
+vcache v2 -start
+vcache v2 -expect HOGAN.hogan.c_restored == 1
+client c1 -connect ${v2_sock} {
+	txreq -url /b/1700000 -hdr "Host: hogan" -hdr "Divert: synth"
+	rxresp
+	expect resp.status == 204
+} -run
+vcache v2 -expect HOGAN.hogan.g_stream_parked == 0
+vcache v2 -expect HOGAN.hogan.c_stream == 0
+client c2 -connect ${v2_sock} {
+	txreq -url /b/1700000 -hdr "Host: hogan" -hdr "Divert: restart"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Gen == 1
+	expect resp.bodylen == 1700000
+	expect resp.http.Restarts == 1
+} -run
+vcache v2 -expect HOGAN.hogan.c_stream == 1
+vcache v2 -expect HOGAN.hogan.g_stream_parked == 0
+vcache v2 -expect HOGAN.hogan.g_stream_ahead == 0
+vcache v2 -stop
+
+# HTTP/1.0 has no chunk terminator. A short ESI page ending at EOF
+# would look like a successful response if a later read failed.
+vcache v3 -jail "-jnone" \
+	-arg "-E${libhogan}" -arg "-f${tmpdir}/test.vcl" \
+	-arg "-pfeature=+esi_disable_xml_check" \
+	-arg "-shogan=hogan,${tmpdir}/v3.db,32M,test_piece_fail=2" -start
+shell {python3 -I ${testdir}/hogan_pieces.py get ${v3_addr} ${v3_port} /esi/1600000 hit=0}
+vcache v3 -expect HOGAN.hogan.c_persist == 2
+vcache v3 -stop
+vcache v3 -start
+vcache v3 -expect HOGAN.hogan.c_restored == 2
+client c3 -connect ${v3_sock} {
+	txreq -proto HTTP/1.0 -url /esi/1600000 -hdr "Host: hogan"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Gen == 2
+	expect resp.bodylen == 1670000
+} -run
+vcache v3 -expect HOGAN.hogan.c_stream == 0
+vcache v3 -expect HOGAN.hogan.c_body_read_fail == 1
+vcache v3 -expect HOGAN.hogan.g_stream_ahead == 0
+vcache v3 -stop
+
+# The requested range succeeded, but the next piece proved unreadable.
+vcache v4 -jail "-jnone" \
+	-arg "-E${libhogan}" -arg "-f${tmpdir}/test.vcl" \
+	-arg "-pthread_pool_min=50" \
+	-arg "-shogan=hogan,${tmpdir}/v4.db,32M,test_piece_fail=2" -start
+shell {python3 -I ${testdir}/hogan_pieces.py get ${v4_addr} ${v4_port} /b/1800000 hit=0}
+vcache v4 -expect HOGAN.hogan.c_persist == 1
+vcache v4 -stop
+vcache v4 -start
+vcache v4 -expect HOGAN.hogan.c_restored == 1
+shell {python3 -I ${testdir}/hogan_pieces.py get ${v4_addr} ${v4_port} /b/1800000 hit=1 range=0-1000}
+vcache v4 -expect HOGAN.hogan.c_body_read_fail == 1
+vcache v4 -expect HOGAN.hogan.c_stream_fail == 0
+vcache v4 -expect HOGAN.hogan.g_stream_ahead == 0
+shell {python3 -I ${testdir}/hogan_pieces.py get ${v4_addr} ${v4_port} /b/1800000 hit=0 gen=2}
+vcache v4 -stop
+shell {kill $(cat ${tmpdir}/origin.pid)}

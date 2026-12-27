@@ -1,0 +1,64 @@
+vtest "hogan: an HTTP/2 client receives an explicit reset after a late piece read failure"
+
+# Headers have already left the cache when the second piece fails. HTTP/2 must
+# signal the incomplete response instead of looking like a complete 200. The
+# following request proves that the invalidated object refetches.
+
+server s1 {
+	rxreq
+	txresp -hdr "Connection: close" -bodylen 120000
+	accept
+	rxreq
+	txresp -hdr "Connection: close" -hdr "X-Recovered: yes" -bodylen 120000
+} -start
+
+vcache v1 -jail "-jnone" \
+	-arg "-E${libhogan}" -arg "-pfeature=+http2" -arg "-pthread_pool_min=50" \
+	-arg "-shogan=hogan,${tmpdir}/v1.db,16M,test_piece=64K,test_piece_fail=2" \
+	-vcl+backend {
+		import hogan from "${vmodhogan}";
+		sub vcl_backend_response { set beresp.ttl = 1h; }
+		sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	} -start
+
+client c1 {
+	txreq -url /body -hdr "Host: hogan"
+	rxresp
+	expect resp.status == 200
+	expect resp.bodylen == 120000
+} -run
+vcache v1 -expect HOGAN.hogan.c_persist == 1
+vcache v1 -stop
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.c_restored == 1
+
+client c2 {
+	stream 0 { txwinup -size 524288 } -run
+	stream 1 {
+		txreq -url /body -hdr "host" "hogan"
+		txwinup -size 524288
+		rxhdrs
+		rxdata -some 4
+		rxrst
+		expect rst.err == INTERNAL_ERROR
+		expect resp.status == 200
+		expect resp.http.content-length == "120000"
+		expect resp.bodylen == 65536
+	} -run
+} -run
+vcache v1 -expect HOGAN.hogan.c_stream_fail == 1
+vcache v1 -expect HOGAN.hogan.c_stream_bytes == 65536
+vcache v1 -expect HOGAN.hogan.c_stream_ahead_busy == 0
+vcache v1 -expect HOGAN.hogan.c_stream_ahead_limited == 0
+vcache v1 -expect HOGAN.hogan.g_stream_parked == 0
+vcache v1 -expect HOGAN.hogan.g_stream_ahead == 0
+
+client c3 {
+	txreq -url /body -hdr "Host: hogan"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Recovered == "yes"
+	expect resp.bodylen == 120000
+} -run
+server s1 -wait
+vcache v1 -stop

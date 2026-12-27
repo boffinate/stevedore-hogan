@@ -1,0 +1,112 @@
+vtest "hogan: with the RAM full, a kept body takes all its buffers from the one it evicts"
+
+# Six bodies of 15 pieces against room for four and a bit. Two rounds leave
+# only pieces in RAM; after them each delivery evicts one body and keeps
+# another, 15 buffers each. If it evicted only after going past the RAM size,
+# some of them would be allocated and as many freed.
+
+shell {
+	python3 -I ${testdir}/hogan_pieces.py origin ${tmpdir}/origin.port \
+	    </dev/null >/dev/null 2>&1 &
+	echo $! > ${tmpdir}/origin.pid
+	for i in $(seq 100); do
+		test -f ${tmpdir}/origin.port && break
+		sleep 0.1
+	done
+	cat > ${tmpdir}/test.vcl <<-EOV
+	vcl 4.1;
+	import hogan from "${vmodhogan}";
+	backend origin {
+		.host = "127.0.0.1";
+		.port = "$(cat ${tmpdir}/origin.port)";
+	}
+	sub vcl_recv {
+		if (req.method == "PURGE") {
+			return (purge);
+		}
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+	sub vcl_deliver {
+		set resp.http.X-Hogan-ID = hogan.object_id();
+	}
+	EOV
+}
+
+shell {
+	cat > ${tmpdir}/lib.sh <<-'EOS'
+	stat() { ${vcache_stat} -n $name -1 -f HOGAN.hogan.$1 | awk '{ print $2 }'; }
+	get() { python3 -I ${testdir}/hogan_pieces.py get $addr $port "$@"; }
+	wait_for() {
+		for i in $(seq 200); do
+			test $(stat $1) -eq $2 && return 0
+			sleep 0.05
+		done
+		echo "$1 is $(stat $1), not $2"
+		return 1
+	}
+	full() {
+		for n in 1 2 3 4 5 6; do
+			get "/b/983040?$inst-$n" hit=0
+			wait_for c_persist $n
+			wait_for g_queue_items 0
+		done
+		for round in 1 2; do
+			for n in 1 2 3 4 5 6; do
+				get "/b/983040?$inst-$n" hit=1
+			done
+		done
+		for round in 1 2; do
+			for n in 1 2 3 4 5 6; do
+				reuse=$(stat c_idle_reuse)
+				idle=$(stat g_idle_bytes)
+				evict=$(stat c_evict)
+				publish=$(stat c_stream_publish)
+				get "/b/983040?$inst-$n" hit=1
+				wait_for c_stream_publish $((publish + 1))
+				echo "reused $(($(stat c_idle_reuse) - reuse)), idle $idle then $(stat g_idle_bytes)"
+				test $(stat c_idle_reuse) -eq $((reuse + 15))
+				test $(stat g_idle_bytes) -eq $idle
+				test $(stat c_evict) -eq $((evict + 1))
+			done
+		done
+	}
+	EOS
+}
+
+vcache v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-f${tmpdir}/test.vcl" \
+	-arg "-shogan=hogan,${tmpdir}/v1.db,4M,test_piece=64K,test_stream_retain=1,test_readahead=0" \
+	-start
+shell {
+	name="${v1_name}" addr="${v1_addr}"
+	port="${v1_port}" inst=v1
+	. ${tmpdir}/lib.sh
+	full
+}
+vcache v1 -expect HOGAN.hogan.c_overcommit == 0
+vcache v1 -expect HOGAN.hogan.c_reload_fail == 0
+vcache v1 -expect HOGAN.hogan.c_fail == 0
+vcache v1 -vsc HOGAN.*
+vcache v1 -stop
+
+vcache v2 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-f${tmpdir}/test.vcl" \
+	-arg "-shogan=hogan,${tmpdir}/v2.db,4M,test_piece=64K,test_stream_retain=1,test_readahead=2" \
+	-start
+shell {
+	name="${v2_name}" addr="${v2_addr}"
+	port="${v2_port}" inst=v2
+	. ${tmpdir}/lib.sh
+	full
+}
+vcache v2 -expect HOGAN.hogan.c_overcommit == 0
+vcache v2 -expect HOGAN.hogan.c_reload_fail == 0
+vcache v2 -expect HOGAN.hogan.c_fail == 0
+vcache v2 -vsc HOGAN.*
+vcache v2 -stop
+
+shell {kill $(cat ${tmpdir}/origin.pid)}

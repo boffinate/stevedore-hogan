@@ -24,6 +24,9 @@ class Fixture:
     missing_newest   red's entry (10, the newest) is not written
     partial          purged object 1 has no metadata record
     missing_whole, bad_length, bad_body, cancelled_primary: as named
+    split            object 11's body is in two pieces (not a fault)
+    lost_first, lost_last: the same without the one piece
+    orphan_piece     deleted object 2 has left one
     """
     def __init__(self, directory, fault=None):
         faults = {fault} if isinstance(fault, str) else set(fault or ())
@@ -64,6 +67,9 @@ class Fixture:
             {'id': 12, 'state': 'cancelled', 'version': 'cancelled', 'tags': ['shared', 'cancel', 'third']},
             {'id': 13, 'state': 'failed', 'version': 'failed-save', 'tags': ['shared', 'failed', 'third', 'fourth']},
         ]
+        piece = 1 << 20
+        if 'missing_marker' not in faults:
+            put('default', b'piece', piece.to_bytes(8, 'big'))
         put('default', b'tag_gen_floor', bytes(8))
         put('default', b'tag_gen_high', (10).to_bytes(8, 'big'))
         unwritten = {'blue' if 'missing_history' in faults else None, 'red' if 'missing_newest' in faults else None}
@@ -72,21 +78,35 @@ class Fixture:
                 put('tag_gen', verify.digest(tag), generation.to_bytes(8, 'big'))
         for item in self.items:
             body = ('object:' + item['version']).encode()
+            split = item['id'] == 11 and faults & {'split', 'lost_first', 'lost_last', 'shifted', 'too_small', 'inline'}
+            if split and 'too_small' not in faults:
+                body = bytes(piece) + body
             item['body_sha256'] = hashlib.sha256(body).hexdigest()
             oid = item['id'].to_bytes(8, 'big')
             primary = item['state'] == 'retained' or 'cancelled_primary' in faults and item['state'] == 'cancelled'
             if primary and not ('missing_whole' in faults and item['id'] == 11):
                 if not ('partial' in faults and item['id'] == 1):
-                    meta = struct.pack('<IHHdfffId', 0x354d4748, 5, 0, 1.0, 3600, 0, 0, 0, 0.0)
+                    meta = struct.pack('<IHHdfffId', 0x364d4748, 6, 0, 1.0, 3600, 0, 0, 0, 0.0)
                     put('meta', oid, meta)
                 fixed = bytearray(64)
-                struct.pack_into('<IH', fixed, 0, 0x35464748, 5)
+                struct.pack_into('<IH', fixed, 0, 0x36464748, 6)
                 fixed[40:48] = (len(body) + (1 if 'bad_length' in faults and item['id'] == 11 else 0)).to_bytes(8, 'big')
                 fixed[59] = 1
                 packed = b'\x01\x01' + len(item['tags']).to_bytes(2, 'big') + b''.join(sorted(verify.digest(t) for t in item['tags']))
                 put('fixed', oid, bytes(fixed) + packed)
-                attr = struct.pack('<IHHII', 0x35414748, 5, 0, 0, 0) + bytes(40)
-                put('body', oid, attr + (b'wrong-version' if 'bad_body' in faults and item['id'] == 11 else body))
+                attr = struct.pack('<IHHII', 0x36414748, 6, 0, 0, 0) + bytes(40)
+                content = b'wrong-version' if 'bad_body' in faults and item['id'] == 11 else body
+                if split and 'inline' not in faults:
+                    boundary = 12 if 'too_small' in faults else piece - int('shifted' in faults)
+                    put('body', oid, attr)
+                    if 'lost_first' not in faults:
+                        put('body', oid + bytes(4), content[:boundary])
+                    if 'lost_last' not in faults:
+                        put('body', oid + (1).to_bytes(4, 'big'), content[boundary:])
+                else:
+                    put('body', oid, attr + content)
+        if 'orphan_piece' in faults:
+            put('body', (2).to_bytes(8, 'big') + bytes(4), b'left')
         for handle in handles:
             self.column_family_handle_destroy(handle)
         self.close(db)
@@ -134,10 +154,28 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(report['invalidated_primaries'], 1)
         self.assertEqual(report['valid_primaries'], 1)
 
+    def test_split_body(self):
+        code, report = self.fixture('split').run()
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report['valid_primaries'], 1)
+
+    def test_piece_layout_must_be_readable_even_when_the_hash_matches(self):
+        for fault in ('shifted', 'too_small', 'inline'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:
+                code, report = Fixture(directory, fault).run()
+                self.assertEqual(code, 1, report)
+                self.assertIn('piece_size_mismatch', report['errors'])
+                self.assertNotIn('body_version_mismatch', report['errors'])
+        code, report = self.fixture('missing_marker').run()
+        self.assertEqual(code, 2)
+        self.assertIn('missing piece size', report['fatal'])
+
     def test_faults_cannot_pass(self):
         for fault, error in [('missing_history', 'history_mismatch'), ('missing_whole', 'missing_primary'),
                              ('partial', 'missing_primary'), ('bad_length', 'primary_length_mismatch'),
-                             ('bad_body', 'body_version_mismatch'), ('cancelled_primary', 'unexpected_primary')]:
+                             ('bad_body', 'body_version_mismatch'), ('cancelled_primary', 'unexpected_primary'),
+                             ('lost_first', 'missing_piece'), ('lost_last', 'primary_length_mismatch'),
+                             ('orphan_piece', 'orphan_piece')]:
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:
                 code, report = Fixture(directory, fault).run()
                 self.assertEqual(code, 1, report)

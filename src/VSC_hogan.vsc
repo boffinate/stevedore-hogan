@@ -62,6 +62,20 @@
 	:format: bytes
 	:oneliner:	RAM bytes available
 
+.. vinyl_vsc:: g_idle_bytes
+	:type:	gauge
+	:level:	info
+	:format: bytes
+	:oneliner:	RAM bytes kept for the next bodies
+
+	Buffers of 1 MiB that no object uses. They are part of
+	g_space, and are given up as soon as anything else needs the room.
+
+.. vinyl_vsc:: c_idle_reuse
+	:type:	counter
+	:level:	info
+	:oneliner:	Allocations served from those buffers
+
 .. vinyl_vsc:: c_overcommit
 	:type:	counter
 	:level:	info
@@ -350,9 +364,9 @@
 	:level:	info
 	:oneliner:	Stubs whose attributes were read back
 
-	A delivery reads the body in the same read
-	(c_attr_reload_body); a lookup-time ban check, the ban lurker or a
-	VCL read of obj.http reads the attributes only.
+	A delivery reads the body in the same read (c_attr_reload_body),
+	unless it is longer than 1 MiB (c_stream); a lookup-time ban check,
+	the ban lurker or a VCL read of obj.http reads the attributes only.
 
 .. vinyl_vsc:: c_attr_reload_body
 	:type:	counter
@@ -402,13 +416,82 @@
 	:level:	info
 	:oneliner:	Bodies that could not be read back, objects killed
 
-	The headers of the object were in RAM and its body could not be
-	read back into RAM (a failed read, or malloc failing), so the
-	object was killed and the next request misses. With hogan.stale()
-	in vcl_deliver or vcl_backend_refresh the read happens there, and
-	the restart or retry fetches it again; otherwise it happens while
-	the response is sent, which then ends short. Also counted in
-	c_reload_fail.
+	A read or allocation failed while the headers were in RAM.
+	Before headers, hogan.stale() allows a restart or backend retry.
+	A later failure during delivery interrupts the transfer. Also
+	counted in c_reload_fail.
+
+.. vinyl_vsc:: g_stream_parked
+	:type:	gauge
+	:level:	info
+	:oneliner:	First pieces held by requests before delivery
+
+.. vinyl_vsc:: c_stream_park_fallback
+	:type:	counter
+	:level:	info
+	:oneliner:	Full reloads attempted because a request could not hold its first piece
+
+.. vinyl_vsc:: c_stream
+	:type:	counter
+	:level:	info
+	:oneliner:	Deliveries sent from disk piece by piece
+
+	Bodies longer than 1 MiB sent directly from disk. Also counted in
+	c_reload unless a required read failed (c_stream_fail).
+
+.. vinyl_vsc:: c_stream_bytes
+	:type:	counter
+	:level:	info
+	:format: bytes
+	:oneliner:	Body bytes read for those deliveries
+
+	A range request stops reading at the end of its range, and a client
+	that goes away at the piece it was being sent.
+
+.. vinyl_vsc:: c_stream_fail
+	:type:	counter
+	:level:	info
+	:oneliner:	Those deliveries cut short by a failed read
+
+	Also counted in c_body_read_fail.
+
+.. vinyl_vsc:: c_stream_publish
+	:type:	counter
+	:level:	info
+	:oneliner:	Those deliveries that left the body in RAM
+
+	One delivery of a body at a time collects it, so with several at
+	once on the same body only one can count here.
+
+.. vinyl_vsc:: c_stream_ahead
+	:type:	counter
+	:level:	info
+	:oneliner:	Pieces read ahead by another thread
+
+	Counts pieces consumed by the delivery or full reload.
+
+.. vinyl_vsc:: g_stream_ahead
+	:type:	gauge
+	:level:	info
+	:oneliner:	Speculative reads in progress or waiting for consumption
+
+.. vinyl_vsc:: g_stream_ahead_limit
+	:type:	gauge
+	:level:	info
+	:oneliner:	Maximum outstanding speculative reads for this store
+
+.. vinyl_vsc:: c_stream_ahead_limited
+	:type:	counter
+	:level:	info
+	:oneliner:	Attempts to read ahead refused by the store limit
+
+.. vinyl_vsc:: c_stream_ahead_busy
+	:type:	counter
+	:level:	info
+	:oneliner:	Read-aheads not started for lack of an idle thread
+
+	The delivery then reads the piece itself. Counted once per piece
+	sent, however many could have been read ahead of it.
 
 .. vinyl_vsc:: c_restored
 	:type:	counter

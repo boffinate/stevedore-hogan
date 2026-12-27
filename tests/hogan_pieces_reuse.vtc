@@ -1,0 +1,136 @@
+vtest "hogan: the buffers of evicted pieces serve the next ones, inside the RAM size"
+
+# Six bodies of 1000000 bytes against 4 MiB of RAM, each 15 pieces of 64 KiB
+# and a short one. Streamed in turn, each evicts another, whose buffers it or
+# the next one uses again. Buffers nobody uses may only take what objects
+# leave of the RAM size: idle <= space after every request, and none is left
+# once small objects have filled it, before any object is evicted for them.
+
+shell {
+	python3 -I ${testdir}/hogan_pieces.py origin ${tmpdir}/origin.port \
+	    </dev/null >/dev/null 2>&1 &
+	echo $! > ${tmpdir}/origin.pid
+	for i in $(seq 100); do
+		test -f ${tmpdir}/origin.port && break
+		sleep 0.1
+	done
+	cat > ${tmpdir}/test.vcl <<-EOV
+	vcl 4.1;
+	import hogan from "${vmodhogan}";
+	backend origin {
+		.host = "127.0.0.1";
+		.port = "$(cat ${tmpdir}/origin.port)";
+	}
+	sub vcl_recv {
+		if (req.method == "PURGE") {
+			return (purge);
+		}
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+	sub vcl_deliver {
+		set resp.http.X-Hogan-ID = hogan.object_id();
+	}
+	EOV
+}
+
+vcache v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-f${tmpdir}/test.vcl" \
+	-arg "-shogan=hogan,${tmpdir}/v1.db,4M,test_piece=64K,test_stream_retain=1" \
+	-start
+vcache v1 -expect HOGAN.hogan.g_idle_bytes == 0
+shell {
+	cat > ${tmpdir}/lib.sh <<-'EOS'
+	stat() { ${vcache_stat} -n ${v1_name} -1 -f HOGAN.hogan.$1 | awk '{ print $2 }'; }
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} "$@"; }
+	wait_for() {
+		for i in $(seq 200); do
+			test $(stat $1) $2 $3 && return 0
+			sleep 0.05
+		done
+		echo "$1 is $(stat $1), not $2 $3"
+		return 1
+	}
+	# One read of all of them, so that they belong together.
+	inside() {
+		${vcache_stat} -n ${v1_name} -1 -f HOGAN.hogan.g_* | awk '
+			{ v[$1] = $2 }
+			END {
+				i = v["HOGAN.hogan.g_idle_bytes"]
+				b = v["HOGAN.hogan.g_bytes"]
+				print "idle", i, "used", b
+				exit !(i % 65536 == 0 && (i == 0 || i + b <= 4194304))
+			}'
+	}
+	EOS
+}
+shell {
+	vcache_stat="${vcache_stat}" v1_name="${v1_name}" v1_addr="${v1_addr}"
+	v1_port="${v1_port}" testdir="${testdir}"
+	. ${tmpdir}/lib.sh
+	for i in 1 2 3 4 5 6; do
+		get "/b/1000000?$i" hit=0
+		wait_for c_persist -eq $i
+		wait_for g_queue_items -eq 0
+	done
+	for round in 1 2 3; do
+		for i in 1 2 3 4 5 6; do
+			get "/b/1000000?$i" hit=1
+			inside
+		done
+	done
+	test $(stat c_stream) -ge 12
+	test $(stat c_stream_publish) -ge 12
+	test $(stat c_idle_reuse) -ge 90
+}
+vcache v1 -expect HOGAN.hogan.c_reload_fail == 0
+vcache v1 -expect HOGAN.hogan.c_stream_fail == 0
+
+# Purged, the resident ones leave most of the RAM to the list.
+shell {
+	vcache_stat="${vcache_stat}" v1_name="${v1_name}" v1_addr="${v1_addr}"
+	v1_port="${v1_port}" testdir="${testdir}"
+	. ${tmpdir}/lib.sh
+	for i in 1 2 3 4 5 6; do
+		get "/b/1000000?$i" method=PURGE
+	done
+	wait_for g_bytes -lt 65536
+	inside
+	test $(stat g_idle_bytes) -ge 1966080
+	evicted=$(stat c_evict)
+	i=0
+	while test $(stat g_space) -ge 65536; do
+		i=$((i + 1))
+		test $i -lt 400
+		get "/b/20000?$i" hit=0 >/dev/null
+		inside >/dev/null
+	done
+	echo "$i small objects"
+	inside
+	test $(stat g_idle_bytes) -eq 0
+	test $(stat c_evict) -eq $evicted
+}
+vcache v1 -expect HOGAN.hogan.c_fail == 0
+vcache v1 -vsc HOGAN.*
+vcache v1 -stop
+
+# Without pieces there is no list.
+vcache v2 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-f${tmpdir}/test.vcl" \
+	-arg "-shogan=hogan,${tmpdir}/v2.db,4M,test_piece=0" \
+	-start
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v2_addr} ${v2_port} "$@"; }
+	for i in 1 2 3 4 5 6; do
+		get "/b/65536?$i" hit=0
+		get "/b/65536?$i" method=PURGE
+	done
+}
+vcache v2 -expect HOGAN.hogan.c_idle_reuse == 0
+vcache v2 -expect HOGAN.hogan.g_idle_bytes == 0
+vcache v2 -stop
+
+shell {kill $(cat ${tmpdir}/origin.pid)}

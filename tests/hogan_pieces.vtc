@@ -1,0 +1,138 @@
+vtest "hogan: bodies above the split point use separate records for delivery"
+
+# With a 64 KiB split point, a body of exactly that is one record, one byte more is
+# two pieces, and a multiple has no short piece. The rest are a large body,
+# an ESI page (the page is 4 pieces and its include 2), a gzipped one, and
+# one that expires while the cache is stopped, whose pieces must go with it.
+#
+# After the restart every body is on disk. HEAD reads no piece, a range
+# none past its end, and a whole delivery leaves the body in RAM.
+
+shell {
+	python3 -I ${testdir}/hogan_pieces.py origin ${tmpdir}/origin.port \
+	    </dev/null >/dev/null 2>&1 &
+	echo $! > ${tmpdir}/origin.pid
+	for i in $(seq 100); do
+		test -f ${tmpdir}/origin.port && break
+		sleep 0.1
+	done
+	cat > ${tmpdir}/test.vcl <<-EOV
+	vcl 4.1;
+	import hogan from "${vmodhogan}";
+	backend origin {
+		.host = "127.0.0.1";
+		.port = "$(cat ${tmpdir}/origin.port)";
+	}
+	sub vcl_recv {
+		if (req.method == "PURGE") {
+			return (purge);
+		}
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+		if (bereq.url ~ "expires") {
+			set beresp.ttl = 1s;
+			set beresp.grace = 0s;
+			set beresp.keep = 0s;
+		}
+		set beresp.do_esi = (bereq.url ~ "^/esi");
+		set beresp.do_gzip = (bereq.url ~ "^/gz");
+	}
+	sub vcl_deliver {
+		set resp.http.X-Hogan-ID = hogan.object_id();
+	}
+	EOV
+}
+
+vcache v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-f${tmpdir}/test.vcl" \
+	-arg "-pfeature=+esi_disable_xml_check" \
+	-arg "-pshortlived=0" \
+	-arg "-shogan=hogan,${tmpdir}/v1.db,16M,test_piece=64K,test_stream_retain=1" \
+	-start
+
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} "$@"; }
+	get /b/65536 hit=0
+	get /b/65537 hit=0
+	get /b/131072 hit=0
+	get /b/1000000 hit=0
+	get /esi/200000 hit=0
+	get "/b/90000?expires" hit=0
+	get /gz/300000 hit=0 > ${tmpdir}/last
+}
+vcache v1 -expect HOGAN.hogan.c_persist == 8
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_stream == 0
+vcache v1 -stop
+shell {python3 -I ${testdir}/hogan_pieces.py records ${tmpdir}/v1.db 8 33}
+delay 1.5
+
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.c_restored == 7
+vcache v1 -expect HOGAN.hogan.g_ondisk == 7
+
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} "$@"; }
+	get /b/1000000 hit=1 method=HEAD
+}
+vcache v1 -expect HOGAN.hogan.c_attr_reload == 1
+vcache v1 -expect HOGAN.hogan.c_stream == 0
+
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} "$@"; }
+	get /b/1000000 hit=1 range=100000-200000
+}
+vcache v1 -expect HOGAN.hogan.c_stream == 1
+vcache v1 -expect HOGAN.hogan.c_stream_bytes == 262144
+vcache v1 -expect HOGAN.hogan.c_stream_publish == 0
+vcache v1 -expect HOGAN.hogan.g_ondisk == 7
+
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} "$@"; }
+	get /b/1000000 hit=1
+	get /b/1000000 hit=1
+	get /b/1000000 hit=1 range=100000-200000
+}
+vcache v1 -expect HOGAN.hogan.c_stream == 2
+vcache v1 -expect HOGAN.hogan.c_stream_bytes == 1262144
+vcache v1 -expect HOGAN.hogan.c_stream_publish == 1
+vcache v1 -expect HOGAN.hogan.c_reload == 2
+vcache v1 -expect HOGAN.hogan.c_reload_bytes == 1262144
+vcache v1 -expect HOGAN.hogan.g_ondisk == 6
+vcache v1 -expect HOGAN.hogan.g_resident == 1
+
+# At once; how many of them find the body on disk depends on timing.
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} "$@"; }
+	get /b/131072 hit=1 clients=8
+}
+vcache v1 -expect HOGAN.hogan.g_ondisk == 5
+
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} "$@"; }
+	get /esi/200000 hit=1
+	get /gz/300000 hit=1
+	get /gz/300000 hit=1 accept=gzip
+	get /b/65536 hit=1
+}
+vcache v1 -expect HOGAN.hogan.g_ondisk == 1
+
+# Purged while on disk and fetched again, under an id of its own.
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} "$@"; }
+	get /b/65537 method=PURGE
+	get /b/65537 hit=0 gen=2 above=$(cat ${tmpdir}/last)
+}
+vcache v1 -expect HOGAN.hogan.c_delete >= 1
+vcache v1 -expect HOGAN.hogan.g_ondisk == 0
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -expect HOGAN.hogan.c_reload_fail == 0
+vcache v1 -expect HOGAN.hogan.c_fail == 0
+vcache v1 -expect HOGAN.hogan.c_persist_fail == 0
+vcache v1 -vsc HOGAN.*
+vcache v1 -stop
+shell {python3 -I ${testdir}/hogan_pieces.py records ${tmpdir}/v1.db 7 31}
+
+shell {kill $(cat ${tmpdir}/origin.pid)}

@@ -1,0 +1,91 @@
+vtest "hogan: no pieces are left by a delete that has lost the length, or by one written at shutdown"
+
+# v1: the headers cannot be read back, so the object gets a placeholder,
+# which has no length, and its delete has to take every piece under the id.
+# The object saved right after it, under the next id, keeps its own.
+# v2: test_late_free writes the delete of a purged object after the last
+# flush.
+
+shell {
+	python3 -I ${testdir}/hogan_pieces.py origin ${tmpdir}/origin.port \
+	    </dev/null >/dev/null 2>&1 &
+	echo $! > ${tmpdir}/origin.pid
+	for i in $(seq 100); do
+		test -f ${tmpdir}/origin.port && break
+		sleep 0.1
+	done
+	cat > ${tmpdir}/test.vcl <<-EOV
+	vcl 4.1;
+	import hogan from "${vmodhogan}";
+	backend origin {
+		.host = "127.0.0.1";
+		.port = "$(cat ${tmpdir}/origin.port)";
+	}
+	sub vcl_recv {
+		if (req.method == "PURGE") {
+			return (purge);
+		}
+	}
+	sub vcl_backend_response {
+		set beresp.ttl = 1h;
+	}
+	sub vcl_deliver {
+		set resp.http.X-Hogan-ID = hogan.object_id();
+	}
+	EOV
+}
+
+
+vcache v1 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-f${tmpdir}/test.vcl" \
+	-arg "-shogan=hogan,${tmpdir}/v1.db,16M,test_piece=64K,test_read_fail=1" \
+	-start
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} "$@"; }
+	get /b/200000 hit=0
+	get /b/300000 hit=0
+}
+vcache v1 -expect HOGAN.hogan.c_persist == 2
+vcache v1 -stop
+shell {python3 -I ${testdir}/hogan_pieces.py records ${tmpdir}/v1.db 2 9}
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.c_restored == 2
+client c1 -connect ${v1_sock} {
+	txreq -url "/b/200000" -hdr "Host: hogan"
+	rxresp
+	expect resp.status == 503
+} -run
+vcache v1 -expect HOGAN.hogan.c_placeholder == 1
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v1_addr} ${v1_port} "$@"; }
+	get /b/300000 hit=1
+}
+vcache v1 -expect HOGAN.hogan.c_delete == 1
+vcache v1 -expect HOGAN.hogan.g_queue_items == 0
+vcache v1 -stop
+shell {python3 -I ${testdir}/hogan_pieces.py records ${tmpdir}/v1.db 1 5}
+
+vcache v2 -jail "-jnone" \
+	-arg "-E${libhogan}" \
+	-arg "-f${tmpdir}/test.vcl" \
+	-arg "-shogan=hogan,${tmpdir}/v2.db,16M,test_piece=64K,test_late_free=${tmpdir}/late" \
+	-start
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v2_addr} ${v2_port} "$@"; }
+	get "/b/200000?v2" hit=0
+	get "/b/300000?v2" hit=0
+}
+vcache v2 -expect HOGAN.hogan.c_persist == 2
+vcache v2 -expect HOGAN.hogan.g_queue_items == 0
+shell {touch ${tmpdir}/late}
+shell {
+	get() { python3 -I ${testdir}/hogan_pieces.py get ${v2_addr} ${v2_port} "$@"; }
+	get "/b/200000?v2" method=PURGE
+}
+vcache v2 -expect MAIN.n_object == 1
+vcache v2 -expect HOGAN.hogan.c_delete == 0
+vcache v2 -stop
+shell {python3 -I ${testdir}/hogan_pieces.py records ${tmpdir}/v2.db 1 5}
+
+shell {kill $(cat ${tmpdir}/origin.pid)}

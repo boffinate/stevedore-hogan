@@ -1,0 +1,37 @@
+vtest "hogan: default retained streams protect small controls during a large-object scan"
+
+shell {
+	python3 -I ${testdir}/hogan_pieces.py origin ${tmpdir}/origin.port </dev/null >/dev/null 2>&1 &
+	echo $! > ${tmpdir}/origin.pid
+	for i in $(seq 100); do test -f ${tmpdir}/origin.port && break; sleep 0.1; done
+	cat > ${tmpdir}/test.vcl <<-EOV
+	vcl 4.1;
+	import hogan from "${vmodhogan}";
+	backend origin { .host = "127.0.0.1"; .port = "$(cat ${tmpdir}/origin.port)"; }
+	sub vcl_backend_response { set beresp.ttl = 1h; }
+	sub vcl_deliver { if (hogan.stale()) { return (restart); } }
+	EOV
+}
+
+vcache v1 -jail "-jnone" -arg "-E${libhogan}" -arg "-f${tmpdir}/test.vcl" \
+	-arg "-shogan=hogan,${tmpdir}/v1.db,48M,queue=32M" -start
+shell { python3 -IB ${testdir}/hogan_pieces_mix.py fill ${v1_addr} ${v1_port} }
+vcache v1 -expect HOGAN.hogan.c_persist == 72
+vcache v1 -stop
+vcache v1 -start
+vcache v1 -expect HOGAN.hogan.c_restored == 72
+shell {
+	python3 -IB ${testdir}/hogan_pieces_mix.py warm ${v1_addr} ${v1_port}
+}
+vcache v1 -expect HOGAN.hogan.c_reload == 64
+shell { python3 -IB ${testdir}/hogan_pieces_mix.py scan ${v1_addr} ${v1_port} }
+vcache v1 -expect HOGAN.hogan.c_reload == 72
+shell { python3 -IB ${testdir}/hogan_pieces_mix.py revisit ${v1_addr} ${v1_port} }
+vcache v1 -expect HOGAN.hogan.c_reload == 72
+vcache v1 -expect HOGAN.hogan.c_stream == 8
+vcache v1 -expect HOGAN.hogan.c_stream_publish == 0
+vcache v1 -expect HOGAN.hogan.c_reload_fail == 0
+vcache v1 -expect HOGAN.hogan.g_stream_parked == 0
+vcache v1 -expect HOGAN.hogan.g_stream_ahead == 0
+vcache v1 -stop
+shell { kill $(cat ${tmpdir}/origin.pid) }

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MPL-2.0 */
-/* Corrupt only tag-history records in a stopped Hogan database. */
+/* Change one logical record while keeping its RocksDB checksum valid. */
 #include <errno.h>
 #include <inttypes.h>
 #include <stdint.h>
@@ -55,7 +55,30 @@ int main(int argc, char **argv)
 	wopt = rocksdb_writeoptions_create();
 	ropt = rocksdb_readoptions_create();
 	batch = rocksdb_writebatch_create();
-	if (!strcmp(argv[2], "missing-floor")) {
+	if (!strcmp(argv[2], "huge-length")) {
+		const char *fixed;
+		char	   *copy;
+		size_t	    len;
+
+		it = rocksdb_create_iterator_cf(db, ropt, cf[2]);
+		rocksdb_iter_seek_to_first(it);
+		if (!rocksdb_iter_valid(it))
+			die("fixed is empty", NULL);
+		key = rocksdb_iter_key(it, &key_len);
+		fixed = rocksdb_iter_value(it, &len);
+		/* The length follows the format header and 32-byte digest.
+		 * This would require more than 32 bits for a piece index. */
+		if (key_len != 8 || len < 48)
+			die("invalid fixed record", NULL);
+		copy = malloc(len);
+		if (copy == NULL)
+			die("malloc", NULL);
+		memcpy(copy, fixed, len);
+		put64be(copy + 40, INT64_MAX);
+		rocksdb_writebatch_put_cf(batch, cf[2], key, key_len, copy, len);
+		free(copy);
+		rocksdb_iter_destroy(it);
+	} else if (!strcmp(argv[2], "missing-floor")) {
 		rocksdb_writebatch_delete_cf(batch, cf[0], "tag_gen_floor", 13);
 	} else if (!strcmp(argv[2], "nonzero-floor")) {
 		put64be(value, 1);
