@@ -1,6 +1,6 @@
-# Body-size sensitivity only; build the updated harness as hogan-bench:comparison-bodies.
+# Body-size sensitivity keeps storage budgets fixed to isolate response-size effects.
 # Run with: benchmark/campaign.sh comparison-bodies benchmark/comparison-bodies.list
-# Cohorts above 128,000 bytes keep about 19.53 GiB of bodies and <=256 MiB hot.
+# An 18.5 GiB population target leaves host headroom; hot sets stay <=256 MiB.
 # Fixed storage budgets/hints match comparison.list; mixes are disabled.
 # Paced worker growth is disabled to bound large response buffers.
 # Population fill schedules target 100–128 MiB/s to reduce pressure on async saves.

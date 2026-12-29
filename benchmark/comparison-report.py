@@ -81,11 +81,11 @@ def range_text(xs, digits=3):
 
 
 def matching_calibrations(s):
-    defaults = dict(seed=20261211, read_workers=256, read_grow_max=8192)
+    defaults = dict(seed=20261211, read_workers=256, read_grow_max=8192, fill_rate=0)
     for cal in runs.values():
         if cal['type'] != 'calibration' or not cal['run_ok']: continue
         if all(cal['args'].get(k, defaults.get(k)) == s['args'].get(k, defaults.get(k))
-               for k in ('body_size', 'objects', 'hot', 'seed', 'read_workers', 'read_grow_max')):
+               for k in ('body_size', 'objects', 'hot', 'seed', 'read_workers', 'read_grow_max', 'fill_rate')):
             yield cal
 
 
@@ -347,18 +347,27 @@ for ax, title in zip(axes, ('Clean stop', 'HTTP readiness after start')):
 save(fig, 'chart6-restart')
 
 fig, ax = plt.subplots(figsize=(7, 4))
-report += ['', '## Initial fill', '', 'Response throughput, with inventory counts and seeded read probes checked after the drain; asynchronous disk persistence may complete after the last response. This is not a durable-ingest throughput claim.', '', '| Setup | Objects/s (observed range) | Cache CPU ms/object including drain |', '|---|---:|---:|']
+paced_fill = any(s['args'].get('fill_rate', 0) > 0 for label, _ in configs for s in selected('reads-', label))
+report += ['', '## Initial fill', '', 'Response throughput, with inventory counts and seeded read probes checked after the drain; asynchronous disk persistence may complete after the last response. This is not a durable-ingest throughput claim.']
+if paced_fill:
+    report += ['', 'Paced fills prepare the read populations. Their response throughput is constrained by the scheduled start rate, so these results do not measure maximum fill capacity or rank ingestion speed. Delayed workers may catch up in bursts; the schedule is not a hard bandwidth limit.']
+report += ['', '| Setup | Scheduled starts/s | Objects/s (observed range) | Cache CPU ms/object including drain |', '|---|---:|---:|---:|']
 for i, (label, config) in enumerate(configs):
     ss = selected('reads-', label)
+    schedules = [s['args'].get('fill_rate', 0) for s in ss]
     vals = [s['detail']['fill']['rate_per_s'] for s in ss]
     cpu = [s['detail']['fill'].get('cgroup_cpu_ms_per_object_with_drain') for s in ss]
-    report.append(f'| {label} | {range_text(vals, 0)} | {range_text(cpu)} |')
+    schedule = range_text(schedules, 0) if schedules and all(schedules) else 'unpaced' if not any(schedules) else 'mixed paced/unpaced'
+    report.append(f'| {label} | {schedule} | {range_text(vals, 0)} | {range_text(cpu)} |')
     if vals:
         mean = statistics.mean(vals)
         ax.bar(i, mean, color=colors[label])
         ax.errorbar(i, mean, yerr=[[mean-min(vals)], [max(vals)-mean]], color='black', capsize=3)
-ax.set(xticks=range(3), xticklabels=[c[0] for c in configs], ylabel='Successful fill responses/s', title='Cold fill responses: one million 15 KB bodies')
-save(fig, 'chart7-fill')
+ax.set(xticks=range(3), xticklabels=[c[0] for c in configs], ylabel='Successful fill responses/s', title=('Paced population fill' if paced_fill else 'Cold fill responses')+': one million 15 KB bodies')
+if paced_fill:
+    fig.text(.5, .01, 'Scheduled population preparation, not maximum fill capacity.', ha='center', fontsize=9)
+    fig.tight_layout(rect=(0, .04, 1, 1))
+save(fig, 'chart7-fill', tight_layout=not paced_fill)
 
 fig, axes = plt.subplots(1, 2, figsize=(10, 4), sharey=True)
 report += ['', '## Body size sensitivity', '', '| Body bytes | Objects | Setup | GET/s | Uniform p99 (ms) |', '|---:|---:|---|---:|---:|']

@@ -296,7 +296,28 @@ python3 benchmark/analyze.py --builds <A runs>... -- <B runs>...  # two builds
 
 ## Operator comparison
 
-`comparison.list` reruns the 15 KB capacity/read comparison, with `fellow` selecting upstream Fellow without xkey. Tag-purge tests apply to `malloc-xkey`, `malloc-cachetag` and `hogan`; requesting them for an untagged configuration fails. `--url-purge` on a `reads` run replaces each group purge with ten native URL purges and checks the same freshness and exact-refetch invariants. Its group acknowledgement covers all ten serial URL requests. `--mix-rates 0` omits replacement mixes.
+`comparison.list` defines the 15 KB capacity/read comparison, with `fellow` selecting upstream Fellow without xkey. Tag-purge tests apply to `malloc-xkey`, `malloc-cachetag` and `hogan`; requesting them for an untagged configuration fails. `--url-purge` on a `reads` run replaces each group purge with ten native URL purges and checks the same freshness and exact-refetch invariants. Its group acknowledgement covers all ten serial URL requests. `--mix-rates 0` omits replacement mixes.
+
+The released Hogan 0.6.0 comparison used a paced copy of this list, built at `dbb410f` with the current Vinyl 9.1.1 source lock. It fills 15 KB and 1 KB cohorts at 8,000 objects/s and the 128,000-byte cohort at 1,024 objects/s. Those limits prepare identical verified populations at no more than roughly 128 MiB/s; they are not a maximum-ingest result. An unpaced fill overflowed Hogan's production save queue; paced preparation keeps the full retention checks and makes the comparison population reproducible. See the [comparison results](../docs/comparison.md) for the measurement and its limits.
+
+Keep the checked-in list unchanged as the archived December 2026 run order. The historical image and evidence, rather than a current build from this list, reproduce its immutable result. To reproduce the released comparison, derive and retain an exact task list with its image tag:
+
+```bash
+image=hogan-bench:comparison-v0.6.0
+benchmark/build-image.sh --ref dbb410f --sources .work/benchmark/sources --tag "$image"
+awk -v image="$image" '
+  /^[[:space:]]*($|#)/ { print; next }
+  { rate = 8000; if ($1 ~ /^(calibration-body-128000|body-128000-)/) rate = 1024
+    $2 = image; print $0 " --fill-rate " rate }
+' benchmark/comparison.list > .work/comparison-v0.6.0.list
+export RUNS_ROOT="$PWD/.work/comparison-v0.6.0-runs"
+export STORE_ROOT=/data/hogan-comparison-v0.6.0/store
+export CACHE_CPUS=0-3,6-9 LOAD_CPUS=4-5,10-11 LOAD_GOMAXPROCS=4
+CAMPAIGN_FOREGROUND=1 benchmark/campaign.sh comparison-v0.6.0 .work/comparison-v0.6.0.list
+benchmark/comparison-report.sh "$RUNS_ROOT" .work/comparison-v0.6.0-xkey xkey
+benchmark/comparison-report.sh "$RUNS_ROOT" .work/comparison-v0.6.0-cachetag cachetag
+benchmark/comparison-report.sh "$RUNS_ROOT" .work/comparison-v0.6.0-readme readme xkey
+```
 
 `--type lifecycle` fills and verifies, drains, times a clean stop and restart to HTTP readiness, then audits every retained key with origin fetches refused for disk stores. For malloc it refills the empty cache and verifies that the origin fetched every key once. Readiness is distinct from the subsequent audit/refill time, and the audit is a full shuffled read, not a restore counter. These runs test clean maintenance restarts, not power loss.
 
@@ -334,14 +355,19 @@ Population fills schedule 1,024 / 256 / 64 / 25 / 12 / 4 / 3 / 2 starts per seco
 
 Matching malloc calibration runs cache and origin sweeps at 25% above each offered rate with the same body size, population, hot set, seed and worker bounds. `--read-grow-max 0` disables additional paced workers; `--verify-workers` bounds probe and hot-warm buffers. Idle side/refill workers are reduced to one. A slot that waits for a worker still invalidates its phase. The report leaves unsupported latency points as gaps, shows medians and sample counts, flags p99 with fewer than 1,000 samples as sparse, and marks insufficient closed-loop calibration without attributing the limit to a component. At 2 GET/s for 30 seconds, p99 is the maximum of only 60 samples.
 
-Build a new image containing the updated harness and driver before running this list. Set the normal host environment from [Running](#running), including disjoint CPU sets, a data-disk `STORE_ROOT`, and a separate `RUNS_ROOT`. Start only when the dedicated host is free; the existing campaign idleness and drift checks remain active. The 40 runs have about four hours of timed windows and about 105 minutes of scheduled fills, plus drain, probes, sampling, container setup and host checks. The largest malloc calibration needs about 27.3 GiB available under the default preflight guard; allow additional startup headroom rather than treating that projection as a safe operating floor. Check host headroom before launch; do not lower guards to force a run to fit.
+Reuse the released comparison image above for this list. If running this suite alone, build the same clean release image with `--ref dbb410f`; do not use a dirty body-only image. Set the normal host environment from [Running](#running), including disjoint CPU sets, a data-disk `STORE_ROOT`, and a separate `RUNS_ROOT`. Start only when the dedicated host is free; the existing campaign idleness and drift checks remain active. The 40 runs have about four hours of timed windows and about 105 minutes of scheduled fills, plus drain, probes, sampling, container setup and host checks. The largest malloc calibration needs about 27.3 GiB available under the default preflight guard; allow additional startup headroom rather than treating that projection as a safe operating floor. Check host headroom before launch; do not lower guards to force a run to fit.
 
 ```bash
-image=hogan-bench:comparison-bodies
-benchmark/build-image.sh --allow-dirty --sources .work/benchmark/sources --tag "$image"
+image=hogan-bench:comparison-v0.6.0
+# If this is a standalone run, build the identical release image once:
+# benchmark/build-image.sh --ref dbb410f --sources .work/benchmark/sources --tag "$image"
 export RUNS_ROOT="$PWD/.work/benchmark/body-runs"
 export STORE_ROOT=/data/hogan-comparison-bodies/store
 export CACHE_CPUS=0-3,6-9 LOAD_CPUS=4-5,10-11 LOAD_GOMAXPROCS=4
+awk -v image="$image" '
+  /^[[:space:]]*($|#)/ { print; next }
+  { $2 = image; print }
+' benchmark/comparison-bodies.list > .work/comparison-bodies-v0.6.0.list
 ```
 
 First check that maximum-size bodies work with short runs on the same image. These validate the harness and retention, not latency claims. Use new run names/directories for every attempt:
@@ -358,13 +384,13 @@ for config in malloc-xkey malloc-cachetag fellow hogan; do
     "${preflight[@]}" --rates 1,2 --hot-rate 1 --mix-seconds 3 --mix-rates 0
 done
 
-benchmark/campaign.sh comparison-bodies benchmark/comparison-bodies.list
+CAMPAIGN_FOREGROUND=1 benchmark/campaign.sh comparison-bodies-v0.6.0 .work/comparison-bodies-v0.6.0.list
 benchmark/comparison-report.sh "$RUNS_ROOT" .work/comparison-bodies bodies
 # Optional: select cachetag as the plotted Vinyl baseline.
 benchmark/comparison-report.sh "$RUNS_ROOT" .work/comparison-bodies-cachetag bodies cachetag
 ```
 
-The campaign detaches; inspect `$CAMPAIGNS_ROOT/comparison-bodies/status` (default `.work/benchmark/campaigns/comparison-bodies/status`). It stops at the first failed run. Generate the report after it finishes; the report requires all body campaign summaries and one recorded image identity. Keep results in `.work/` until reviewed. The historical results in `docs/comparison.md` remain unchanged until new measurements exist.
+The foreground campaign stops at the first failed run and returns only after it finishes. Its status is in `$CAMPAIGNS_ROOT/comparison-bodies-v0.6.0/status` (default `.work/benchmark/campaigns/comparison-bodies-v0.6.0/status`). The report requires all body campaign summaries and one recorded image identity. Keep results in `.work/` until reviewed. The historical results in `docs/comparison.md` remain unchanged until new measurements exist.
 
 ### Comparing memory allocations
 
@@ -373,9 +399,14 @@ The campaign detaches; inspect `$CAMPAIGNS_ROOT/comparison-bodies/status` (defau
 On an idle benchmark host, use the same production image for these Bash commands. Each run starts with an empty store:
 
 ```bash
-image=hogan-bench:memory-tuning
+image=hogan-bench:comparison-v0.6.0
+export RUNS_ROOT="$PWD/.work/memory-v0.6.0-runs"
+export STORE_ROOT=/data/hogan-comparison-v0.6.0-memory/store
 common=(--type reads --objects 4000000 --hot 20000 --rates 30000
-        --mix-rates 50 --mix-seconds 30 --sweep-seconds 30 --settle 10 --closed-seconds 30)
+        --mix-rates 50 --mix-seconds 30 --sweep-seconds 30 --settle 10 --closed-seconds 30
+        --fill-rate 8000)
+HOGAN_RAM=320M HOGAN_OPTIONS=memtable=16M,blockcache=64M,sst_index=partitioned,tags=xkey \
+  bash benchmark/run.sh memory-smoke "$image" hogan --type smoke --objects 20000 --fill-rate 8000
 for trial in 1 2; do
   HOGAN_RAM=512M HOGAN_OPTIONS=memtable=16M,blockcache=512M,sst_index=partitioned,tags=xkey \
     bash benchmark/run.sh "baseline-$trial" "$image" hogan "${common[@]}"
@@ -385,7 +416,9 @@ for trial in 1 2; do
     bash benchmark/run.sh "rebalance-$trial" "$image" hogan "${common[@]}"
   bash benchmark/run.sh "fellow-$trial" "$image" fellow "${common[@]}"
 done
-benchmark/comparison-report.sh "$RUNS_ROOT" .work/memory-comparison memory
+benchmark/comparison-report.sh "$RUNS_ROOT" .work/memory-v0.6.0 memory
 ```
+
+The memory runs use the same 8,000 objects/s initial fill as the released main comparison. It is a population-preparation rate, not an ingest-capacity claim; every run still drains, verifies inventory and probes, and retains the normal memory guards.
 
 The Hogan labels on the RAM/throughput chart give body/header and RocksDB block-cache limits in MiB. They are budgets for those components, not process memory limits. Whiskers show the two-trial range, rather than a confidence interval or maximum-capacity claim.

@@ -158,6 +158,11 @@ class BodyReportTest(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn('not allowed with argument', result.stderr)
 
+    def test_calibration_requires_matching_fill_schedule(self):
+        self.summaries['calibration-body-52428800']['args']['fill_rate'] = 1
+        report = self.report()
+        self.assertIn('| 52428800 | 378 | Hogan | uniform | 2 | 2.0 | 100.0 | 60 | — | — |', report)
+
     def test_wrong_target_and_invalid_lower_calibration_leave_gaps(self):
         cal = self.summaries['calibration-body-52428800']['detail']['phases']
         cal['uniform-2']['target'] = '127.0.0.1:29181'
